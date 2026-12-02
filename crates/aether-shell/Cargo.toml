@@ -1,0 +1,72 @@
+[package]
+name = "aether-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+
+[dependencies]
+aether-ai = { path = "../aether-ai" }
+aether-audio = { path = "../aether-audio" }
+aether-config = { path = "../aether-config" }
+aether-connectivity = { path = "../aether-connectivity" }
+aether-files = { path = "../aether-files" }
+aether-games = { path = "../aether-games" }
+aether-launcher = { path = "../aether-launcher" }
+aether-lens = { path = "../aether-lens" }
+aether-media = { path = "../aether-media" }
+aether-obs = { path = "../aether-obs" }
+aether-schedule = { path = "../aether-schedule" }
+aether-system = { path = "../aether-system" }
+aether-types = { path = "../aether-types" }
+aether-ui = { path = "../aether-ui" }
+chrono = { workspace = true }
+image = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+windows-core = { workspace = true }
+windows-numerics = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

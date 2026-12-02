@@ -1,20 +1,22 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/aether-types",
     "crates/aether-config",
     "crates/aether-ui",
+    "crates/aether-games",
+    "crates/aether-media",
+    "crates/aether-elevated",
+    "crates/aether-launcher",
     "crates/aether-system",
+    "crates/aether-ai",
     "crates/aether-audio",
+    "crates/aether-obs",
+    "crates/aether-schedule",
     "crates/aether-connectivity",
     "crates/aether-files",
-    "crates/aether-media",
-    "crates/aether-schedule",
-    "crates/aether-ai",
-    "crates/aether-games",
-    "crates/aether-obs",
     "crates/aether-lens",
-    "crates/aether-elevated",
+    "crates/aether-shell",
 ]
 
 [workspace.package]
