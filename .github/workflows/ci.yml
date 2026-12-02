@@ -2,23 +2,25 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: "ci-${{ github.ref }}"
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  RUSTFLAGS: "-D warnings"
 
 jobs:
   build-test:
-    name: Check & test (windows-latest)
+    name: "Check & test (windows-latest)"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -63,8 +65,7 @@ jobs:
 
       - name: PII guard
         run: |
-          # Bracketed letters keep this file from matching its own pattern.
-          pattern='C:\{1,2}Users\{1,2}[A]DA|[A]DA|[t]echno|Finish-[S]witch|Upgrade-[A]md|wave0a-[p]robes|Users\{1,2}[^\]+\{1,2}Documents\{1,2}[A]etherShell'
+          pattern='C:\\{1,2}Users\\{1,2}[A]DA| [A]DA |[t]echno|Finish-[S]witch|Upgrade-[A]md|wave0a-[p]robes|Users\\{1,2}[^\\]+\\{1,2}Documents\\{1,2}[A]etherShell'
           if git grep -niE "$pattern" -- ':!Cargo.lock'; then
             echo "::error::Hardcoded personal path, name or machine-only script reference found."
             exit 1
