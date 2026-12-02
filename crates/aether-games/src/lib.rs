@@ -1,0 +1,15 @@
+//! PC game discovery (Steam/Epic/HoYoPlay), frame-pacing statistics, and RTSS cap helpers.
+
+pub mod discovery;
+pub mod pacing;
+pub mod rtss;
+
+pub use discovery::{
+    discover_games, parse_epic_manifest, parse_steam_library_vdf, parse_steam_manifest_acf,
+    SteamManifest,
+};
+pub use pacing::FramePacerMonitor;
+pub use rtss::{
+    primary_refresh_hz, read_profile_cap, read_rtss_profiles_live, recommended_fps_cap, rtss_install_dir,
+    rtss_live_from_dir, upsert_rtss_profile_ini,
+};

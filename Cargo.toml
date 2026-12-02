@@ -11,6 +11,10 @@ members = [
     "crates/aether-media",
     "crates/aether-schedule",
     "crates/aether-ai",
+    "crates/aether-games",
+    "crates/aether-obs",
+    "crates/aether-lens",
+    "crates/aether-elevated",
 ]
 
 [workspace.package]
