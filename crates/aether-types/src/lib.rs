@@ -1,0 +1,2378 @@
+//! Shared configuration, theme palettes, metrics, W16 hub, and launcher data models for AetherShell.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+mod palette;
+mod v5;
+
+pub use palette::*;
+pub use v5::*;
+
+/// Target monitor for docking the AetherShell passive bar and hub panels.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorTarget {
+    Secondary,
+    #[default]
+    Primary,
+    Index(usize),
+    Device(String),
+}
+
+/// Screen edge where the passive AppBar reserves space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarEdge {
+    #[default]
+    Top,
+    Bottom,
+}
+
+/// Interactive dropdown hubs anchored under the passive bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubTab {
+    Metrics,
+    AiUsage,
+    Audio,
+    Gaming,
+    #[serde(alias = "obs_gaming")]
+    Obs,
+    Schedule,
+    Network,
+    Files,
+    Captures,
+    Productivity,
+}
+
+impl HubTab {
+    /// The v5 hub tab that now hosts a legacy tab's content. Every variant still deserializes;
+    /// quick audio/network controls moved to the Control Center, their deep views to Gaming.
+    pub const fn canonical(self) -> HubTab {
+        match self {
+            Self::Audio | Self::Network | Self::Metrics => Self::Gaming,
+            Self::Productivity => Self::Schedule,
+            other => other,
+        }
+    }
+
+    /// Whether this tab only survives for config/back-compat and routes elsewhere in v5.
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Self::Audio | Self::Network | Self::Metrics | Self::Productivity)
+    }
+
+    /// All hub tabs in navigation strip order.
+    pub const ALL: &'static [HubTab] = &[
+        Self::Metrics,
+        Self::AiUsage,
+        Self::Audio,
+        Self::Gaming,
+        Self::Obs,
+        Self::Schedule,
+        Self::Network,
+        Self::Files,
+        Self::Captures,
+        Self::Productivity,
+    ];
+
+    /// Display title for the hub pill and panel header.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Metrics => "Metrics",
+            Self::AiUsage => "AI Usage",
+            Self::Audio => "Audio",
+            Self::Gaming => "Gaming",
+            Self::Obs => "OBS",
+            Self::Schedule => "Schedule",
+            Self::Network => "Network",
+            Self::Files => "Files",
+            Self::Captures => "Captures",
+            Self::Productivity => "Focus",
+        }
+    }
+}
+
+/// Favorite quick-jump folder displayed in the Files hub and launcher.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FavoriteFolder {
+    pub name: String,
+    pub path: String,
+}
+
+/// `%USERPROFILE%`, falling back to the temp dir when neither `dirs` nor the env var resolve.
+fn home_dir() -> PathBuf {
+    dirs::home_dir()
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Returns the default favorite folders under the current user's profile.
+pub fn default_favorite_folders() -> Vec<FavoriteFolder> {
+    let home = home_dir();
+    vec![
+        FavoriteFolder { name: "Home".into(), path: home.to_string_lossy().into_owned() },
+        FavoriteFolder { name: "Downloads".into(), path: home.join("Downloads").to_string_lossy().into_owned() },
+        FavoriteFolder { name: "Documents".into(), path: home.join("Documents").to_string_lossy().into_owned() },
+        FavoriteFolder { name: "Desktop".into(), path: home.join("Desktop").to_string_lossy().into_owned() },
+        FavoriteFolder {
+            name: "Screenshots".into(),
+            path: home.join("Pictures").join("Screenshots").to_string_lossy().into_owned(),
+        },
+    ]
+}
+
+/// Supported AI provider families.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    Claude,
+    ChatGpt,
+    /// Deprecated: ignored since v4.2
+    Gemini,
+    /// Deprecated: ignored since v4.2
+    Antigravity,
+    OpenCode,
+    #[default]
+    Custom,
+}
+
+impl AiProviderKind {
+    /// Whether usage for this provider is still collected and displayed.
+    pub fn is_tracked(self) -> bool {
+        !matches!(self, Self::Gemini | Self::Antigravity)
+    }
+}
+
+/// Where an AI account's quota metrics are fetched from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiSourceKind {
+    T3Cache,
+    ClaudeOAuth,
+    CodexAuth,
+    GeminiCli,
+    #[default]
+    CustomJson,
+}
+
+/// User-configured AI account quota entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiAccountConfig {
+    pub label: String,
+    pub provider: AiProviderKind,
+    pub source: AiSourceKind,
+    pub path_or_url: String,
+    pub enabled: bool,
+}
+
+impl Default for AiAccountConfig {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            provider: AiProviderKind::Custom,
+            source: AiSourceKind::CustomJson,
+            path_or_url: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Single rate-limit window (e.g. 5h session, 7d weekly, monthly quota).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiWindowLimit {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub used_percent: f32,
+    pub window_mins: u32,
+    pub resets_at_iso: Option<String>,
+    pub resets_in_text: String,
+}
+
+/// Coarse classification of an AI quota window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowSpan {
+    FiveHour,
+    Weekly,
+    Other,
+}
+
+impl AiWindowLimit {
+    /// Remaining capacity in percent (`100 - used`, clamped to `0..=100`).
+    pub fn left_percent(&self) -> f32 {
+        (100.0 - self.used_percent).clamp(0.0, 100.0)
+    }
+
+    /// Remaining capacity at `now_epoch`; a window whose reset time has passed is full again.
+    pub fn left_at(&self, now_epoch: i64) -> f32 {
+        match self.resets_at_iso.as_deref().and_then(iso_to_epoch) {
+            Some(reset) if reset <= now_epoch => 100.0,
+            _ => self.left_percent(),
+        }
+    }
+
+    /// Classifies the window by `id`, then `kind`, then `window_mins`.
+    pub fn span(&self) -> WindowSpan {
+        match self.id.as_str() {
+            "five_hour" | "primary" => return WindowSpan::FiveHour,
+            "seven_day" | "secondary" => return WindowSpan::Weekly,
+            _ => {}
+        }
+        if self.kind.eq_ignore_ascii_case("session") {
+            return WindowSpan::FiveHour;
+        }
+        if self.kind.eq_ignore_ascii_case("weekly") {
+            return WindowSpan::Weekly;
+        }
+        match self.window_mins {
+            1..=720 => WindowSpan::FiveHour,
+            2881..=20160 => WindowSpan::Weekly,
+            _ => WindowSpan::Other,
+        }
+    }
+}
+
+/// Parses an RFC 3339 / ISO 8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) to Unix seconds.
+fn iso_to_epoch(iso: &str) -> Option<i64> {
+    let s = iso.trim().as_bytes();
+    if s.len() < 19 || !matches!(s[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    let num = |a: usize, b: usize| -> Option<i64> {
+        std::str::from_utf8(s.get(a..b)?).ok()?.parse::<i64>().ok()
+    };
+    let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if s[4] != b'-' || s[7] != b'-' || s[13] != b':' || s[16] != b':' || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut i = 19;
+    if s.get(i) == Some(&b'.') {
+        i += 1;
+        while s.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    let offset = match s.get(i) {
+        None | Some(b'Z') | Some(b'z') => 0,
+        Some(&sign @ (b'+' | b'-')) => {
+            let (oh, om) = (num(i + 1, i + 3)?, num(i + 4, i + 6)?);
+            let off = oh * 3600 + om * 60;
+            if sign == b'+' { off } else { -off }
+        }
+        _ => return None,
+    };
+    // Howard Hinnant's days_from_civil.
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + sec - offset)
+}
+
+/// Aggregated usage state for a single AI account/profile.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiAccountUsage {
+    pub id: String,
+    pub label: String,
+    pub provider: AiProviderKind,
+    pub plan_label: String,
+    pub status: String,
+    pub windows: Vec<AiWindowLimit>,
+    pub reset_credits: u32,
+    pub checked_at_iso: String,
+    pub error: Option<String>,
+}
+
+impl AiAccountUsage {
+    /// The 5-hour (session) window, if reported.
+    pub fn five_hour(&self) -> Option<&AiWindowLimit> {
+        self.windows.iter().find(|w| w.span() == WindowSpan::FiveHour)
+    }
+
+    /// The weekly window, if reported.
+    pub fn weekly(&self) -> Option<&AiWindowLimit> {
+        self.windows.iter().find(|w| w.span() == WindowSpan::Weekly)
+    }
+
+    /// Minimum remaining % over the 5-hour and weekly windows, falling back to all windows.
+    pub fn min_left(&self, now_epoch: i64) -> Option<f32> {
+        let min = |it: &mut dyn Iterator<Item = &AiWindowLimit>| {
+            it.map(|w| w.left_at(now_epoch)).fold(None, |acc: Option<f32>, l| Some(acc.map_or(l, |a| a.min(l))))
+        };
+        min(&mut self.five_hour().into_iter().chain(self.weekly())).or_else(|| min(&mut self.windows.iter()))
+    }
+}
+
+/// Complete multi-account AI usage snapshot consumed by the top bar & AI Usage hub.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AiUsageSnapshot {
+    pub accounts: Vec<AiAccountUsage>,
+    /// Tightest remaining % across all accounts/windows.
+    pub min_left_pct: f32,
+    /// `"{account} · {window}"` of the tightest window.
+    pub tightest_label: String,
+    /// Max over ready accounts of [`AiAccountUsage::min_left`].
+    pub best_left_pct: Option<f32>,
+    pub last_updated_epoch: u64,
+}
+
+/// Calendar feed source kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarKind {
+    Dayforce,
+    Proton,
+    #[default]
+    Custom,
+}
+
+/// Configured calendar feed (ICS HTTPS URL or local `.ics` file path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarFeedConfig {
+    pub name: String,
+    pub kind: CalendarKind,
+    pub source: String,
+    pub color_hex: u32,
+    pub enabled: bool,
+}
+
+impl Default for CalendarFeedConfig {
+    fn default() -> Self {
+        Self { name: String::new(), kind: CalendarKind::Custom, source: String::new(), color_hex: 0x56CCF2FF, enabled: true }
+    }
+}
+
+/// Normalized calendar event or work shift.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    pub id: String,
+    pub title: String,
+    pub calendar_name: String,
+    pub kind: CalendarKind,
+    pub color_hex: u32,
+    pub start_epoch: i64,
+    pub end_epoch: i64,
+    pub all_day: bool,
+    pub location: String,
+    pub notes: String,
+}
+
+/// Live schedule summary and upcoming events for the Schedule hub and top bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleSnapshot {
+    pub current_event: Option<CalendarEvent>,
+    pub next_event: Option<CalendarEvent>,
+    pub bar_summary: String,
+    pub today: Vec<CalendarEvent>,
+    pub upcoming_7d: Vec<CalendarEvent>,
+    pub feed_errors: Vec<String>,
+    pub last_sync_epoch: u64,
+}
+
+/// Per-game OBS automation profile & optional companion script.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObsGameProfile {
+    pub name: String,
+    pub process_name: String,
+    pub obs_profile: String,
+    pub obs_collection: String,
+    pub obs_scene: String,
+    pub auto_replay_buffer: bool,
+    pub enable_input_overlay: bool,
+    pub overlay_source_name: Option<String>,
+    pub pre_script: Option<String>,
+    pub post_script: Option<String>,
+}
+
+/// OBS Studio controller configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObsConfig {
+    pub exe_path: String,
+    pub host: String,
+    pub port: u16,
+    pub auto_read_ws_config: bool,
+    pub overlay_enabled: bool,
+    pub overlay_x: i32,
+    pub overlay_y: i32,
+    pub game_profiles: Vec<ObsGameProfile>,
+}
+
+impl Default for ObsConfig {
+    fn default() -> Self {
+        Self {
+            exe_path: r"C:\Program Files\obs-studio\bin\64bit\obs64.exe".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 4455,
+            auto_read_ws_config: true,
+            overlay_enabled: false,
+            overlay_x: 40,
+            overlay_y: 40,
+            game_profiles: vec![ObsGameProfile {
+                name: "Default Game Replay (30s)".to_string(),
+                process_name: String::new(),
+                obs_profile: "Game_Replay_30s".to_string(),
+                obs_collection: "Game_Replay_30s".to_string(),
+                obs_scene: "Game".to_string(),
+                auto_replay_buffer: true,
+                enable_input_overlay: false,
+                overlay_source_name: None,
+                pre_script: None,
+                post_script: None,
+            }],
+        }
+    }
+}
+
+/// Custom CLI toggle for any third-party VPN client.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomVpnCommand {
+    pub name: String,
+    pub connect_cmd: String,
+    pub disconnect_cmd: String,
+}
+
+/// VPN controller configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VpnConfig {
+    pub proton_exe: String,
+    pub custom_toggles: Vec<CustomVpnCommand>,
+}
+
+impl Default for VpnConfig {
+    fn default() -> Self {
+        Self {
+            proton_exe: r"C:\Program Files\Proton\VPN\ProtonVPN.Launcher.exe".to_string(),
+            custom_toggles: Vec::new(),
+        }
+    }
+}
+
+/// Custom parameterized web search / quicklink triggered with `@<keyword> <query>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuicklinkConfig {
+    pub keyword: String,
+    pub name: String,
+    pub url_template: String,
+}
+
+/// Default web quicklinks inspired by Raycast Quicklinks.
+pub fn default_quicklinks() -> Vec<QuicklinkConfig> {
+    [
+        ("g", "Google Search", "https://www.google.com/search?q={query}"),
+        ("yt", "YouTube Search", "https://www.youtube.com/results?search_query={query}"),
+        ("gh", "GitHub Search", "https://github.com/search?q={query}"),
+        ("r", "Reddit Search", "https://www.reddit.com/search/?q={query}"),
+        ("w", "Wikipedia", "https://en.wikipedia.org/wiki/Special:Search?search={query}"),
+        ("gpt", "ChatGPT", "https://chatgpt.com/?q={query}"),
+        ("claude", "Claude", "https://claude.ai/new?q={query}"),
+        ("gemini", "Gemini", "https://gemini.google.com/app"),
+    ]
+    .into_iter()
+    .map(|(k, n, u)| QuicklinkConfig {
+        keyword: k.to_string(),
+        name: n.to_string(),
+        url_template: u.to_string(),
+    })
+    .collect()
+}
+
+/// Reusable text snippet copied on demand via `;<keyword>` in the launcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnippetConfig {
+    pub keyword: String,
+    pub name: String,
+    pub text: String,
+}
+
+/// Default pinned commands/executables displayed on the empty-query Bento Start Deck.
+pub fn default_pinned_apps() -> Vec<String> {
+    vec!["explorer.exe".to_string(), "wt.exe".to_string(), "ms-settings:".to_string()]
+}
+
+/// Surface elevation aesthetic applied across panels and pills.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceStyle {
+    Matte,
+    #[default]
+    Elevated,
+    Oled,
+    Glass,
+}
+
+/// User typography preferences resolved through [`DesignTokens`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypographyConfig {
+    pub font_family: String,
+    pub mono_font: String,
+    pub ui_scale: f32,
+    pub base_font_size: f32,
+    pub bar_font_size: f32,
+    pub weight: u16,
+}
+
+impl Default for TypographyConfig {
+    fn default() -> Self {
+        Self {
+            font_family: "Segoe UI Variable Text".into(),
+            mono_font: "Cascadia Mono".into(),
+            ui_scale: 1.0,
+            base_font_size: 13.0,
+            bar_font_size: 12.0,
+            weight: 400,
+        }
+    }
+}
+
+/// Visual spacing, border, shadow and corner radius preferences.
+fn default_corner_smoothing() -> f32 {
+    0.6
+}
+
+pub(crate) fn default_true() -> bool {
+    true
+}
+
+fn default_translate_target() -> String {
+    "en".to_string()
+}
+
+/// Floating panel & bar geometry and surface tokens persisted under `[appearance]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceConfig {
+    pub surface_style: SurfaceStyle,
+    pub corner_radius: f32,
+    pub bar_padding_h: f32,
+    pub bar_gap: f32,
+    pub pill_radius: f32,
+    #[serde(default = "default_corner_smoothing")]
+    pub corner_smoothing: f32,
+    pub border_width: f32,
+    pub shadow_strength: f32,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            surface_style: SurfaceStyle::Elevated,
+            corner_radius: 12.0,
+            bar_padding_h: 8.0,
+            bar_gap: 6.0,
+            pill_radius: 8.0,
+            corner_smoothing: 0.6,
+            border_width: 1.0,
+            shadow_strength: 1.0,
+        }
+    }
+}
+
+/// Clamped runtime design tokens derived from [`Config`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignTokens {
+    pub palette: ThemePalette,
+    pub accent2: u32,
+    pub surface_hi: u32,
+    pub surface_style: SurfaceStyle,
+    pub opacity: f32,
+    pub font_family: String,
+    pub mono_font: String,
+    pub ui_scale: f32,
+    pub weight: u16,
+    pub title_size: f32,
+    pub body_size: f32,
+    pub small_size: f32,
+    pub tiny_size: f32,
+    pub bar_size: f32,
+    pub bar_height: f32,
+    pub corner_radius: f32,
+    pub pill_radius: f32,
+    pub corner_smoothing: f32,
+    pub window_radius: f32,
+    pub bar_padding_h: f32,
+    pub bar_gap: f32,
+    pub border_width: f32,
+    pub shadow_strength: f32,
+}
+
+impl DesignTokens {
+    /// Snap arbitrary weights to real Segoe UI Variable faces `[300, 400, 500, 600, 700]`.
+    pub fn snap_weight(w: u16) -> u16 {
+        const FACES: [u16; 5] = [300, 400, 500, 600, 700];
+        *FACES
+            .iter()
+            .min_by_key(|&&f| f.abs_diff(w))
+            .unwrap_or(&400)
+    }
+
+    /// Derive clamped, validated tokens from a [`Config`].
+    pub fn from_config(cfg: &Config) -> Self {
+        let mut pal = cfg.theme.palette();
+        let opacity = cfg.opacity.clamp(0.5, 1.0);
+        match cfg.appearance.surface_style {
+            SurfaceStyle::Oled => {
+                pal.bar_bg = 0x000000F5;
+                pal.panel_bg = 0x050507FC;
+            }
+            SurfaceStyle::Glass => {
+                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, (218.0 * opacity).round() as u8);
+                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, (232.0 * opacity).round() as u8);
+            }
+            SurfaceStyle::Matte => {
+                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, 0xFF);
+                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, 0xFF);
+            }
+            SurfaceStyle::Elevated => {}
+        }
+        let ui_scale = cfg.typography.ui_scale.clamp(0.85, 1.35);
+        let body_size = cfg.typography.base_font_size.clamp(11.0, 18.0) * ui_scale;
+        let bar_size = cfg.typography.bar_font_size.clamp(10.5, 16.0) * ui_scale;
+        let corner_radius = cfg.appearance.corner_radius.clamp(0.0, 16.0);
+        let pill_radius = cfg.appearance.pill_radius.clamp(0.0, 14.0);
+        let corner_smoothing = cfg.appearance.corner_smoothing.clamp(0.0, 0.6);
+        let window_radius = (corner_radius * 1.5).min(22.0);
+        Self {
+            palette: pal,
+            accent2: cfg.theme.accent2(),
+            surface_hi: cfg.theme.surface_hi(),
+            surface_style: cfg.appearance.surface_style,
+            opacity,
+            font_family: if cfg.typography.font_family.trim().is_empty() {
+                "Segoe UI Variable Text".into()
+            } else {
+                cfg.typography.font_family.clone()
+            },
+            mono_font: if cfg.typography.mono_font.trim().is_empty() {
+                "Cascadia Mono".into()
+            } else {
+                cfg.typography.mono_font.clone()
+            },
+            ui_scale,
+            weight: Self::snap_weight(cfg.typography.weight),
+            title_size: (body_size * 1.38).round(),
+            body_size,
+            small_size: (body_size * 0.88).max(10.0),
+            tiny_size: (body_size * 0.78).max(9.5),
+            bar_size,
+            bar_height: (cfg.bar_height.clamp(24, 56)) as f32,
+            corner_radius,
+            pill_radius,
+            corner_smoothing,
+            window_radius,
+            bar_padding_h: cfg.appearance.bar_padding_h.clamp(4.0, 18.0),
+            bar_gap: cfg.appearance.bar_gap.clamp(2.0, 14.0),
+            border_width: cfg.appearance.border_width.clamp(0.0, 2.0),
+            shadow_strength: cfg.appearance.shadow_strength.clamp(0.0, 1.5),
+        }
+    }
+}
+
+/// Top bar placement zone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarZone {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Presentation style for an individual bar module.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarDisplayMode {
+    #[default]
+    IconAndText,
+    IconOnly,
+    TextOnly,
+}
+
+/// Built-in or custom top bar module identifiers.
+///
+/// Serialized as a snake_case string (`"clock"`) or `{ custom = "name" }`. Unknown strings written by
+/// a newer build load as [`BarModuleId::Unknown`] and are written back verbatim, never dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BarModuleId {
+    Clock,
+    Cpu,
+    Ram,
+    Gpu,
+    Network,
+    Audio,
+    Keyboard,
+    AiUsage,
+    Schedule,
+    Obs,
+    Gaming,
+    Focus,
+    Files,
+    Captures,
+    Notifications,
+    Lens,
+    Launcher,
+    Settings,
+    Custom(String),
+    /// v5: foreground app name next to the launcher.
+    AppTitle,
+    /// v5: Wi-Fi / volume / battery cluster opening the Control Center.
+    StatusCluster,
+    /// v5: overflow tray icons.
+    TrayPeek,
+    /// v5: anchor slot of the live activity island.
+    Island,
+    /// A module id this build does not know; round-trips unchanged.
+    Unknown(String),
+}
+
+impl BarModuleId {
+    /// Every named (unit) variant with its serialized key.
+    const NAMED: [(&'static str, BarModuleId); 22] = [
+        ("clock", Self::Clock),
+        ("cpu", Self::Cpu),
+        ("ram", Self::Ram),
+        ("gpu", Self::Gpu),
+        ("network", Self::Network),
+        ("audio", Self::Audio),
+        ("keyboard", Self::Keyboard),
+        ("ai_usage", Self::AiUsage),
+        ("schedule", Self::Schedule),
+        ("obs", Self::Obs),
+        ("gaming", Self::Gaming),
+        ("focus", Self::Focus),
+        ("files", Self::Files),
+        ("captures", Self::Captures),
+        ("notifications", Self::Notifications),
+        ("lens", Self::Lens),
+        ("launcher", Self::Launcher),
+        ("settings", Self::Settings),
+        ("app_title", Self::AppTitle),
+        ("status_cluster", Self::StatusCluster),
+        ("tray_peek", Self::TrayPeek),
+        ("island", Self::Island),
+    ];
+
+    /// Parses a serialized key; unknown keys map to [`BarModuleId::Unknown`].
+    pub fn from_key(key: &str) -> Self {
+        Self::NAMED
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or_else(|| Self::Unknown(key.to_owned()), |(_, id)| id.clone())
+    }
+
+    /// Serialized key of a named or unknown variant; `None` for [`BarModuleId::Custom`].
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Self::Unknown(s) => Some(s),
+            Self::Custom(_) => None,
+            named => Self::NAMED.iter().find(|(_, id)| id == named).map(|(k, _)| *k),
+        }
+    }
+
+    /// Telemetry readouts that v5 hides by default (they live in hubs and the Control Center).
+    pub fn is_telemetry(&self) -> bool {
+        matches!(self, Self::Cpu | Self::Ram | Self::Gpu | Self::Network | Self::Audio | Self::Keyboard | Self::AiUsage)
+    }
+}
+
+impl Serialize for BarModuleId {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Custom(name) => {
+                let mut map = ser.serialize_map(Some(1))?;
+                map.serialize_entry("custom", name)?;
+                map.end()
+            }
+            other => ser.serialize_str(other.key().unwrap_or_default()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BarModuleId {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = BarModuleId;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a bar module name or { custom = \"name\" }")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<BarModuleId, E> {
+                Ok(BarModuleId::from_key(v))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<BarModuleId, A::Error> {
+                let mut out = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "custom" && out.is_none() {
+                        out = Some(BarModuleId::Custom(map.next_value::<String>()?));
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        out.get_or_insert(BarModuleId::Unknown(key));
+                    }
+                }
+                out.ok_or_else(|| serde::de::Error::custom("empty bar module id"))
+            }
+        }
+        de.deserialize_any(V)
+    }
+}
+
+/// Bar module metadata configured in [`BarLayoutConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarModuleConfig {
+    pub id: BarModuleId,
+    pub zone: BarZone,
+    pub order: u16,
+    pub visible: bool,
+    pub display_mode: BarDisplayMode,
+    pub icon: Option<String>,
+    pub label: Option<String>,
+    /// Lower number stays visible longer during overflow drop (`0` = never drop).
+    pub priority: u8,
+}
+
+impl Default for BarModuleConfig {
+    fn default() -> Self {
+        Self {
+            id: BarModuleId::Launcher,
+            zone: BarZone::Left,
+            order: 0,
+            visible: true,
+            display_mode: BarDisplayMode::IconAndText,
+            icon: None,
+            label: None,
+            priority: 50,
+        }
+    }
+}
+
+/// Ordered bar layout across left, center, and right zones.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarLayoutConfig {
+    /// Layout schema; `0` = written before v5 (see `aether_config::migrate_v4_to_v5`).
+    #[serde(default)]
+    pub version: u8,
+    pub modules: Vec<BarModuleConfig>,
+}
+
+/// Current [`BarLayoutConfig::version`].
+pub const BAR_LAYOUT_VERSION: u8 = 5;
+
+fn bar_module(
+    id: BarModuleId,
+    zone: BarZone,
+    order: u16,
+    visible: bool,
+    display_mode: BarDisplayMode,
+    priority: u8,
+) -> BarModuleConfig {
+    BarModuleConfig { id, zone, order, visible, display_mode, icon: None, label: None, priority }
+}
+
+impl Default for BarLayoutConfig {
+    fn default() -> Self {
+        Self::v5_default()
+    }
+}
+
+impl BarLayoutConfig {
+    /// The v4 shipping layout (18 modules, telemetry visible), kept for migration and tests.
+    pub fn v4_default() -> Self {
+        use BarDisplayMode::{IconAndText, IconOnly};
+        use BarModuleId::*;
+        use BarZone::{Center, Left, Right};
+        let m = bar_module;
+        Self {
+            version: 0,
+            modules: vec![
+                m(Launcher, Left, 10, true, IconOnly, 5),
+                m(Cpu, Left, 20, true, IconAndText, 20),
+                m(Ram, Left, 30, true, IconAndText, 25),
+                m(Gpu, Left, 40, true, IconAndText, 45),
+                m(Network, Left, 50, true, IconAndText, 60),
+                m(Audio, Left, 60, true, IconAndText, 30),
+                m(Keyboard, Left, 70, true, IconAndText, 70),
+                m(Schedule, Center, 10, true, IconAndText, 10),
+                m(Focus, Center, 20, true, IconAndText, 35),
+                m(Gaming, Right, 10, true, IconAndText, 40),
+                m(Obs, Right, 20, true, IconAndText, 42),
+                m(AiUsage, Right, 30, true, IconAndText, 38),
+                m(Captures, Right, 40, true, IconOnly, 55),
+                m(Files, Right, 50, true, IconOnly, 65),
+                m(Lens, Right, 60, true, IconOnly, 50),
+                m(Settings, Right, 70, true, IconOnly, 48),
+                m(Notifications, Right, 80, false, IconOnly, 46),
+                m(Clock, Right, 90, true, IconAndText, 0),
+            ],
+        }
+    }
+
+    /// The v5 layout: launcher + app title + focus | clock + island | gaming, OBS, captures,
+    /// tray peek and the status cluster. Every v4 telemetry/utility module stays listed but hidden.
+    pub fn v5_default() -> Self {
+        use BarDisplayMode::{IconAndText, IconOnly, TextOnly};
+        use BarModuleId::*;
+        use BarZone::{Center, Left, Right};
+        let m = bar_module;
+        Self {
+            version: BAR_LAYOUT_VERSION,
+            modules: vec![
+                m(Launcher, Left, 10, true, IconOnly, 5),
+                m(AppTitle, Left, 20, true, TextOnly, 30),
+                m(Focus, Left, 30, true, IconAndText, 35),
+                m(Clock, Center, 10, true, IconAndText, 0),
+                m(Island, Center, 20, true, TextOnly, 1),
+                m(Gaming, Right, 10, true, IconAndText, 40),
+                m(Obs, Right, 20, true, IconAndText, 42),
+                m(Captures, Right, 30, true, IconOnly, 55),
+                m(TrayPeek, Right, 40, true, IconOnly, 60),
+                m(StatusCluster, Right, 50, true, IconOnly, 2),
+                m(Cpu, Left, 100, false, IconAndText, 20),
+                m(Ram, Left, 110, false, IconAndText, 25),
+                m(Gpu, Left, 120, false, IconAndText, 45),
+                m(Network, Left, 130, false, IconAndText, 60),
+                m(Audio, Left, 140, false, IconAndText, 30),
+                m(Keyboard, Left, 150, false, IconAndText, 70),
+                m(Schedule, Center, 100, false, IconAndText, 10),
+                m(AiUsage, Right, 100, false, IconAndText, 38),
+                m(Files, Right, 110, false, IconOnly, 65),
+                m(Lens, Right, 120, false, IconOnly, 50),
+                m(Settings, Right, 130, false, IconOnly, 48),
+                m(Notifications, Right, 140, false, IconOnly, 46),
+            ],
+        }
+    }
+}
+
+/// Action triggered when dwelling on a screen hot corner.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerAction {
+    #[default]
+    None,
+    Launcher,
+    Dock,
+    Captures,
+    Obs,
+    Gaming,
+    Settings,
+    NotificationCenter,
+    Lens,
+    /// Minimizes every app window; the next trigger restores exactly those windows.
+    ShowDesktop,
+}
+
+/// Hot-corner trigger detection mechanism.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CornerDetectionMode {
+    #[default]
+    AdaptivePoll,
+    Sentinel,
+}
+
+/// Hot corners configuration (disabled by default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotCornersConfig {
+    pub enabled: bool,
+    pub mode: CornerDetectionMode,
+    pub dwell_ms: u32,
+    pub top_left: CornerAction,
+    pub top_right: CornerAction,
+    pub bottom_left: CornerAction,
+    pub bottom_right: CornerAction,
+    pub edge_margin_px: i32,
+}
+
+impl Default for HotCornersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: CornerDetectionMode::AdaptivePoll,
+            dwell_ms: 120,
+            top_left: CornerAction::None,
+            top_right: CornerAction::None,
+            bottom_left: CornerAction::Launcher,
+            bottom_right: CornerAction::Dock,
+            edge_margin_px: 4,
+        }
+    }
+}
+
+/// Floating App Dock screen anchor edge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockPosition {
+    #[default]
+    Bottom,
+    Left,
+    Right,
+}
+
+/// Floating ULW App Dock configuration (disabled by default).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub position: DockPosition,
+    pub hotkey: String,
+    pub icon_size: f32,
+    pub show_labels: bool,
+    pub pin_apps: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_hide: bool,
+    #[serde(default = "default_true")]
+    pub stacks: bool,
+    /// Trailing Recycle Bin tile.
+    #[serde(default = "default_true")]
+    pub trash: bool,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: DockPosition::Bottom,
+            hotkey: "Win+Alt+D".into(),
+            // v5 grid: 40 / 48 / 56 (`dock::layout::snap_icon` maps older sizes onto it).
+            icon_size: 48.0,
+            show_labels: false,
+            pin_apps: default_pinned_apps(),
+            auto_hide: true,
+            stacks: true,
+            trash: true,
+        }
+    }
+}
+
+/// Windows native taskbar management mode (opt-in only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarMode {
+    #[default]
+    Untouched,
+    AutoHide,
+    Replace,
+}
+
+/// Opt-in Windows desktop integration flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    pub taskbar_mode: TaskbarMode,
+    pub replace_win_s: bool,
+    pub win_n_button: bool,
+    pub first_run_banner_dismissed: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            taskbar_mode: TaskbarMode::Untouched,
+            replace_win_s: false,
+            win_n_button: false,
+            first_run_banner_dismissed: false,
+        }
+    }
+}
+
+/// Unified Media Hub & privacy-first Clipboard configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaConfig {
+    pub discord_limit_mb: u32,
+    pub watch_downloads: bool,
+    pub watch_obs: bool,
+    pub downloads_dir: Option<String>,
+    pub obs_recordings_dir: Option<String>,
+    pub replay_toast_enabled: bool,
+    pub replay_toast_secs: u32,
+    pub clipboard_max_items: usize,
+    pub clipboard_max_ram_mb: usize,
+    pub clipboard_disk_cache: bool,
+    #[serde(default = "default_true")]
+    pub capture_popups: bool,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            discord_limit_mb: 10,
+            watch_downloads: true,
+            watch_obs: true,
+            downloads_dir: None,
+            obs_recordings_dir: None,
+            replay_toast_enabled: true,
+            replay_toast_secs: 6,
+            clipboard_max_items: 40,
+            clipboard_max_ram_mb: 24,
+            clipboard_disk_cache: false,
+            capture_popups: true,
+        }
+    }
+}
+
+/// Dedicated Gaming Hub & RTSS FPS cap configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GamingConfig {
+    pub rtss_exe: String,
+    pub default_fps_cap: Option<u32>,
+    pub auto_cap_margin_hz: u32,
+    pub extra_game_dirs: Vec<String>,
+    #[serde(default)]
+    pub presentmon_fallback: bool,
+}
+
+impl Default for GamingConfig {
+    fn default() -> Self {
+        Self {
+            rtss_exe: r"C:\Program Files (x86)\RivaTuner Statistics Server\RTSS.exe".into(),
+            default_fps_cap: None,
+            auto_cap_margin_hz: 3,
+            extra_game_dirs: Vec::new(),
+            presentmon_fallback: false,
+        }
+    }
+}
+
+/// Privacy-disclosed web lookup settings for launcher currency & translation answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherWebConfig {
+    #[serde(default = "default_true")]
+    pub fx_enabled: bool,
+    #[serde(default = "default_true")]
+    pub translate_enabled: bool,
+    pub fx_default_target: String,
+    #[serde(default = "default_translate_target")]
+    pub translate_default_target: String,
+}
+
+impl Default for LauncherWebConfig {
+    fn default() -> Self {
+        Self {
+            fx_enabled: true,
+            translate_enabled: true,
+            fx_default_target: String::new(),
+            translate_default_target: "en".to_string(),
+        }
+    }
+}
+
+/// Persisted user configuration stored at `%APPDATA%\AetherShell\config.v3.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub monitor: MonitorTarget,
+    pub edge: BarEdge,
+    pub bar_height: i32,
+    pub theme: ThemeName,
+    pub opacity: f32,
+    /// Empty = resolve `FOLDERID_Screenshots` at runtime; explicit paths are preserved.
+    #[serde(default)]
+    pub screenshots_dir: String,
+    pub launcher_hotkey: String,
+    pub show_seconds: bool,
+    pub pomodoro_focus_mins: u32,
+    pub pomodoro_break_mins: u32,
+    pub game_executables: Vec<String>,
+    pub animations_enabled: bool,
+    pub preferred_terminal: String,
+    pub preferred_file_manager: String,
+    pub everything_exe: String,
+    pub localsend_exe: String,
+    pub auto_discover_t3_caches: bool,
+    pub favorite_folders: Vec<FavoriteFolder>,
+    pub ai_accounts: Vec<AiAccountConfig>,
+    pub calendar_feeds: Vec<CalendarFeedConfig>,
+    pub obs: ObsConfig,
+    pub vpn: VpnConfig,
+    pub replace_win_key: bool,
+    pub lens_hotkey: String,
+    pub lens_search_engine: String,
+    pub lens_auto_search: bool,
+    pub quicklinks: Vec<QuicklinkConfig>,
+    pub snippets: Vec<SnippetConfig>,
+    pub pinned_apps: Vec<String>,
+    pub typography: TypographyConfig,
+    pub appearance: AppearanceConfig,
+    pub bar_layout: BarLayoutConfig,
+    pub hot_corners: HotCornersConfig,
+    pub dock: DockConfig,
+    pub desktop: DesktopConfig,
+    pub media: MediaConfig,
+    pub gaming: GamingConfig,
+    #[serde(default)]
+    pub launcher_web: LauncherWebConfig,
+    /// v5 app menu (Launcher `Apps` mode) pins and recents.
+    #[serde(default)]
+    pub app_menu: AppMenuConfig,
+    /// Schema version written by the last migration; `0` = pre-v5 file.
+    #[serde(default)]
+    pub config_version: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            monitor: MonitorTarget::Primary,
+            edge: BarEdge::Top,
+            bar_height: 32,
+            theme: ThemeName::Slate,
+            opacity: 0.94,
+            screenshots_dir: String::new(),
+            launcher_hotkey: "Alt+Space".to_string(),
+            show_seconds: true,
+            pomodoro_focus_mins: 25,
+            pomodoro_break_mins: 5,
+            game_executables: Vec::new(),
+            animations_enabled: true,
+            preferred_terminal: "wt.exe".to_string(),
+            preferred_file_manager: "explorer.exe".into(),
+            everything_exe: String::new(),
+            localsend_exe: r"C:\Program Files\LocalSend\localsend_app.exe".to_string(),
+            auto_discover_t3_caches: true,
+            favorite_folders: default_favorite_folders(),
+            ai_accounts: Vec::new(),
+            calendar_feeds: Vec::new(),
+            obs: ObsConfig::default(),
+            vpn: VpnConfig::default(),
+            replace_win_key: false,
+            lens_hotkey: "Win+Alt+Q".to_string(),
+            lens_search_engine: "google".to_string(),
+            lens_auto_search: true,
+            quicklinks: default_quicklinks(),
+            snippets: Vec::new(),
+            pinned_apps: default_pinned_apps(),
+            typography: TypographyConfig::default(),
+            appearance: AppearanceConfig::default(),
+            bar_layout: BarLayoutConfig::default(),
+            hot_corners: HotCornersConfig::default(),
+            dock: DockConfig::default(),
+            desktop: DesktopConfig::default(),
+            media: MediaConfig::default(),
+            gaming: GamingConfig::default(),
+            launcher_web: LauncherWebConfig::default(),
+            app_menu: AppMenuConfig::default(),
+            config_version: CONFIG_VERSION,
+        }
+    }
+}
+
+impl Config {
+    /// Directory under `%APPDATA%\AetherShell` holding config and state JSON files.
+    pub fn app_dir() -> PathBuf {
+        dirs::config_dir()
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("AetherShell")
+    }
+}
+
+/// Real-time CPU usage and per-core breakdown (zero GPU polling).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CpuSnapshot {
+    pub usage_pct: f32,
+    pub per_core: Vec<f32>,
+    pub freq_mhz: u64,
+    pub cores_physical: usize,
+    pub cores_logical: usize,
+    pub brand: String,
+}
+
+/// Physical RAM and swap statistics in bytes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemorySnapshot {
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub usage_pct: f32,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+}
+
+/// Single mounted volume capacity snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskSnapshot {
+    pub mount: String,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    pub fs: String,
+}
+
+/// Network throughput and active interface summary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkSnapshot {
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub interface_name: String,
+}
+
+/// Running process entry sorted by memory usage.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub name: String,
+    pub memory_bytes: u64,
+    pub cpu_pct: f32,
+}
+
+/// Default playback endpoint audio state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSnapshot {
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub device_name: String,
+}
+
+/// Hardware audio flow direction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioFlow {
+    #[default]
+    Render,
+    Capture,
+}
+
+/// Hardware playback or capture endpoint with volume and peak meter.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioDeviceItem {
+    pub id: String,
+    pub name: String,
+    pub flow: AudioFlow,
+    pub is_default: bool,
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub peak: f32,
+}
+
+/// Software application audio session on the default playback device.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioSessionItem {
+    pub id: String,
+    pub pid: u32,
+    pub process_name: String,
+    pub display_name: String,
+    pub volume_pct: u8,
+    pub muted: bool,
+    pub peak: f32,
+}
+
+/// Full hardware + per-app software volume mixer state.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AudioMixerSnapshot {
+    pub default_output: AudioSnapshot,
+    pub default_input: AudioSnapshot,
+    pub outputs: Vec<AudioDeviceItem>,
+    pub inputs: Vec<AudioDeviceItem>,
+    pub sessions: Vec<AudioSessionItem>,
+}
+
+/// Live OBS Studio state & WebSocket telemetry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObsSnapshot {
+    pub running: bool,
+    pub ws_connected: bool,
+    pub ws_error: Option<String>,
+    pub recording: bool,
+    pub record_timecode: String,
+    pub streaming: bool,
+    pub replay_active: bool,
+    pub current_scene: String,
+    pub scenes: Vec<String>,
+    pub current_profile: String,
+    pub profiles: Vec<String>,
+    pub active_game_profile: Option<String>,
+    pub input_overlay_visible: bool,
+    pub last_replay_saved: Option<String>,
+}
+
+/// Non-blocking snapshot of keyboard & mouse input for the on-screen HUD overlay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputOverlayState {
+    pub pressed_keys: Vec<String>,
+    pub lmb: bool,
+    pub rmb: bool,
+    pub mmb: bool,
+    pub x1: bool,
+    pub x2: bool,
+    pub mouse_dx: i32,
+    pub mouse_dy: i32,
+    pub actions_per_sec: u32,
+}
+
+/// VPN tunnel family.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VpnKind {
+    Proton,
+    WindowsRas,
+    WireGuard,
+    Tailscale,
+    #[default]
+    Custom,
+}
+
+/// Single discovered VPN profile, client, or adapter.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: VpnKind,
+    pub connected: bool,
+    pub status_text: String,
+    pub adapter_name: Option<String>,
+}
+
+/// Combined VPN state for the Network hub and top bar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VpnSnapshot {
+    pub any_connected: bool,
+    pub active_name: Option<String>,
+    pub entries: Vec<VpnEntry>,
+}
+
+/// Connected external/Bluetooth device category.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Headphones,
+    Phone,
+    Tablet,
+    Audio,
+    Peripheral,
+    #[default]
+    Other,
+}
+
+/// Bluetooth or USB/MTP device with battery and quick-action links.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub connected: bool,
+    pub battery_pct: Option<u8>,
+    pub detail: String,
+    pub audio_device_id: Option<String>,
+    pub storage_path: Option<String>,
+}
+
+/// Snapshot of Bluetooth and connected mobile/audio devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicesSnapshot {
+    pub devices: Vec<ConnectedDevice>,
+}
+
+/// Discovered LocalSend LAN peer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSendPeer {
+    pub alias: String,
+    pub device_model: String,
+    pub device_type: String,
+    pub ip: String,
+    pub port: u16,
+    pub protocol: String,
+    pub last_seen_epoch: u64,
+}
+
+/// LocalSend daemon/app status and live discovered peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSendSnapshot {
+    pub installed: bool,
+    pub running: bool,
+    pub listening: bool,
+    pub peers: Vec<LocalSendPeer>,
+    pub receive_dir: String,
+}
+
+/// File or directory item shown in Downloads / Recent / Everything results.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub dir: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub modified_epoch: u64,
+}
+
+/// Recently installed Windows application discovered from Uninstall registry keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledAppEntry {
+    pub name: String,
+    pub version: String,
+    pub install_date: String,
+    pub install_location: String,
+}
+
+/// Aggregated state for the Files & Quick-Tools hub.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilesHubSnapshot {
+    pub everything_running: bool,
+    pub everything_installed: bool,
+    pub favorites: Vec<FavoriteFolder>,
+    pub recent_downloads: Vec<FileEntry>,
+    pub recent_files: Vec<FileEntry>,
+    pub recent_installs: Vec<InstalledAppEntry>,
+    pub available_terminals: Vec<String>,
+    pub available_file_managers: Vec<String>,
+}
+
+/// Instant result returned by Voidtools Everything IPC query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EverythingResult {
+    pub name: String,
+    pub path: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+/// Zero-injection Windows PDH + PresentMon/RTSS GPU and frame pacing metrics.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuTelemetry {
+    pub active: bool,
+    pub load_pct: f32,
+    pub vram_used_bytes: u64,
+    pub process_name: String,
+    pub fps: Option<f32>,
+    pub frame_time_ms: Option<f32>,
+    pub frame_time_p99_ms: Option<f32>,
+}
+
+/// Complete telemetry snapshot consumed by the top bar and Metrics hub.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemSnapshot {
+    pub cpu: CpuSnapshot,
+    pub memory: MemorySnapshot,
+    pub disks: Vec<DiskSnapshot>,
+    pub network: NetworkSnapshot,
+    pub top_processes: Vec<ProcessEntry>,
+    pub uptime_secs: u64,
+    pub audio: AudioSnapshot,
+    pub keyboard_layout: String,
+    pub cpu_history: Vec<f32>,
+    pub ram_history: Vec<f32>,
+    pub gpu: GpuTelemetry,
+    pub gpu_history: Vec<f32>,
+}
+
+/// Recent screenshot item with pre-decoded `BGRA` pixels ready for Direct2D bitmap upload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenshotItem {
+    pub path: String,
+    pub name: String,
+    pub modified_epoch: u64,
+    pub size_bytes: u64,
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+    #[serde(skip)]
+    pub thumb_bgra: Arc<[u8]>,
+}
+
+/// Lightweight process descriptor gathered without retaining long-lived process handles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub name: String,
+    pub exe_path: String,
+    pub memory_bytes: u64,
+}
+
+/// Storefront / launcher source that registered a discovered PC game.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameLauncherKind {
+    Steam,
+    Epic,
+    HoYoPlay,
+    #[default]
+    Custom,
+}
+
+/// Installed PC game discovered across Steam, Epic, HoYoPlay, or manual config.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredGame {
+    pub id: String,
+    pub name: String,
+    pub exe_name: String,
+    pub install_dir: String,
+    pub launch_uri: String,
+    pub icon_path: Option<String>,
+    pub launcher: GameLauncherKind,
+}
+
+/// Where live FPS / frame-time telemetry comes from.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FpsSource {
+    #[default]
+    None,
+    RtssComputed,
+    RtssNative,
+    PresentMon,
+}
+
+/// Non-invasive frame-pacing telemetry derived from present/frame intervals.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FramePacingStats {
+    pub avg_fps: f32,
+    pub one_percent_low_fps: f32,
+    pub p99_frame_ms: f32,
+    pub stutter_count: u32,
+    pub sample_count: u32,
+    pub target_cap_fps: Option<u32>,
+    pub cap_holding_pct: f32,
+    #[serde(default)]
+    pub point_one_percent_low_fps: f32,
+    #[serde(default)]
+    pub live_fps: f32,
+    #[serde(default)]
+    pub frame_time_ms: f32,
+    #[serde(default)]
+    pub max_frame_ms: f32,
+    #[serde(default)]
+    pub hitch_count: u32,
+    #[serde(default)]
+    pub window_secs: f32,
+    #[serde(default)]
+    pub source: FpsSource,
+    /// Recent frame-time strip for live rendering; never serialised.
+    #[serde(skip, default = "empty_strip")]
+    pub strip: std::sync::Arc<[u16]>,
+}
+
+fn empty_strip() -> std::sync::Arc<[u16]> {
+    std::sync::Arc::from([])
+}
+
+impl Default for FramePacingStats {
+    fn default() -> Self {
+        Self {
+            avg_fps: 0.0,
+            one_percent_low_fps: 0.0,
+            p99_frame_ms: 0.0,
+            stutter_count: 0,
+            sample_count: 0,
+            target_cap_fps: None,
+            cap_holding_pct: 0.0,
+            point_one_percent_low_fps: 0.0,
+            live_fps: 0.0,
+            frame_time_ms: 0.0,
+            max_frame_ms: 0.0,
+            hitch_count: 0,
+            window_secs: 0.0,
+            source: FpsSource::None,
+            strip: empty_strip(),
+        }
+    }
+}
+
+/// Live gaming environment state (non-invasive detection only).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GameStatus {
+    pub active_game: Option<String>,
+    pub game_mode_enabled: bool,
+    pub rtss_running: bool,
+    pub obs_running: bool,
+    pub power_plan_name: String,
+}
+
+/// Availability state of the elevated RTSS profile helper.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperState {
+    Ready,
+    TaskInstalled,
+    #[default]
+    Missing,
+}
+
+/// Per-executable RTSS profile override read from `Profiles\<exe>.cfg`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RtssOverride {
+    pub exe: String,
+    pub limit: Option<f32>,
+    pub stealth: Option<bool>,
+}
+
+/// Live process actively hooked by RTSS (`RTSSSharedMemoryV2`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RtssHookedApp {
+    pub pid: u32,
+    pub exe: String,
+    pub fps: f32,
+    pub api: u16,
+    pub x64: bool,
+}
+
+/// Live Medium-IL readout of RTSS state, profile cap, overrides, and hooked games.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RtssLive {
+    pub installed: bool,
+    pub running: bool,
+    pub helper: HelperState,
+    pub api_ok: Option<bool>,
+    pub global_limit: Option<f32>,
+    pub global_from_template: bool,
+    pub detection_level: Option<u32>,
+    pub overrides: Vec<RtssOverride>,
+    pub hooked: Vec<RtssHookedApp>,
+}
+
+/// Unified gaming hub snapshot shared across `aether-games` and `aether-shell`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GameState {
+    pub status: GameStatus,
+    pub discovered: Vec<DiscoveredGame>,
+    pub pacing: FramePacingStats,
+    pub display_refresh_hz: u32,
+    pub recommended_cap_fps: u32,
+    pub elevated_helper_available: bool,
+    #[serde(default)]
+    pub rtss: RtssLive,
+}
+
+/// Media item source category displayed in the Media & Captures hub.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    #[default]
+    Screenshot,
+    ObsRecording,
+    ObsReplay,
+    Download,
+    ClipboardImage,
+}
+
+/// Visual media item (screenshot, OBS recording/replay, or download) with shared thumbnail bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaItem {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub kind: MediaKind,
+    pub modified_epoch: u64,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: Option<u64>,
+    pub thumb_width: u32,
+    pub thumb_height: u32,
+    #[serde(skip)]
+    pub thumb_bgra: Arc<[u8]>,
+}
+
+impl Default for MediaItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            path: String::new(),
+            name: String::new(),
+            kind: MediaKind::Screenshot,
+            modified_epoch: 0,
+            size_bytes: 0,
+            width: 0,
+            height: 0,
+            duration_ms: None,
+            thumb_width: 0,
+            thumb_height: 0,
+            thumb_bgra: Arc::from([]),
+        }
+    }
+}
+
+/// Payload type stored in a privacy-filtered clipboard entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardContentKind {
+    #[default]
+    Text,
+    Image,
+    Files,
+}
+
+/// Visual/privacy-filtered clipboard history item kept in bounded RAM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipboardEntry {
+    pub id: u64,
+    pub kind: ClipboardContentKind,
+    pub preview: String,
+    pub text: Option<String>,
+    pub files: Vec<String>,
+    #[serde(skip)]
+    pub image_png: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    #[serde(skip)]
+    pub thumb_bgra: Arc<[u8]>,
+    pub source_app: String,
+    pub captured_epoch: u64,
+    pub byte_size: usize,
+}
+
+impl Default for ClipboardEntry {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            kind: ClipboardContentKind::Text,
+            preview: String::new(),
+            text: None,
+            files: Vec::new(),
+            image_png: Arc::from([]),
+            width: 0,
+            height: 0,
+            thumb_bgra: Arc::from([]),
+            source_app: String::new(),
+            captured_epoch: 0,
+            byte_size: 0,
+        }
+    }
+}
+
+/// Output event captured from OBS WebSocket v5 (`EventSubscription::Outputs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObsOutputEvent {
+    ReplaySaved { path: String },
+    RecordingStopped { path: String },
+    RecordingStarted,
+    ReplayBufferState(bool),
+}
+
+/// Running window / pinned item shown on the floating App Dock.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockAppItem {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub exe_path: String,
+    pub aumid: Option<String>,
+    pub is_active: bool,
+    pub is_minimized: bool,
+    pub is_cloaked: bool,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+/// Current phase of the productivity Pomodoro timer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PomodoroPhase {
+    #[default]
+    Idle,
+    Focus,
+    Break,
+}
+
+/// Snapshot of Pomodoro timer countdown and state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PomodoroSnapshot {
+    pub phase: PomodoroPhase,
+    pub remaining_secs: u32,
+    pub total_secs: u32,
+    pub running: bool,
+}
+
+/// Persisted quick task/note item shown in Productivity hub.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuickNote {
+    pub id: u64,
+    pub text: String,
+    pub done: bool,
+    pub created_epoch: u64,
+}
+
+/// Output from the inline calculator / unit converter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalcResult {
+    pub expression: String,
+    pub display: String,
+    pub copy_value: String,
+}
+
+/// Rich inline answer kind displayed above launcher search results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerKind {
+    Calculation,
+    Currency,
+    Translation,
+}
+
+/// Structured answer card model produced alongside `items[0]` by `aether-launcher` / `worker`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherAnswer {
+    pub kind: AnswerKind,
+    pub source: String,
+    pub source_label: String,
+    pub result: String,
+    pub result_label: String,
+    pub note: String,
+    pub pending: bool,
+    pub stale: bool,
+}
+
+/// Visual badge category for launcher search results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherCategory {
+    Calculator,
+    Currency,
+    Translation,
+    App,
+    Command,
+    Clipboard,
+    WindowAction,
+    Hub,
+    File,
+    Folder,
+    Terminal,
+    Vpn,
+    Obs,
+    AudioDevice,
+    Quicklink,
+    Snippet,
+    Emoji,
+    Lens,
+    Settings,
+    Game,
+    Media,
+}
+
+impl LauncherCategory {
+    /// Short uppercase tag displayed next to each launcher item.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Calculator => "CALC",
+            Self::Currency => "FX",
+            Self::Translation => "TR",
+            Self::App => "APP",
+            Self::Command => "CMD",
+            Self::Clipboard => "CLIP",
+            Self::WindowAction => "WIN",
+            Self::Hub => "HUB",
+            Self::File => "FILE",
+            Self::Folder => "DIR",
+            Self::Terminal => "TERM",
+            Self::Vpn => "VPN",
+            Self::Obs => "OBS",
+            Self::AudioDevice => "AUD",
+            Self::Quicklink => "WEB",
+            Self::Snippet => "SNIP",
+            Self::Emoji => "EMOJI",
+            Self::Lens => "LENS",
+            Self::Settings => "SET",
+            Self::Game => "GAME",
+            Self::Media => "MEDIA",
+        }
+    }
+
+    /// Sentence-case category label for calm UI presentation.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Calculator => "Calculator",
+            Self::Currency => "Currency",
+            Self::Translation => "Translation",
+            Self::App => "Application",
+            Self::Command => "Command",
+            Self::Clipboard => "Clipboard",
+            Self::WindowAction => "Window",
+            Self::Hub => "Hub",
+            Self::File => "File",
+            Self::Folder => "Folder",
+            Self::Terminal => "Terminal",
+            Self::Vpn => "VPN",
+            Self::Obs => "OBS",
+            Self::AudioDevice => "Audio",
+            Self::Quicklink => "Quicklink",
+            Self::Snippet => "Snippet",
+            Self::Emoji => "Emoji",
+            Self::Lens => "Screen Lens",
+            Self::Settings => "Settings",
+            Self::Game => "Game",
+            Self::Media => "Media",
+        }
+    }
+}
+
+/// Executable action bound to a launcher result item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum LauncherAction {
+    CopyText(String),
+    LaunchApp { path: String, args: Option<String> },
+    RunCommand(String),
+    KillProcess(u32),
+    OpenHub(HubTab),
+    ReloadConfig,
+    OpenConfig,
+    RunDebloat,
+    OpenPath(String),
+    RevealPath(String),
+    OpenTerminal { terminal: Option<String>, cwd: Option<String>, admin: bool },
+    OpenFileManager { manager: Option<String>, path: String },
+    StartEverything,
+    ObsToggleReplay,
+    ObsSaveReplay,
+    ObsToggleRecord,
+    ObsToggleOverlay,
+    ObsLaunch(Option<String>),
+    VpnToggle(String),
+    LaunchLocalSend,
+    RefreshAiUsage,
+    RefreshCalendars,
+    SwitchAudioOutput(String),
+    OpenUrl(String),
+    LaunchAppAdmin { path: String },
+    LensCapture,
+    LensColorPick,
+    ToggleWinKey,
+    OpenSettings,
+    LaunchGame(String),
+    OpenSystemSetting(String),
+    AdjustMouseScroll(u32),
+    AdjustMouseSpeed(u32),
+    ToggleEnhancePointerPrecision,
+    ToggleWindowsTheme,
+    SetDisplayRefresh { device: String, hz: u32 },
+    ToggleDock,
+    ConvertMedia { path: String, format: String },
+    CopyMediaFile(String),
+}
+
+/// Ranked launcher result row rendered inside the launcher overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherItem {
+    pub title: String,
+    pub subtitle: String,
+    pub category: LauncherCategory,
+    pub score: i32,
+    pub action: LauncherAction,
+}
+
+/// Typed interactive hit-target identifier shared across `aether-ui` widgets and surfaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActionId(pub u32);
+
+/// Dynamically editable setting value emitted by the Settings UI schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SettingValue {
+    Bool(bool),
+    Int(i64),
+    Float(f32),
+    Text(String),
+    Choice(String),
+}
+
+/// Widget descriptor for a schema-driven settings row.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingKind {
+    Toggle,
+    Slider { min: f32, max: f32, step: f32, suffix: &'static str },
+    Dropdown { choices: &'static [(&'static str, &'static str)] },
+    Text { placeholder: &'static str },
+    IconPicker,
+    Action { button_label: &'static str },
+}
+
+/// Declarative specification for a searchable Settings control row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingSpec {
+    pub id: &'static str,
+    pub section: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub keywords: &'static [&'static str],
+    pub kind: SettingKind,
+    pub requires_restart: bool,
+    pub elevated_note: Option<&'static str>,
+}
+
+/// Dirty flags emitted when settings or config reload changes active behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigChangeSet {
+    pub theme_or_tokens: bool,
+    pub bar_layout: bool,
+    pub hotkeys: bool,
+    pub desktop_or_hooks: bool,
+    pub dock_or_corners: bool,
+    pub media: bool,
+    pub gaming_or_obs: bool,
+    pub needs_restart_note: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slate_is_default_theme_and_cycles_all() {
+        assert_eq!(ThemeName::default(), ThemeName::Slate);
+        assert_eq!(ThemeName::all().len(), 8);
+        let mut t = ThemeName::Slate;
+        for _ in 0..8 {
+            t = t.next();
+        }
+        assert_eq!(t, ThemeName::Slate);
+        assert_ne!(ThemeName::Slate.accent2(), 0);
+        assert_ne!(ThemeName::Slate.surface_hi(), 0);
+        assert_eq!(ThemeName::CarbonGlass.label(), "Carbon Glass");
+        assert_ne!(ThemeName::CarbonGlass.palette().bar_bg, 0);
+    }
+
+    #[test]
+    fn hub_tab_gaming_and_obs_deserialize() {
+        let gaming: HubTab = serde_json::from_str("\"gaming\"").unwrap();
+        let obs_legacy: HubTab = serde_json::from_str("\"obs_gaming\"").unwrap();
+        let obs: HubTab = serde_json::from_str("\"obs\"").unwrap();
+        assert_eq!(gaming, HubTab::Gaming);
+        assert_eq!(obs_legacy, HubTab::Obs);
+        assert_eq!(obs, HubTab::Obs);
+        assert_eq!(HubTab::ALL.len(), 10);
+    }
+
+    #[test]
+    fn old_config_toml_deserializes_with_v4_defaults() {
+        let old = r#"
+monitor = "secondary"
+edge = "top"
+bar_height = 28
+theme = "obsidian"
+launcher_hotkey = "Alt+Space"
+"#;
+        let cfg: Config = toml::from_str(old).unwrap();
+        assert_eq!(cfg.theme, ThemeName::Obsidian);
+        assert_eq!(cfg.preferred_terminal, "wt.exe");
+        assert_eq!(cfg.preferred_file_manager, "explorer.exe");
+        assert!(cfg.animations_enabled);
+        assert!(cfg.auto_discover_t3_caches);
+        assert!(!cfg.favorite_folders.is_empty());
+        assert_eq!(cfg.obs.port, 4455);
+        assert_eq!(cfg.desktop.taskbar_mode, TaskbarMode::Untouched);
+        assert!(!cfg.hot_corners.enabled);
+        assert!(!cfg.dock.enabled);
+        assert_eq!(cfg.media.discord_limit_mb, 10);
+        assert!(!cfg.media.clipboard_disk_cache);
+        let tokens = DesignTokens::from_config(&cfg);
+        assert!(tokens.corner_radius <= 16.0);
+        assert_eq!(DesignTokens::snap_weight(460), 500);
+    }
+
+    #[test]
+    fn launcher_action_roundtrip() {
+        let action = LauncherAction::OpenTerminal {
+            terminal: Some("pwsh.exe".into()),
+            cwd: Some(r"C:\Users\me".into()),
+            admin: true,
+        };
+        let json = serde_json::to_string(&action).unwrap();
+        let back: LauncherAction = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, action);
+        assert_eq!(LauncherCategory::File.tag(), "FILE");
+        assert_eq!(LauncherCategory::Terminal.tag(), "TERM");
+        assert_eq!(LauncherCategory::Settings.tag(), "SET");
+        assert_eq!(LauncherCategory::Game.tag(), "GAME");
+        assert_eq!(LauncherCategory::Media.tag(), "MEDIA");
+    }
+
+    fn win(id: &str, kind: &str, mins: u32, used: f32, reset: Option<&str>) -> AiWindowLimit {
+        AiWindowLimit {
+            id: id.into(),
+            kind: kind.into(),
+            window_mins: mins,
+            used_percent: used,
+            resets_at_iso: reset.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn left_percent_clamps() {
+        assert_eq!(win("", "", 0, 30.0, None).left_percent(), 70.0);
+        assert_eq!(win("", "", 0, 130.0, None).left_percent(), 0.0);
+        assert_eq!(win("", "", 0, -5.0, None).left_percent(), 100.0);
+    }
+
+    #[test]
+    fn left_at_resets_expired_windows() {
+        let now = iso_to_epoch("2026-11-29T00:00:00Z").unwrap();
+        assert_eq!(now, 1_795_910_400);
+        assert_eq!(iso_to_epoch("2026-11-29T02:00:00.123+02:00"), Some(now));
+        assert_eq!(win("", "", 0, 90.0, Some("2026-11-28T23:59:59Z")).left_at(now), 100.0);
+        assert_eq!(win("", "", 0, 90.0, Some("2026-11-29T00:00:01Z")).left_at(now), 10.0);
+        assert_eq!(win("", "", 0, 90.0, Some("garbage")).left_at(now), 10.0);
+    }
+
+    #[test]
+    fn span_detection() {
+        use WindowSpan::*;
+        assert_eq!(win("five_hour", "weekly", 0, 0.0, None).span(), FiveHour);
+        assert_eq!(win("primary", "", 0, 0.0, None).span(), FiveHour);
+        assert_eq!(win("seven_day", "session", 0, 0.0, None).span(), Weekly);
+        assert_eq!(win("secondary", "", 0, 0.0, None).span(), Weekly);
+        assert_eq!(win("x", "session", 10_080, 0.0, None).span(), FiveHour);
+        assert_eq!(win("x", "weekly", 300, 0.0, None).span(), Weekly);
+        assert_eq!(win("x", "", 300, 0.0, None).span(), FiveHour);
+        assert_eq!(win("x", "", 10_080, 0.0, None).span(), Weekly);
+        assert_eq!(win("x", "", 1440, 0.0, None).span(), Other);
+        assert_eq!(win("x", "", 0, 0.0, None).span(), Other);
+    }
+
+    #[test]
+    fn min_left_prefers_five_hour_and_weekly() {
+        let mut a = AiAccountUsage {
+            windows: vec![win("opus", "", 0, 99.0, None), win("five_hour", "", 0, 20.0, None), win("seven_day", "", 0, 60.0, None)],
+            ..Default::default()
+        };
+        assert_eq!(a.five_hour().map(|w| w.used_percent), Some(20.0));
+        assert_eq!(a.weekly().map(|w| w.used_percent), Some(60.0));
+        assert_eq!(a.min_left(0), Some(40.0));
+        a.windows.drain(1..);
+        assert_eq!(a.min_left(0), Some(1.0));
+        a.windows.clear();
+        assert_eq!(a.min_left(0), None);
+    }
+
+    #[test]
+    fn deprecated_providers_untracked() {
+        assert!(!AiProviderKind::Gemini.is_tracked());
+        assert!(!AiProviderKind::Antigravity.is_tracked());
+        assert!(AiProviderKind::Claude.is_tracked() && AiProviderKind::ChatGpt.is_tracked());
+    }
+
+    #[test]
+    fn v42_config_defaults() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.screenshots_dir, "");
+        assert!(c.media.capture_popups && c.dock.stacks && !c.gaming.presentmon_fallback);
+        let c: Config = toml::from_str(r"screenshots_dir = 'D:\Shots'").unwrap();
+        assert_eq!(c.screenshots_dir, r"D:\Shots");
+        let p = FramePacingStats::default();
+        assert_eq!((p.source, p.strip.len()), (FpsSource::None, 0));
+        let back: FramePacingStats = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+    }
+
+    #[test]
+    fn default_config_keeps_every_os_replacement_off_and_is_generic() {
+        let c = Config::default();
+        assert!(!c.replace_win_key, "replace_win_key");
+        assert!(!c.desktop.replace_win_s, "replace_win_s");
+        assert_eq!(c.desktop.taskbar_mode, TaskbarMode::Untouched, "taskbar_mode");
+        assert!(!c.dock.enabled, "dock.enabled");
+        assert!(!c.hot_corners.enabled, "hot_corners.enabled");
+        assert!(!c.desktop.win_n_button, "win_n_button");
+        assert!(!c.media.clipboard_disk_cache, "clipboard_disk_cache");
+        assert!(OsSurfaceState::from_config(&c).all_off());
+        // Same from an empty file.
+        assert!(OsSurfaceState::from_config(&toml::from_str::<Config>("").unwrap()).all_off());
+
+        assert_eq!(c.monitor, MonitorTarget::Primary);
+        assert_eq!(c.preferred_file_manager, "explorer.exe");
+        assert!(c.everything_exe.is_empty() && c.game_executables.is_empty());
+        assert_eq!(c.obs.game_profiles.len(), 1);
+        assert_eq!(c.obs.game_profiles[0].name, "Default Game Replay (30s)");
+        assert_eq!(c.pinned_apps, ["explorer.exe", "wt.exe", "ms-settings:"]);
+        assert!(c.favorite_folders.iter().all(|f| f.name != "AetherShell"));
+        assert!(c.dock.trash && c.dock.stacks && c.dock.auto_hide);
+        assert_eq!((c.config_version, c.bar_layout.version), (CONFIG_VERSION, BAR_LAYOUT_VERSION));
+        // No developer checkout path is baked into the defaults.
+        // `Debug` escapes `\` as `\\`; normalize separators before matching.
+        let dbg = format!("{c:?}").replace(r"\\", r"\").replace('/', r"\").to_ascii_lowercase();
+        assert!(!dbg.contains(r"documents\aethershell") && !dbg.contains(r"target\release"));
+    }
+
+    #[test]
+    fn bar_module_ids_roundtrip_including_unknown_and_custom() {
+        let text = r#"
+version = 5
+[[modules]]
+id = "app_title"
+[[modules]]
+id = "status_cluster"
+[[modules]]
+id = "hologram_from_v9"
+[[modules]]
+id = { custom = "weather" }
+[[modules]]
+id = "clock"
+"#;
+        let l: BarLayoutConfig = toml::from_str(text).unwrap();
+        let ids: Vec<_> = l.modules.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(
+            ids,
+            [
+                BarModuleId::AppTitle,
+                BarModuleId::StatusCluster,
+                BarModuleId::Unknown("hologram_from_v9".into()),
+                BarModuleId::Custom("weather".into()),
+                BarModuleId::Clock
+            ]
+        );
+        let back: BarLayoutConfig = toml::from_str(&toml::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+        let json = serde_json::to_string(&BarModuleId::Unknown("x".into())).unwrap();
+        assert_eq!(json, "\"x\"");
+        assert_eq!(serde_json::to_string(&BarModuleId::Custom("w".into())).unwrap(), r#"{"custom":"w"}"#);
+        assert_eq!(serde_json::from_str::<BarModuleId>("\"ai_usage\"").unwrap(), BarModuleId::AiUsage);
+        // A layout table without `version` predates v5.
+        let old: BarLayoutConfig = toml::from_str("[[modules]]\nid = \"cpu\"\n").unwrap();
+        assert_eq!(old.version, 0);
+    }
+
+    #[test]
+    fn v4_and_v5_layouts() {
+        let v4 = BarLayoutConfig::v4_default();
+        assert_eq!((v4.version, v4.modules.len()), (0, 18));
+        assert!(v4.modules.iter().all(|m| BarModuleId::from_key(m.id.key().unwrap()) == m.id));
+        let v5 = BarLayoutConfig::v5_default();
+        assert_eq!(BarLayoutConfig::default(), v5);
+        let visible = |z: BarZone| -> Vec<BarModuleId> {
+            let mut v: Vec<_> = v5.modules.iter().filter(|m| m.visible && m.zone == z).collect();
+            v.sort_by_key(|m| m.order);
+            v.into_iter().map(|m| m.id.clone()).collect()
+        };
+        use BarModuleId::*;
+        assert_eq!(visible(BarZone::Left), [Launcher, AppTitle, Focus]);
+        assert_eq!(visible(BarZone::Center), [Clock, Island]);
+        assert_eq!(visible(BarZone::Right), [Gaming, Obs, Captures, TrayPeek, StatusCluster]);
+        assert!(v5.modules.iter().filter(|m| m.id.is_telemetry()).all(|m| !m.visible));
+        // Every v4 module is still listed so the composer can re-enable it.
+        assert!(v4.modules.iter().all(|m| v5.modules.iter().any(|n| n.id == m.id)));
+    }
+
+    #[test]
+    fn hub_tab_canonical_keeps_serde_variants() {
+        for tab in HubTab::ALL {
+            let json = serde_json::to_string(tab).unwrap();
+            assert_eq!(serde_json::from_str::<HubTab>(&json).unwrap(), *tab);
+            assert!(!tab.canonical().is_legacy(), "{tab:?}");
+            assert_eq!(tab.canonical() == *tab, !tab.is_legacy());
+        }
+        assert_eq!(HubTab::Productivity.canonical(), HubTab::Schedule);
+        assert_eq!(HubTab::Metrics.canonical(), HubTab::Gaming);
+    }
+}
