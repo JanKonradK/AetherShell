@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build-test:
+    name: Check & test (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        run: cargo check --workspace --all-targets --locked
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  invariants:
+    name: Invariant gates
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zero circles / ellipses / arcs
+        run: |
+          pattern='FillEllipse|DrawEllipse|CreateEllipseGeometry|D2D1_ELLIPSE|D2D1_ARC_SEGMENT|D2D1_ARC_SIZE|ArcSegment|AddArc|ArcTo|Ellipse\('
+          if git grep -nE "$pattern" -- crates/aether-ui/src crates/aether-shell/src crates/aether-lens/src; then
+            echo "::error::Circle / ellipse / arc drawing API found. Use rounded rects with radius <= 0.4 * min(w, h)."
+            exit 1
+          fi
+          echo "0 circle / ellipse / arc hits"
+
+      - name: No timeBeginPeriod
+        run: |
+          hits=$(git grep -nE 'timeBeginPeriod' -- crates | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "::error::timeBeginPeriod is banned (raises the global timer resolution)."
+            exit 1
+          fi
+          echo "0 timeBeginPeriod calls"
+
+      - name: PII guard
+        run: |
+          # Bracketed letters keep this file from matching its own pattern.
+          pattern='C:\{1,2}Users\{1,2}[A]DA|[A]DA|[t]echno|Finish-[S]witch|Upgrade-[A]md|wave0a-[p]robes|Users\{1,2}[^\]+\{1,2}Documents\{1,2}[A]etherShell'
+          if git grep -niE "$pattern" -- ':!Cargo.lock'; then
+            echo "::error::Hardcoded personal path, name or machine-only script reference found."
+            exit 1
+          fi
+          echo "0 PII hits"
