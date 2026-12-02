@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Screenshots, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
-    SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    FOLDERID_Pictures, FOLDERID_Screenshots, IShellItemImageFactory, SHCreateItemFromParsingName,
+    SHGetKnownFolderPath, KF_FLAG_DEFAULT, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 
 /// Legacy default thumbnail size (kept for existing callers).
@@ -229,15 +229,22 @@ impl ScreenshotStore {
     }
 }
 
-/// `FOLDERID_Screenshots` (follows a relocated Pictures\Screenshots folder).
-pub fn resolve_screenshots_dir() -> Option<PathBuf> {
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     // SAFETY: the returned PWSTR is CoTaskMemAlloc'd and freed below.
     unsafe {
-        let p: PWSTR = SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_DEFAULT, None).ok()?;
+        let p: PWSTR = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s.filter(|s| !s.is_empty()).map(PathBuf::from)
     }
+}
+
+/// `FOLDERID_Screenshots` (follows a relocated Pictures\Screenshots folder), falling back to
+/// `Pictures\Screenshots` on fresh installs / headless runners where Screenshots is unregistered.
+pub fn resolve_screenshots_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Screenshots)
+        .or_else(|| known_folder(&FOLDERID_Pictures).map(|p| p.join("Screenshots")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Pictures").join("Screenshots")))
 }
 
 fn is_image(p: &Path) -> bool {
