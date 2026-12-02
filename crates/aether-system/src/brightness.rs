@@ -1,0 +1,555 @@
+//! Display brightness over WMI (internal panels) and DDC/CI (external monitors).
+//!
+//! All I/O runs on one private MTA worker: WMI `root\WMI` `WmiMonitorBrightness` /
+//! `WmiMonitorBrightnessMethods` for panels, dxva2 `GetPhysicalMonitorsFromHMONITOR` +
+//! `Get/SetMonitorBrightness` for external monitors. `GetMonitorCapabilities` is never called
+//! (it blocks for 1-2 s). Writes are coalesced to <= 5 Hz per display, and nothing touches a
+//! display while a game has focus ([`set_game_focus`]).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use aether_types::{BrightnessBackend, DisplayBrightness};
+use parking_lot::Mutex;
+use windows::core::{w, Interface, BOOL, BSTR, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
+};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE,
+    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Wmi::{
+    IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+};
+
+/// Minimum spacing between two writes to the same display (5 Hz).
+const WRITE_INTERVAL: Duration = Duration::from_millis(200);
+/// How long a caller waits for the worker to list displays.
+const LIST_TIMEOUT: Duration = Duration::from_secs(4);
+
+static GAME_FOCUS: AtomicBool = AtomicBool::new(false);
+
+/// While `true`, [`list`] serves the last result and [`set`] refuses: no DDC/WMI traffic in games.
+pub fn set_game_focus(active: bool) {
+    GAME_FOCUS.store(active, Ordering::Relaxed);
+}
+
+enum Req {
+    List(Sender<Vec<DisplayBrightness>>),
+    Set(Box<str>, u8),
+}
+
+fn worker() -> &'static Mutex<Option<Sender<Req>>> {
+    static W: OnceLock<Mutex<Option<Sender<Req>>>> = OnceLock::new();
+    W.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        let ok = std::thread::Builder::new().name("aether-brightness".into()).spawn(move || run(rx)).is_ok();
+        Mutex::new(ok.then_some(tx))
+    })
+}
+
+/// Last successful listing (served during games and used to validate keys).
+fn last() -> &'static Mutex<Vec<DisplayBrightness>> {
+    static L: OnceLock<Mutex<Vec<DisplayBrightness>>> = OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+/// Every display whose brightness can be read and set.
+pub fn list() -> Vec<DisplayBrightness> {
+    if GAME_FOCUS.load(Ordering::Relaxed) {
+        return last().lock().clone();
+    }
+    let (tx, rx) = mpsc::channel();
+    let sent = worker().lock().as_ref().is_some_and(|w| w.send(Req::List(tx)).is_ok());
+    if !sent {
+        return Vec::new();
+    }
+    match rx.recv_timeout(LIST_TIMEOUT) {
+        Ok(v) => {
+            *last().lock() = v.clone();
+            v
+        }
+        Err(_) => last().lock().clone(),
+    }
+}
+
+/// Sets `monitor_key` (from [`list`]) to `pct` (`0..=100`, clamped). Writes are coalesced, so
+/// `Ok` means "queued"; a slider drag ends at its final value.
+pub fn set(monitor_key: &str, pct: u8) -> Result<(), String> {
+    if GAME_FOCUS.load(Ordering::Relaxed) {
+        return Err("Brightness is paused while a game is in focus".into());
+    }
+    if last().lock().is_empty() {
+        let _ = list();
+    }
+    if !last().lock().iter().any(|d| &*d.monitor_key == monitor_key) {
+        return Err("This display doesn't support brightness control".into());
+    }
+    let pct = pct.min(100);
+    if let Some(d) = last().lock().iter_mut().find(|d| &*d.monitor_key == monitor_key) {
+        d.pct = pct;
+    }
+    let sent = worker().lock().as_ref().is_some_and(|w| w.send(Req::Set(monitor_key.into(), pct)).is_ok());
+    sent.then_some(()).ok_or_else(|| "Brightness control isn't available".into())
+}
+
+/// Per-display write coalescing: the newest target wins, at most one write per interval.
+#[derive(Default)]
+struct Coalescer {
+    pending: HashMap<Box<str>, u8>,
+    last_write: HashMap<Box<str>, Instant>,
+}
+
+impl Coalescer {
+    fn queue(&mut self, key: Box<str>, pct: u8) {
+        self.pending.insert(key, pct);
+    }
+
+    /// Writes due at `now`, and the soonest time the next pending write becomes due.
+    fn due(&mut self, now: Instant) -> (Vec<(Box<str>, u8)>, Option<Instant>) {
+        let mut out = Vec::new();
+        let mut next: Option<Instant> = None;
+        let keys: Vec<Box<str>> = self.pending.keys().cloned().collect();
+        for k in keys {
+            let at = self.last_write.get(&k).map_or(now, |t| *t + WRITE_INTERVAL);
+            if at <= now {
+                if let Some(v) = self.pending.remove(&k) {
+                    self.last_write.insert(k.clone(), now);
+                    out.push((k, v));
+                }
+            } else {
+                next = Some(next.map_or(at, |n| n.min(at)));
+            }
+        }
+        (out, next)
+    }
+}
+
+fn run(rx: Receiver<Req>) {
+    // SAFETY: dedicated thread; stays in the MTA for its whole life.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let mut wmi: Option<Wmi> = None;
+    let mut ddc_range: HashMap<Box<str>, (u32, u32)> = HashMap::new();
+    let mut co = Coalescer::default();
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let msg = match deadline {
+            Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match msg {
+            Ok(Req::List(reply)) => {
+                if wmi.is_none() {
+                    wmi = Wmi::connect();
+                }
+                let mut v = wmi.as_ref().map(Wmi::list).unwrap_or_default();
+                for (d, range) in ddc_list() {
+                    ddc_range.insert(d.monitor_key.clone(), range);
+                    v.push(d);
+                }
+                let _ = reply.send(v);
+            }
+            Ok(Req::Set(key, pct)) => co.queue(key, pct),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let (writes, next) = co.due(Instant::now());
+        for (key, pct) in writes {
+            if GAME_FOCUS.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Some(name) = key.strip_prefix("wmi:") {
+                if wmi.is_none() {
+                    wmi = Wmi::connect();
+                }
+                if let Some(w) = &wmi {
+                    w.set(name, pct);
+                }
+            } else if let Some(&(lo, hi)) = ddc_range.get(&key) {
+                ddc_set(&key, lo, hi, pct);
+            }
+        }
+        deadline = next;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WMI (internal panels)
+
+struct Wmi {
+    svc: IWbemServices,
+}
+
+impl Wmi {
+    fn connect() -> Option<Self> {
+        // SAFETY: COM on this MTA worker.
+        unsafe {
+            let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
+            let empty = BSTR::new();
+            let svc =
+                loc.ConnectServer(&BSTR::from(r"root\WMI"), &empty, &empty, &empty, 0, &empty, None).ok()?;
+            let _ = CoSetProxyBlanket(
+                &svc,
+                10, // RPC_C_AUTHN_WINNT
+                0,  // RPC_C_AUTHZ_NONE
+                PCWSTR::null(),
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            );
+            Some(Self { svc })
+        }
+    }
+
+    fn query(&self, wql: &str) -> Vec<IWbemClassObject> {
+        let mut out = Vec::new();
+        // SAFETY: COM on the owning thread.
+        unsafe {
+            let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
+            let Ok(en): Result<IEnumWbemClassObject, _> =
+                self.svc.ExecQuery(&BSTR::from("WQL"), &BSTR::from(wql), flags, None)
+            else {
+                return out;
+            };
+            loop {
+                let mut row = [None];
+                let mut n = 0u32;
+                if en.Next(WBEM_INFINITE, &mut row, &mut n).is_err() || n == 0 {
+                    break;
+                }
+                if let Some(obj) = row[0].take() {
+                    out.push(obj);
+                }
+            }
+        }
+        out
+    }
+
+    fn list(&self) -> Vec<DisplayBrightness> {
+        let rows = self.query("SELECT InstanceName, CurrentBrightness, Active FROM WmiMonitorBrightness");
+        let multi = rows.len() > 1;
+        rows.iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                if get_prop(o, w!("Active")).and_then(|p| p.as_u32()) == Some(0) {
+                    return None;
+                }
+                let name = get_prop(o, w!("InstanceName"))?.into_string()?;
+                let pct = get_prop(o, w!("CurrentBrightness"))?.as_u32()?.min(100) as u8;
+                let label = if multi { format!("Built-in display {}", i + 1) } else { "Built-in display".into() };
+                Some(DisplayBrightness {
+                    monitor_key: format!("wmi:{name}").into(),
+                    name: label.into(),
+                    pct,
+                    backend: BrightnessBackend::Wmi,
+                })
+            })
+            .collect()
+    }
+
+    fn set(&self, instance: &str, pct: u8) -> bool {
+        let Some(path) = self
+            .query("SELECT InstanceName, __PATH FROM WmiMonitorBrightnessMethods")
+            .iter()
+            .find(|o| get_prop(o, w!("InstanceName")).and_then(Prop::into_string).as_deref() == Some(instance))
+            .and_then(|o| get_prop(o, w!("__PATH")).and_then(Prop::into_string))
+        else {
+            return false;
+        };
+        // SAFETY: COM on the owning thread; VARIANTs are cleared after Put.
+        unsafe {
+            let mut class: Option<IWbemClassObject> = None;
+            if self
+                .svc
+                .GetObject(&BSTR::from("WmiMonitorBrightnessMethods"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None)
+                .is_err()
+            {
+                return false;
+            }
+            let Some(class) = class else { return false };
+            let mut sig: Option<IWbemClassObject> = None;
+            if class.GetMethod(w!("WmiSetBrightness"), 0, &mut sig, std::ptr::null_mut()).is_err() {
+                return false;
+            }
+            let Some(inst) = sig.and_then(|s| s.SpawnInstance(0).ok()) else { return false };
+            let ok = class_put(&inst, w!("Timeout"), &RawVariant::num(VT_I4, 0))
+                && class_put(&inst, w!("Brightness"), &RawVariant::num(VT_UI1, u32::from(pct)));
+            ok && self
+                .svc
+                .ExecMethod(&BSTR::from(path), &BSTR::from("WmiSetBrightness"), WBEM_GENERIC_FLAG_TYPE(0), None, &inst, None, None)
+                .is_ok()
+        }
+    }
+}
+
+/// A read WMI property.
+enum Prop {
+    Str(String),
+    Num(u32),
+}
+
+impl Prop {
+    fn into_string(self) -> Option<String> {
+        match self {
+            Prop::Str(s) => Some(s),
+            Prop::Num(_) => None,
+        }
+    }
+
+    fn as_u32(self) -> Option<u32> {
+        match self {
+            Prop::Num(n) => Some(n),
+            Prop::Str(_) => None,
+        }
+    }
+}
+
+// `IWbemClassObject::Get` / `Put` take a `VARIANT`, which the `windows` crate only exposes with
+// `Win32_System_Ole`; this crate's feature set is frozen, so both are called through the stable COM
+// vtable with a layout-identical 24-byte VARIANT.
+
+const VT_I4: u16 = 3;
+const VT_BOOL: u16 = 11;
+const VT_BSTR: u16 = 8;
+const VT_UI1: u16 = 17;
+const VT_UI4: u16 = 19;
+
+/// ABI-identical `VARIANT` (x64: 8-byte header + 16-byte union).
+#[repr(C)]
+#[derive(Default)]
+struct RawVariant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    val: u64,
+    extra: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<RawVariant>() == 2 * std::mem::size_of::<usize>() + 8);
+
+impl RawVariant {
+    fn num(vt: u16, n: u32) -> Self {
+        let val = if vt == VT_UI1 { u64::from(n.min(255)) } else { u64::from(n) };
+        Self { vt, val, ..Default::default() }
+    }
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    fn VariantClear(v: *mut RawVariant) -> HRESULT;
+}
+
+/// Leading slots of `IWbemClassObject`'s vtable (IUnknown, GetQualifierSet, Get, Put).
+#[repr(C)]
+struct WbemObjectVtbl {
+    _unknown: [usize; 3],
+    _get_qualifier_set: usize,
+    get: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, i32, *mut RawVariant, *mut i32, *mut i32) -> HRESULT,
+    put: unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, i32, *const RawVariant, i32) -> HRESULT,
+}
+
+fn vtbl(o: &IWbemClassObject) -> &WbemObjectVtbl {
+    // SAFETY: every COM object starts with its vtable pointer; IWbemClassObject's first six slots
+    // are fixed by the published ABI.
+    unsafe { &**(o.as_raw() as *const *const WbemObjectVtbl) }
+}
+
+fn class_put(o: &IWbemClassObject, name: PCWSTR, v: &RawVariant) -> bool {
+    // SAFETY: valid object, name and VARIANT; Put copies the value.
+    unsafe { (vtbl(o).put)(o.as_raw(), name, 0, v, 0) }.is_ok()
+}
+
+fn get_prop(o: &IWbemClassObject, name: PCWSTR) -> Option<Prop> {
+    let mut v = RawVariant::default();
+    // SAFETY: VARIANT read by its tag, then cleared.
+    unsafe {
+        if (vtbl(o).get)(o.as_raw(), name, 0, &mut v, std::ptr::null_mut(), std::ptr::null_mut()).is_err() {
+            return None;
+        }
+        let out = match v.vt {
+            VT_BSTR if v.val != 0 => {
+                let p = v.val as *const u16;
+                let bytes = *(p as *const u32).sub(1) as usize;
+                Some(Prop::Str(String::from_utf16_lossy(std::slice::from_raw_parts(p, bytes / 2))))
+            }
+            VT_UI1 => Some(Prop::Num((v.val & 0xFF) as u32)),
+            VT_I4 => Some(Prop::Num((v.val as u32 as i32).max(0) as u32)),
+            VT_UI4 => Some(Prop::Num(v.val as u32)),
+            VT_BOOL => Some(Prop::Num(u32::from(v.val as u16 != 0))),
+            _ => None,
+        };
+        let _ = VariantClear(&mut v);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DDC/CI (external monitors)
+
+fn monitors() -> Vec<(HMONITOR, String)> {
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let v = &mut *(lp.0 as *mut Vec<HMONITOR>);
+        v.push(m);
+        BOOL(1)
+    }
+    let mut hs: Vec<HMONITOR> = Vec::new();
+    // SAFETY: callback only pushes into `hs`, which outlives the call.
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&raw mut hs as isize));
+    }
+    hs.into_iter()
+        .filter_map(|m| {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            // SAFETY: cbSize set for the EX struct.
+            unsafe { GetMonitorInfoW(m, &mut mi.monitorInfo).as_bool() }.then(|| {
+                let end = mi.szDevice.iter().position(|&c| c == 0).unwrap_or(mi.szDevice.len());
+                (m, String::from_utf16_lossy(&mi.szDevice[..end]))
+            })
+        })
+        .collect()
+}
+
+/// Physical monitors of `m`, destroyed by the guard.
+struct Physical(Vec<PHYSICAL_MONITOR>);
+
+impl Physical {
+    fn of(m: HMONITOR) -> Option<Self> {
+        let mut n = 0u32;
+        // SAFETY: count then fill a buffer of exactly that size.
+        unsafe {
+            GetNumberOfPhysicalMonitorsFromHMONITOR(m, &mut n).ok()?;
+            if n == 0 || n > 16 {
+                return None;
+            }
+            let mut v = vec![PHYSICAL_MONITOR::default(); n as usize];
+            GetPhysicalMonitorsFromHMONITOR(m, &mut v).ok()?;
+            Some(Self(v))
+        }
+    }
+}
+
+impl Drop for Physical {
+    fn drop(&mut self) {
+        // SAFETY: handles came from GetPhysicalMonitorsFromHMONITOR.
+        unsafe {
+            let _ = DestroyPhysicalMonitors(&self.0);
+        }
+    }
+}
+
+/// `\\.\DISPLAY2` -> `Display 2`.
+fn display_label(device: &str) -> String {
+    let n: String = device.chars().rev().take_while(char::is_ascii_digit).collect::<Vec<_>>().into_iter().rev().collect();
+    if n.is_empty() {
+        "Display".into()
+    } else {
+        format!("Display {n}")
+    }
+}
+
+fn ddc_key(device: &str, index: usize) -> String {
+    format!("ddc:{device}#{index}")
+}
+
+/// Converts a raw DDC value in `lo..=hi` to a percentage and back.
+fn to_pct(raw: u32, lo: u32, hi: u32) -> u8 {
+    if hi <= lo {
+        return 0;
+    }
+    (((raw.clamp(lo, hi) - lo) * 100 + (hi - lo) / 2) / (hi - lo)) as u8
+}
+
+fn from_pct(pct: u8, lo: u32, hi: u32) -> u32 {
+    lo + (u32::from(pct.min(100)) * hi.saturating_sub(lo) + 50) / 100
+}
+
+fn ddc_list() -> Vec<(DisplayBrightness, (u32, u32))> {
+    let mut out = Vec::new();
+    for (m, device) in monitors() {
+        let Some(phys) = Physical::of(m) else { continue };
+        let many = phys.0.len() > 1;
+        for (i, p) in phys.0.iter().enumerate() {
+            let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
+            // SAFETY: valid physical monitor handle; one DDC read, no capabilities query.
+            if unsafe { GetMonitorBrightness(p.hPhysicalMonitor, &mut lo, &mut cur, &mut hi) } == 0 || hi <= lo {
+                continue;
+            }
+            let base = display_label(&device);
+            let name = if many { format!("{base} ({})", i + 1) } else { base };
+            out.push((
+                DisplayBrightness {
+                    monitor_key: ddc_key(&device, i).into(),
+                    name: name.into(),
+                    pct: to_pct(cur, lo, hi),
+                    backend: BrightnessBackend::DdcCi,
+                },
+                (lo, hi),
+            ));
+        }
+    }
+    out
+}
+
+fn ddc_set(key: &str, lo: u32, hi: u32, pct: u8) -> bool {
+    let Some((device, idx)) = key.strip_prefix("ddc:").and_then(|k| k.rsplit_once('#')) else { return false };
+    let Ok(idx) = idx.parse::<usize>() else { return false };
+    let Some((m, _)) = monitors().into_iter().find(|(_, d)| d == device) else { return false };
+    let Some(phys) = Physical::of(m) else { return false };
+    let Some(p) = phys.0.get(idx) else { return false };
+    // SAFETY: valid physical monitor handle.
+    unsafe { SetMonitorBrightness(p.hPhysicalMonitor, from_pct(pct, lo, hi)) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pct_mapping_round_trips() {
+        assert_eq!(to_pct(50, 0, 100), 50);
+        assert_eq!(to_pct(0, 10, 10), 0);
+        assert_eq!(to_pct(255, 0, 255), 100);
+        assert_eq!(from_pct(100, 0, 255), 255);
+        assert_eq!(from_pct(0, 20, 80), 20);
+        assert_eq!(from_pct(150, 0, 100), 100);
+        assert_eq!(display_label(r"\\.\DISPLAY12"), "Display 12");
+        assert_eq!(ddc_key(r"\\.\DISPLAY1", 0), r"ddc:\\.\DISPLAY1#0");
+    }
+
+    #[test]
+    fn coalescer_keeps_latest_and_limits_rate() {
+        let t0 = Instant::now();
+        let mut c = Coalescer::default();
+        c.queue("a".into(), 10);
+        c.queue("a".into(), 30);
+        let (w, next) = c.due(t0);
+        assert_eq!(w, vec![("a".into(), 30)]);
+        assert!(next.is_none());
+        c.queue("a".into(), 40);
+        c.queue("a".into(), 45);
+        let (w, next) = c.due(t0 + Duration::from_millis(50));
+        assert!(w.is_empty());
+        assert_eq!(next, Some(t0 + WRITE_INTERVAL));
+        let (w, _) = c.due(t0 + WRITE_INTERVAL);
+        assert_eq!(w, vec![("a".into(), 45)]);
+    }
+
+    #[test]
+    fn unknown_keys_and_games_refuse() {
+        assert!(set("nope", 150).is_err());
+        set_game_focus(true);
+        assert!(set("nope", 10).unwrap_err().contains("game"));
+        set_game_focus(false);
+    }
+}

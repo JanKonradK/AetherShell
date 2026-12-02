@@ -4,6 +4,13 @@ members = [
     "crates/aether-types",
     "crates/aether-config",
     "crates/aether-ui",
+    "crates/aether-system",
+    "crates/aether-audio",
+    "crates/aether-connectivity",
+    "crates/aether-files",
+    "crates/aether-media",
+    "crates/aether-schedule",
+    "crates/aether-ai",
 ]
 
 [workspace.package]
