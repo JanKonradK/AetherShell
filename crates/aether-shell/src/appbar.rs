@@ -1,8 +1,18 @@
 //! Monitor enumeration / selection and AppBar edge reservation.
+//!
+//! v5.1 multi-monitor: [`MonitorInfo`] adds the EDID-stable `monitorDevicePath`
+//! (`QueryDisplayConfig` + `DISPLAYCONFIG_TARGET_DEVICE_NAME`), which survives the GDI renumbering
+//! (`\\.\DISPLAY1` <-> `\\.\DISPLAY2`) that happens on hot-plug or after a driver reset.
+//! [`plan_slots`] is the pure reconciler from the bars that exist to the bars `monitor` asks for.
 
 use aether_types::{BarEdge, MonitorTarget};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
     MONITOR_DEFAULTTONEAREST,
@@ -86,10 +96,230 @@ pub fn select(monitors: &[Monitor], target: &MonitorTarget) -> Option<usize> {
         MonitorTarget::Secondary => monitors.iter().position(|m| !m.primary),
         MonitorTarget::Index(i) => (*i < monitors.len()).then_some(*i),
         MonitorTarget::Device(dev) => monitors.iter().position(|m| m.name.eq_ignore_ascii_case(dev)),
-        // TODO(seam): W1C `plan_slots` gives `All` one bar per monitor; a single slot uses the primary.
+        // One bar per monitor comes from `plan_slots`; a single-slot caller uses the primary.
         MonitorTarget::All => primary,
     };
     wanted.or(primary).or((!monitors.is_empty()).then_some(0))
+}
+
+// ---- v5.1 multi-monitor ------------------------------------------------------------------------
+
+/// A display plus its EDID-stable identity.
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MonitorInfo {
+    pub monitor: Monitor,
+    /// `DISPLAYCONFIG_TARGET_DEVICE_NAME::monitorDevicePath` (`\\?\DISPLAY#...`), when known.
+    pub device_path: Option<String>,
+}
+
+impl std::ops::Deref for MonitorInfo {
+    type Target = Monitor;
+
+    fn deref(&self) -> &Monitor {
+        &self.monitor
+    }
+}
+
+/// All displays with their device paths (ordered like [`enumerate`]).
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+pub fn enumerate_info() -> Vec<MonitorInfo> {
+    let paths = display_device_paths();
+    enumerate().into_iter().map(|monitor| with_device_path(monitor, &paths)).collect()
+}
+
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+fn with_device_path(monitor: Monitor, paths: &[(String, String)]) -> MonitorInfo {
+    let device_path = paths.iter().find(|(gdi, _)| gdi.eq_ignore_ascii_case(&monitor.name)).map(|(_, p)| p.clone());
+    MonitorInfo { monitor, device_path }
+}
+
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+fn utf16_z(buf: &[u16]) -> String {
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// `(GDI device name, monitorDevicePath)` of every active path. Empty when the display config
+/// can't be read (remote sessions, driver resets): callers then match by name and rect.
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+fn display_device_paths() -> Vec<(String, String)> {
+    let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
+    let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
+    // SAFETY: buffers are sized from `GetDisplayConfigBufferSizes` and re-sized on
+    // `ERROR_INSUFFICIENT_BUFFER` (topology changed in between); request packets carry their size.
+    unsafe {
+        let mut ok = false;
+        for _ in 0..3 {
+            let (mut np, mut nm) = (0u32, 0u32);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
+                return Vec::new();
+            }
+            paths.resize(np as usize, DISPLAYCONFIG_PATH_INFO::default());
+            modes.resize(nm as usize, DISPLAYCONFIG_MODE_INFO::default());
+            let r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
+            if r == ERROR_SUCCESS {
+                paths.truncate(np as usize);
+                ok = true;
+                break;
+            }
+            if r != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+        }
+        if !ok {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, String)> = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = p.sourceInfo.adapterId;
+            source.header.id = p.sourceInfo.id;
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target.header.adapterId = p.targetInfo.adapterId;
+            target.header.id = p.targetInfo.id;
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 || DisplayConfigGetDeviceInfo(&mut target.header) != 0 {
+                continue;
+            }
+            let (gdi, path) = (utf16_z(&source.viewGdiDeviceName), utf16_z(&target.monitorDevicePath));
+            // Clone mode: one GDI source drives several targets; the first one names it.
+            if !gdi.is_empty() && !path.is_empty() && !out.iter().any(|(g, _)| g.eq_ignore_ascii_case(&gdi)) {
+                out.push((gdi, path));
+            }
+        }
+        out
+    }
+}
+
+/// Indices of the monitors that get a bar with `MonitorTarget::All`: every display with an area,
+/// duplicates (same rect) once, primary first, then left-to-right, top-to-bottom.
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+fn all_indices(monitors: &[MonitorInfo]) -> Vec<usize> {
+    let mut idx: Vec<usize> = Vec::with_capacity(monitors.len());
+    for (i, m) in monitors.iter().enumerate() {
+        let r = m.rect;
+        if r.right > r.left && r.bottom > r.top && !idx.iter().any(|&j| monitors[j].rect == r) {
+            idx.push(i);
+        }
+    }
+    idx.sort_by_key(|&i| (!monitors[i].primary, monitors[i].rect.left, monitors[i].rect.top));
+    idx
+}
+
+/// The monitors that get one bar each with `MonitorTarget::All` (see [`all_indices`]).
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+pub fn select_all(monitors: &[MonitorInfo]) -> Vec<MonitorInfo> {
+    all_indices(monitors).into_iter().map(|i| monitors[i].clone()).collect()
+}
+
+/// [`select`] with `Device` also matching the EDID-stable device path (before the GDI name).
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+pub fn select_info(monitors: &[MonitorInfo], target: &MonitorTarget) -> Option<usize> {
+    if let MonitorTarget::Device(dev) = target {
+        let by_path = monitors.iter().position(|m| m.device_path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(dev)));
+        if by_path.is_some() {
+            return by_path;
+        }
+    }
+    let plain: Vec<Monitor> = monitors.iter().map(|m| m.monitor.clone()).collect();
+    select(&plain, target)
+}
+
+/// What identifies an existing bar slot.
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SlotKey {
+    pub device_path: Option<String>,
+    pub name: String,
+    pub rect: RECT,
+    pub dpi: u32,
+}
+
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+impl SlotKey {
+    pub fn of(m: &MonitorInfo) -> Self {
+        Self { device_path: m.device_path.clone(), name: m.name.clone(), rect: m.rect, dpi: m.dpi }
+    }
+}
+
+/// An existing slot that stays, now on `monitor`.
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotMatch {
+    pub slot: usize,
+    pub monitor: usize,
+    /// Rect, DPI or GDI name changed: re-reserve and re-render that slot.
+    pub moved: bool,
+}
+
+/// Reconciliation from the current bar slots to the wanted ones.
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotPlan {
+    /// In wanted-monitor order.
+    pub keep: Vec<SlotMatch>,
+    /// Monitor indices that need a new slot, in wanted order.
+    pub create: Vec<usize>,
+    /// Slot indices to destroy (their monitor left or is no longer targeted).
+    pub remove: Vec<usize>,
+}
+
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+impl SlotPlan {
+    pub fn is_noop(&self) -> bool {
+        self.create.is_empty() && self.remove.is_empty() && self.keep.iter().all(|k| !k.moved)
+    }
+}
+
+/// Pure slot reconciler. Wanted monitors: every display for `All`, else the one [`select_info`]
+/// picks. Slots match in three passes: EDID device path, then GDI name, then identical rect; a
+/// name/rect match is refused when both sides know different device paths (another panel on the
+/// same port).
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+pub fn plan_slots(current: &[SlotKey], monitors: &[MonitorInfo], target: &MonitorTarget) -> SlotPlan {
+    let wanted: Vec<usize> = match target {
+        MonitorTarget::All => all_indices(monitors),
+        other => select_info(monitors, other).into_iter().collect(),
+    };
+    let conflict = |s: &SlotKey, m: &MonitorInfo| match (&s.device_path, &m.device_path) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    let passes: [&dyn Fn(&SlotKey, &MonitorInfo) -> bool; 3] = [
+        &|s, m| matches!((&s.device_path, &m.device_path), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)),
+        &|s, m| !conflict(s, m) && s.name.eq_ignore_ascii_case(&m.name),
+        &|s, m| !conflict(s, m) && s.rect == m.rect,
+    ];
+    let mut slot_of: Vec<Option<usize>> = vec![None; wanted.len()];
+    let mut taken = vec![false; current.len()];
+    for pass in passes {
+        for (w, &mi) in wanted.iter().enumerate() {
+            if slot_of[w].is_some() {
+                continue;
+            }
+            if let Some(si) = (0..current.len()).find(|&si| !taken[si] && pass(&current[si], &monitors[mi])) {
+                taken[si] = true;
+                slot_of[w] = Some(si);
+            }
+        }
+    }
+    let mut plan = SlotPlan::default();
+    for (w, &mi) in wanted.iter().enumerate() {
+        match slot_of[w] {
+            Some(si) => {
+                let (s, m) = (&current[si], &monitors[mi]);
+                let moved = s.rect != m.rect || s.dpi != m.dpi || !s.name.eq_ignore_ascii_case(&m.name);
+                plan.keep.push(SlotMatch { slot: si, monitor: mi, moved });
+            }
+            None => plan.create.push(mi),
+        }
+    }
+    plan.remove = (0..current.len()).filter(|&si| !taken[si]).collect();
+    plan
 }
 
 /// Bar rectangle hugging `edge` of `area`, `height` physical pixels tall.
@@ -212,6 +442,92 @@ mod tests {
         assert_eq!((top.top, top.bottom), (40, 68));
         let bottom = adjust_proposed(RECT { top: 972, bottom: 952, ..m }, m, BarEdge::Bottom, 28);
         assert_eq!((bottom.top, bottom.bottom), (924, 952));
+    }
+
+    fn info(name: &str, l: i32, w: i32, primary: bool, path: Option<&str>) -> MonitorInfo {
+        MonitorInfo { monitor: mon(name, l, w, primary), device_path: path.map(Into::into) }
+    }
+
+    const P1: &str = r"\\?\DISPLAY#DELA1B2#5&aa&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    const P2: &str = r"\\?\DISPLAY#GSM5B7F#5&bb&0&UID2#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+
+    #[test]
+    fn select_all_orders_primary_first_and_drops_duplicates() {
+        let mut mirror = info(r"\\.\DISPLAY3", 0, 2560, false, None);
+        mirror.monitor.primary = false;
+        let m = [
+            info(r"\\.\DISPLAY1", 2560, 1920, false, Some(P2)),
+            info(r"\\.\DISPLAY2", 0, 2560, true, Some(P1)),
+            mirror,
+            MonitorInfo { monitor: Monitor { rect: RECT::default(), ..mon("Z", 0, 0, false) }, device_path: None },
+            info(r"\\.\DISPLAY4", -1920, 1920, false, None),
+        ];
+        let names: Vec<String> = select_all(&m).into_iter().map(|x| x.name.clone()).collect();
+        assert_eq!(names, [r"\\.\DISPLAY2", r"\\.\DISPLAY4", r"\\.\DISPLAY1"]);
+        assert!(select_all(&[]).is_empty());
+    }
+
+    #[test]
+    fn device_targets_match_the_edid_path_before_the_gdi_name() {
+        let m = [info(r"\\.\DISPLAY1", 0, 2560, true, Some(P1)), info(r"\\.\DISPLAY2", 2560, 1920, false, Some(P2))];
+        assert_eq!(select_info(&m, &MonitorTarget::Device(P2.to_ascii_lowercase())), Some(1));
+        assert_eq!(select_info(&m, &MonitorTarget::Device(r"\\.\display2".into())), Some(1));
+        assert_eq!(select_info(&m, &MonitorTarget::Device("gone".into())), Some(0), "falls back to primary");
+        assert_eq!(select_info(&m, &MonitorTarget::Secondary), Some(1));
+        assert_eq!(select_info(&m, &MonitorTarget::All), Some(0));
+        let paths = vec![(r"\\.\DISPLAY2".to_string(), P2.to_string())];
+        assert_eq!(with_device_path(mon(r"\\.\display2", 0, 10, false), &paths).device_path.as_deref(), Some(P2));
+        assert_eq!(with_device_path(mon(r"\\.\DISPLAY9", 0, 10, false), &paths).device_path, None);
+    }
+
+    #[test]
+    fn plan_slots_reconciles_hot_plug_renumbering_and_targets() {
+        let a = info(r"\\.\DISPLAY1", 0, 2560, true, Some(P1));
+        let b = info(r"\\.\DISPLAY2", 2560, 1920, false, Some(P2));
+        let both = [a.clone(), b.clone()];
+        let slots_ab = [SlotKey::of(&a), SlotKey::of(&b)];
+
+        // Steady state: nothing to do.
+        let plan = plan_slots(&slots_ab, &both, &MonitorTarget::All);
+        assert!(plan.is_noop(), "{plan:?}");
+        assert_eq!(plan.keep.iter().map(|k| (k.slot, k.monitor)).collect::<Vec<_>>(), [(0, 0), (1, 1)]);
+
+        // Hot-plug: one new slot; unplug: one removed.
+        let plan = plan_slots(&slots_ab[..1], &both, &MonitorTarget::All);
+        assert_eq!((plan.create.clone(), plan.remove.clone()), (vec![1], vec![]));
+        let plan = plan_slots(&slots_ab, &both[..1], &MonitorTarget::All);
+        assert_eq!((plan.create.clone(), plan.remove.clone()), (vec![], vec![1]));
+
+        // GDI renumbering: names swapped, EDID paths stable -> same slots, marked moved by name.
+        let a2 = MonitorInfo { monitor: Monitor { name: r"\\.\DISPLAY2".into(), ..a.monitor.clone() }, ..a.clone() };
+        let b2 = MonitorInfo { monitor: Monitor { name: r"\\.\DISPLAY1".into(), ..b.monitor.clone() }, ..b.clone() };
+        let plan = plan_slots(&slots_ab, &[b2, a2], &MonitorTarget::All);
+        assert_eq!(plan.keep.iter().map(|k| (k.slot, k.monitor, k.moved)).collect::<Vec<_>>(), [(0, 1, true), (1, 0, true)]);
+        assert!(plan.create.is_empty() && plan.remove.is_empty());
+
+        // A different panel on the same port (same GDI name, other EDID): replace the slot.
+        let other = info(r"\\.\DISPLAY2", 2560, 1920, false, Some("other"));
+        let plan = plan_slots(&slots_ab, &[a.clone(), other], &MonitorTarget::All);
+        assert_eq!((plan.create.clone(), plan.remove.clone()), (vec![1], vec![1]));
+
+        // No device paths anywhere (remote session): GDI name, then rect.
+        let bare = [info(r"\\.\DISPLAY1", 0, 2560, true, None), info(r"\\.\DISPLAY7", 2560, 1920, false, None)];
+        let plan = plan_slots(&slots_ab, &bare, &MonitorTarget::All);
+        assert_eq!(plan.keep.iter().map(|k| (k.slot, k.monitor, k.moved)).collect::<Vec<_>>(), [(0, 0, false), (1, 1, true)]);
+
+        // DPI change keeps the slot but marks it moved.
+        let mut hi = b.clone();
+        hi.monitor.dpi = 144;
+        assert!(plan_slots(&slots_ab, &[a.clone(), hi], &MonitorTarget::All).keep[1].moved);
+
+        // Leaving Full Shell (All -> Secondary): keep the secondary slot, drop the primary one.
+        let plan = plan_slots(&slots_ab, &both, &MonitorTarget::Secondary);
+        assert_eq!(plan.keep, [SlotMatch { slot: 1, monitor: 1, moved: false }]);
+        assert_eq!((plan.create.clone(), plan.remove.clone()), (vec![], vec![0]));
+        // First bar ever.
+        let plan = plan_slots(&[], &both, &MonitorTarget::Primary);
+        assert_eq!((plan.create.clone(), plan.keep.len()), (vec![0], 0));
+        assert!(plan_slots(&[], &[], &MonitorTarget::All).is_noop());
     }
 
     #[test]

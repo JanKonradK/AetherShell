@@ -1,9 +1,13 @@
 //! One-click desktop presets (`PresetId`) with crash-safe rollback through `preset_pending.toml`.
 //!
 //! Apply order: probe the real OS state, write the pending plan atomically, then flip one switch at
-//! a time in the plan's safe order (hooks before taskbar), syncing and verifying each surface. Any
-//! failure rolls everything back to `before`. The plan stays on disk during the 10 s Keep/Revert
-//! window, so a crash before "Keep" is undone by [`startup_recover`] on the next start.
+//! a time in the safe order hooks -> desktop icons -> bar monitors -> taskbar ([`apply_rank`]),
+//! syncing and verifying each surface. Any failure rolls everything back to `before` in the
+//! reverse order. The plan stays on disk during the 10 s Keep/Revert window, so a crash before
+//! "Keep" is undone by [`startup_recover`] on the next start.
+//!
+//! Full Shell moves the bar to every monitor and remembers the previous target in
+//! `desktop.restore_monitor` (T4); Companion / Gamer and every revert put it back.
 //!
 //! Call only on the UI thread while `APP` is not borrowed (every step syncs through `app::`).
 
@@ -33,9 +37,43 @@ thread_local! {
 /// Startup: rolls back an interrupted (or never confirmed) preset apply. Runs before any OS
 /// surface is synced, so the first sync already uses `before`.
 pub fn startup_recover() {
-    let Some(plan) = aether_config::read_pending() else { return };
-    app::edit_config(|c| plan.before.apply_to(c));
-    let _ = aether_config::clear_pending();
+    if let Some(plan) = aether_config::read_pending() {
+        app::edit_config(|c| plan.before.apply_to(c));
+        let _ = aether_config::clear_pending();
+    }
+    // `main` already replayed any crash journal (icons shown): bring them back in line with config.
+    // TODO(seam): W2A moves this into its startup `sync_*` sequence.
+    if app::config().desktop.hide_desktop_icons {
+        if let Err(e) = sync_desktop_icons() {
+            app::set_bar_toast(e, false);
+        }
+    }
+}
+
+/// Hides or shows the desktop icons to match `config.desktop.hide_desktop_icons`.
+pub fn sync_desktop_icons() -> Result<(), String> {
+    let want = app::config().desktop.hide_desktop_icons;
+    app::with_app(|a| a.taskbar.set_desktop_icons_hidden(want)).unwrap_or_else(|| Err("Desktop state unavailable".into()))
+}
+
+/// Safe apply order: keyboard hooks first (Windows keys must never point at a hidden surface),
+/// then desktop icons, then the bar's monitors, then the taskbar; preferences last.
+pub fn apply_rank(change: &OsChange) -> u8 {
+    match change {
+        OsChange::ReplaceWinKey(_) | OsChange::ReplaceWinS(_) | OsChange::ShellChords(_) | OsChange::ReplaceOsd(_) => 0,
+        OsChange::WinNButton(_) | OsChange::HotCorners(_) | OsChange::Dock(_) => 1,
+        OsChange::HideDesktopIcons(_) => 2,
+        OsChange::BarAllMonitors(_) => 3,
+        OsChange::TaskbarMode(_) => 4,
+        OsChange::ClipboardDiskCache(_) => 5,
+    }
+}
+
+/// `plan.changes` in [`apply_rank`] order (stable: the plan's own order breaks ties).
+fn ordered(changes: &[OsChange]) -> Vec<OsChange> {
+    let mut v = changes.to_vec();
+    v.sort_by_key(apply_rank);
+    v
 }
 
 /// What applying `id` would change right now (for the Settings preview). The taskbar part comes
@@ -86,7 +124,7 @@ pub fn apply(id: PresetId) -> Result<(), String> {
     }
     check_probe(&plan, probe())?;
     aether_config::write_pending(&plan)?;
-    for &change in &plan.changes {
+    for change in ordered(&plan.changes) {
         if let Err(e) = apply_change(change) {
             rollback(&plan);
             return Err(format!("Preset not applied: {e}"));
@@ -109,8 +147,23 @@ fn apply_change(change: OsChange) -> Result<(), String> {
         }
         // Read live from config by their owners.
         OsChange::WinNButton(_) | OsChange::ClipboardDiskCache(_) => {}
-        // TODO(seam): W1C syncs chords/OSD/icons/multi-monitor bars; Full Shell is not offered yet.
-        OsChange::ShellChords(_) | OsChange::ReplaceOsd(_) | OsChange::HideDesktopIcons(_) | OsChange::BarAllMonitors(_) => {}
+        // `sync_win_key` routes chords / OSD keys from the live config (`WinKeyGuard::set_modes`).
+        OsChange::ShellChords(on) | OsChange::ReplaceOsd(on) => {
+            app::sync_win_key();
+            verify_hook(on)?;
+        }
+        OsChange::HideDesktopIcons(_) => sync_desktop_icons()?,
+        // One bar per monitor (W2A `reconcile_bars`) or back on `restore_monitor`.
+        OsChange::BarAllMonitors(_) => app::reposition_bar(),
+    }
+    Ok(())
+}
+
+/// A chord / OSD switch turned on must leave the hook installed (unless a game holds the keys).
+fn verify_hook(on: bool) -> Result<(), String> {
+    let game = app::shared().game.lock().active_game.is_some();
+    if on && !game && !crate::win_key::hook_installed() {
+        return Err(crate::win_key::FAILURE_TEXT.into());
     }
     Ok(())
 }
@@ -155,13 +208,18 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
     }
 }
 
-/// Restores `before` everywhere and clears the plan.
+/// Restores `before` everywhere (reverse apply order: taskbar, bar, icons, hooks) and clears the
+/// plan. `apply_to` also restores `restore_monitor` (T4).
 fn rollback(plan: &PresetPlan) {
     app::edit_config(|c| plan.before.apply_to(c));
-    app::sync_win_key();
-    app::sync_hot_corners();
-    app::sync_dock();
     app::sync_taskbar();
+    app::reposition_bar();
+    if let Err(e) = sync_desktop_icons() {
+        app::set_bar_toast(e, false);
+    }
+    app::sync_dock();
+    app::sync_hot_corners();
+    app::sync_win_key();
     let _ = aether_config::clear_pending();
 }
 
@@ -260,6 +318,49 @@ mod tests {
         }
         assert_eq!(OsSurfaceState::from_config(&cfg), off);
         assert_eq!(cfg.desktop.restore_monitor, None);
+    }
+
+    #[test]
+    fn full_shell_applies_hooks_then_icons_then_bar_then_taskbar() {
+        let mut cfg = Config::default();
+        cfg.monitor = MonitorTarget::Secondary;
+        let plan = aether_config::preset_plan(PresetId::FullShell, &cfg);
+        let order = ordered(&plan.changes);
+        let ranks: Vec<u8> = order.iter().map(apply_rank).collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
+        for want in [
+            OsChange::ShellChords(true),
+            OsChange::ReplaceOsd(true),
+            OsChange::HideDesktopIcons(true),
+            OsChange::BarAllMonitors(true),
+            OsChange::TaskbarMode(TaskbarMode::Replace),
+        ] {
+            assert!(order.contains(&want), "{want:?} in {order:?}");
+        }
+        let pos = |c: OsChange| order.iter().position(|x| *x == c).unwrap();
+        assert!(pos(OsChange::ReplaceOsd(true)) < pos(OsChange::HideDesktopIcons(true)));
+        assert!(pos(OsChange::HideDesktopIcons(true)) < pos(OsChange::BarAllMonitors(true)));
+        assert!(pos(OsChange::BarAllMonitors(true)) < pos(OsChange::TaskbarMode(TaskbarMode::Replace)));
+
+        // Apply in order, Keep, then Companion: the bar returns to `secondary` (T4).
+        let mut live = cfg.clone();
+        order.iter().for_each(|c| set_change(&mut live, *c));
+        assert_eq!(OsSurfaceState::from_config(&live), plan.after);
+        assert_eq!(live.desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        let companion = aether_config::preset_plan(PresetId::Companion, &live);
+        ordered(&companion.changes).iter().for_each(|c| set_change(&mut live, *c));
+        assert_eq!(live.monitor, MonitorTarget::Secondary);
+        assert_eq!(live.desktop.restore_monitor, None);
+        assert!(OsSurfaceState::from_config(&live).all_off());
+
+        // Revert of that Companion (rollback = `before.apply_to`) remembers `secondary` again.
+        companion.before.apply_to(&mut live);
+        assert_eq!(live.monitor, MonitorTarget::All);
+        assert_eq!(live.desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        // And reverting Full Shell itself lands exactly on the original state.
+        plan.before.apply_to(&mut live);
+        assert_eq!(OsSurfaceState::from_config(&live), plan.before);
+        assert_eq!((live.monitor.clone(), live.desktop.restore_monitor.clone()), (MonitorTarget::Secondary, None));
     }
 
     #[test]

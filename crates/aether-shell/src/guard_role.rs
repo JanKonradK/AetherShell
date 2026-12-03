@@ -8,6 +8,10 @@
 //! Restoration retries while Explorer is restarting (up to [`RESTORE_ATTEMPTS`] x
 //! [`RESTORE_INTERVAL`]), and if the owner's journal still can't be replayed the guard at least
 //! shows `Shell_TrayWnd` again, so a crash can never leave the taskbar hidden.
+//!
+//! v5.1: the journal also records Full Shell's hidden desktop icons (`desktop_icons_hidden`). The
+//! replay shows them again, and the last-resort fallback calls `desktop_icons::set_hidden(false)`
+//! when the owner's journal says they were hidden, so a crash never leaves an empty desktop.
 
 use std::io::Read;
 use std::os::windows::io::{FromRawHandle, RawHandle};
@@ -116,10 +120,13 @@ pub fn run_guard_role(args: &[String]) -> i32 {
     let _ = pipe.read(&mut buf);
     drop(pipe);
     let mut restore = crate::taskbar_ctl::restore_from_journal_for_owner;
-    let mut show = crate::taskbar_ctl::show_hidden_trays;
+    let journal = crate::taskbar_ctl::default_journal_path();
+    let mut show = || {
+        let icons = crate::taskbar_ctl::journal_hides_icons(&journal, owner_pid);
+        last_resort(icons, &mut crate::taskbar_ctl::show_hidden_trays, &mut crate::taskbar_ctl::show_desktop_icons)
+    };
     let mut ours = || {
-        crate::taskbar_ctl::read_journal_at(&crate::taskbar_ctl::default_journal_path())
-            .is_none_or(|j| owner_pid.is_none_or(|o| o == j.owner_pid))
+        crate::taskbar_ctl::read_journal_at(&journal).is_none_or(|j| owner_pid.is_none_or(|o| o == j.owner_pid))
     };
     restore_with_retry(owner_pid, RESTORE_ATTEMPTS, RESTORE_INTERVAL, &mut restore, &mut show, &mut ours)
 }
@@ -147,6 +154,15 @@ fn restore_with_retry(
         let _ = show_trays();
     }
     1
+}
+
+/// Shows the trays and, when the owner's journal hid them, the desktop icons. `true` when a tray exists.
+fn last_resort(icons_hidden: bool, show_trays: &mut dyn FnMut() -> bool, show_icons: &mut dyn FnMut() -> bool) -> bool {
+    let trays = show_trays();
+    if icons_hidden {
+        let _ = show_icons();
+    }
+    trays
 }
 
 /// Explicit CLI emergency recovery (`--restore-taskbar`).
@@ -210,5 +226,14 @@ mod tests {
         let mut fail = |_: Option<u32>| Err("x".to_string());
         let code = restore_with_retry(Some(1), 2, zero, &mut fail, &mut || { shown += 1; true }, &mut || false);
         assert_eq!((code, shown), (1, 1));
+    }
+
+    #[test]
+    fn last_resort_shows_icons_only_when_the_journal_hid_them() {
+        let (mut trays, mut icons) = (0, 0);
+        assert!(last_resort(true, &mut || { trays += 1; true }, &mut || { icons += 1; true }));
+        assert_eq!((trays, icons), (1, 1));
+        assert!(!last_resort(false, &mut || { trays += 1; false }, &mut || { icons += 1; true }));
+        assert_eq!((trays, icons), (2, 1));
     }
 }

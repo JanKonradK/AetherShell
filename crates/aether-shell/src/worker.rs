@@ -10,7 +10,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use aether_ai::AiUsageCollector;
@@ -45,6 +46,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT, COINIT
 use windows::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
+use crate::frame::diag::{self, Counter};
+
 // Message ids moved to `crate::msg`; re-exported so existing `worker::WM_APP_*` paths keep working.
 pub use crate::msg::*;
 
@@ -55,14 +58,20 @@ pub const GAME_FOCUS_FULLSCREEN: u8 = 2;
 const METRICS_EVERY: Duration = Duration::from_secs(2);
 /// Metrics cadence while a game is in focus (no `top_processes`).
 const METRICS_GAME_EVERY: Duration = Duration::from_secs(5);
-/// Process census cadence: idle, Metrics hub visible, game in focus (names only).
-const CENSUS_EVERY: Duration = Duration::from_secs(3);
+/// Metrics cadence when nothing visible shows CPU / RAM / GPU / network (audio and the keyboard
+/// layout still refresh), and while the session is locked or the display is off.
+const METRICS_IDLE_EVERY: Duration = Duration::from_secs(10);
+/// Process census cadence: idle, Metrics hub visible, game in focus (names only), paused.
+/// A foreground change samples right away, so the idle cadence only bounds detection latency.
+const CENSUS_EVERY: Duration = Duration::from_secs(5);
 const CENSUS_METRICS_EVERY: Duration = Duration::from_secs(2);
 const CENSUS_GAME_EVERY: Duration = Duration::from_secs(5);
+const CENSUS_PAUSED_EVERY: Duration = Duration::from_secs(10);
 /// RTSS frame-time feed while a game runs.
 const FEED_EVERY: Duration = Duration::from_secs(1);
-/// Slow loop cadence while a game is in focus.
-const SLOW_GAME_EVERY: Duration = Duration::from_secs(5);
+/// Slow loop cadence while a game runs or the Gaming hub is open, and otherwise.
+const SLOW_GAME_EVERY: Duration = Duration::from_secs(3);
+const SLOW_IDLE_EVERY: Duration = Duration::from_secs(10);
 /// Media rescan debounce after a watcher event, and the safety resync.
 const MEDIA_DEBOUNCE: Duration = Duration::from_millis(500);
 const MEDIA_RESYNC: Duration = Duration::from_secs(120);
@@ -75,9 +84,10 @@ const GAMES_LAUNCHER_STALE: Duration = Duration::from_secs(10 * 60);
 const HELPER_PROBE_EVERY: Duration = Duration::from_secs(30);
 /// Safety re-read of the primary refresh rate (also on `display_changed`).
 const REFRESH_HZ_EVERY: Duration = Duration::from_secs(60);
+/// Pomodoro tick while the timer runs (never while it is idle or paused).
 const POMODORO_EVERY: Duration = Duration::from_secs(1);
-const CONFIG_FLUSH_CHECK_EVERY: Duration = Duration::from_millis(250);
-const SLOW_EVERY: Duration = Duration::from_secs(3);
+/// Config flush deadline after an edit: `ConfigStore`'s 400 ms debounce plus slack.
+const CONFIG_FLUSH_AFTER: Duration = Duration::from_millis(425);
 /// Peak sampling while the Audio hub is visible; the UI smooths in between.
 const METER_EVERY: Duration = Duration::from_millis(66);
 const AI_EVERY: Duration = Duration::from_secs(60);
@@ -178,12 +188,68 @@ pub struct CaptureNotification {
     pub thumb_bgra: Option<(u32, u32, Vec<u8>)>,
 }
 
+/// A `Mutex<T>` whose mutable access wakes `aether-fast` through `on_touch` when the guard drops,
+/// so the fast loop sleeps until a config edit or a Pomodoro change instead of polling.
+pub struct Kicked<T> {
+    inner: Mutex<T>,
+    owner: Weak<Shared>,
+    /// Runs with the value still locked (so it must not lock this cell again).
+    on_touch: fn(&Shared, &T),
+}
+
+impl<T> Kicked<T> {
+    fn new(value: T, owner: Weak<Shared>, on_touch: fn(&Shared, &T)) -> Self {
+        Self { inner: Mutex::new(value), owner, on_touch }
+    }
+
+    /// Locks; a mutable access wakes the fast loop when the guard drops.
+    pub fn lock(&self) -> KickedGuard<'_, T> {
+        KickedGuard { guard: self.inner.lock(), cell: self, touched: false }
+    }
+
+    /// Locks without waking anyone (the fast loop's own reads, ticks and flushes).
+    fn quiet(&self) -> parking_lot::MutexGuard<'_, T> {
+        self.inner.lock()
+    }
+}
+
+pub struct KickedGuard<'a, T> {
+    guard: parking_lot::MutexGuard<'a, T>,
+    cell: &'a Kicked<T>,
+    touched: bool,
+}
+
+impl<T> Deref for KickedGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for KickedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.touched = true;
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for KickedGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.touched {
+            if let Some(s) = self.cell.owner.upgrade() {
+                (self.cell.on_touch)(&s, &self.guard);
+            }
+        }
+    }
+}
+
 pub struct Shared {
     bar_hwnd: AtomicIsize,
     /// `0` = closed, else `1 + index` into [`HubTab::ALL`].
     open_hub: AtomicU8,
     pub config: Mutex<Arc<Config>>,
-    pub config_store: Mutex<ConfigStore>,
+    /// Edits wake `aether-fast`, which flushes once the debounce has passed (no polling).
+    pub config_store: Kicked<ConfigStore>,
     clip_lane: Lane<()>,
     pub snapshot: Mutex<Arc<SystemSnapshot>>,
     pub shots: Mutex<Arc<Vec<ScreenshotItem>>>,
@@ -228,6 +294,8 @@ pub struct Shared {
     pub schedule_busy: AtomicBool,
     pub obs: Mutex<Arc<ObsSnapshot>>,
     pub obs_collections: Mutex<Arc<Vec<String>>>,
+    /// OBS image name the census watches for (set by the OBS lane; empty until its first tick).
+    obs_exe: Mutex<String>,
     pub vpn: Mutex<Arc<VpnSnapshot>>,
     pub devices: Mutex<Arc<DevicesSnapshot>>,
     pub localsend: Mutex<Arc<LocalSendSnapshot>>,
@@ -236,7 +304,8 @@ pub struct Shared {
     pub browse_entries: Mutex<Arc<Vec<aether_types::FileEntry>>>,
     pub browse_thumbs: Mutex<Arc<Vec<ScreenshotItem>>>,
     pub mixer: Mutex<Arc<AudioMixerSnapshot>>,
-    pub pomodoro: Mutex<PomodoroTimer>,
+    /// Changes wake `aether-fast`, which ticks only while the timer runs.
+    pub pomodoro: Kicked<PomodoroTimer>,
     /// `None` until the first app scan finishes.
     pub engine: Mutex<Option<LauncherEngine>>,
     /// Newest query generation; older search requests are skipped.
@@ -265,8 +334,22 @@ pub struct Shared {
     search_lane: Lane<()>,
     web_lane: Lane<WebCache>,
     jobs: Lane<()>,
+    /// Wakes `aether-fast` before its deadline (pause resume, foreground change, hub change).
+    fast_kick: AtomicBool,
+    /// `config_store` was edited: `aether-fast` restarts the flush deadline.
+    config_kick: AtomicBool,
+    /// Sample the process census on the next fast wakeup (foreground changed).
+    census_now: AtomicBool,
     stop: Mutex<bool>,
     wake: Condvar,
+}
+
+/// The shared state of this process, as soon as it exists (before the workers start).
+static CURRENT: OnceLock<Weak<Shared>> = OnceLock::new();
+
+/// Shared state once [`Shared::from_store`] ran (`None` before, and in unit tests).
+pub fn current() -> Option<Arc<Shared>> {
+    CURRENT.get().and_then(Weak::upgrade)
 }
 
 impl Shared {
@@ -278,11 +361,11 @@ impl Shared {
     pub fn from_store(store: ConfigStore, _running_elevated: bool) -> Arc<Self> {
         let config = store.config().clone();
         let pomodoro = PomodoroTimer::new(config.pomodoro_focus_mins, config.pomodoro_break_mins);
-        Arc::new(Self {
+        let shared = Arc::new_cyclic(|me: &Weak<Self>| Self {
             bar_hwnd: AtomicIsize::new(0),
             open_hub: AtomicU8::new(0),
             config: Mutex::new(Arc::new(config)),
-            config_store: Mutex::new(store),
+            config_store: Kicked::new(store, me.clone(), |s, store| s.config_touched(store)),
             clip_lane: Lane::default(),
             snapshot: Mutex::default(),
             shots: Mutex::default(),
@@ -313,6 +396,7 @@ impl Shared {
             schedule_busy: AtomicBool::new(false),
             obs: Mutex::default(),
             obs_collections: Mutex::default(),
+            obs_exe: Mutex::default(),
             vpn: Mutex::default(),
             devices: Mutex::default(),
             localsend: Mutex::default(),
@@ -321,7 +405,7 @@ impl Shared {
             browse_entries: Mutex::default(),
             browse_thumbs: Mutex::default(),
             mixer: Mutex::default(),
-            pomodoro: Mutex::new(pomodoro),
+            pomodoro: Kicked::new(pomodoro, me.clone(), |s, _| s.kick_fast()),
             engine: Mutex::new(None),
             search_generation: AtomicU64::new(0),
             search_results: Mutex::new(None),
@@ -341,9 +425,30 @@ impl Shared {
             search_lane: Lane::default(),
             web_lane: Lane::default(),
             jobs: Lane::default(),
+            fast_kick: AtomicBool::new(false),
+            config_kick: AtomicBool::new(false),
+            census_now: AtomicBool::new(false),
             stop: Mutex::new(false),
             wake: Condvar::new(),
-        })
+        });
+        #[cfg(not(test))]
+        let _ = CURRENT.set(Arc::downgrade(&shared));
+        shared
+    }
+
+    /// Wakes `aether-fast` now instead of at its next deadline.
+    pub fn kick_fast(&self) {
+        self.fast_kick.store(true, Ordering::Release);
+        // Taking the lock orders the flag with a waiter that is about to sleep.
+        drop(self.stop.lock());
+        self.wake.notify_all();
+    }
+
+    fn config_touched(&self, store: &ConfigStore) {
+        if store.is_dirty() {
+            self.config_kick.store(true, Ordering::Release);
+            self.kick_fast();
+        }
     }
 
     pub fn set_bar(&self, hwnd: HWND) {
@@ -716,7 +821,9 @@ impl Shared {
 
     /// Immediately flushes pending config edits synchronously (used before external edit / exit).
     pub fn flush_config_now(&self, force: bool) {
-        match self.config_store.lock().flush(force) {
+        // Quiet: a conflict keeps the store dirty, and must not re-arm the deadline by itself.
+        let status = self.config_store.quiet().flush(force);
+        match status {
             Ok(FlushStatus::ConflictExternalEdit) => {
                 self.finish(Outcome {
                     result: Err("config.v3.toml modified externally; reload or force save".into()),
@@ -729,6 +836,7 @@ impl Shared {
                     loud: true,
                 });
             }
+            Ok(FlushStatus::Written) => diag::bump(Counter::ConfigFlushes),
             _ => {}
         }
     }
@@ -829,6 +937,8 @@ impl Shared {
             Some(HubTab::Schedule) => self.schedule_lane.send(|_, _| None),
             Some(HubTab::Network) => self.rescan_network(),
             Some(HubTab::Files) => self.files_lane.send(|_, _| None),
+            // Full-rate metrics (and the process list) start now, not at the idle deadline.
+            Some(HubTab::Metrics | HubTab::Productivity) => self.kick_fast(),
             _ => {}
         }
     }
@@ -940,7 +1050,19 @@ impl Shared {
         !*stop
     }
 
+    /// Like [`Self::sleep_until`], but [`Self::kick_fast`] ends the wait early.
+    fn wait_fast(&self, deadline: Instant) -> bool {
+        let mut stop = self.stop.lock();
+        while !*stop && !self.fast_kick.swap(false, Ordering::AcqRel) {
+            if self.wake.wait_until(&mut stop, deadline).timed_out() {
+                break;
+            }
+        }
+        !*stop
+    }
+
     /// Sleeps until `deadline`; returns `false` when shutting down.
+    #[cfg(test)]
     fn sleep_until(&self, deadline: Instant) -> bool {
         let mut stop = self.stop.lock();
         while !*stop {
@@ -1274,8 +1396,12 @@ fn obs_tick(obs: &mut ObsController, s: &Arc<Shared>) -> Option<Duration> {
     obs.update_config(s.config.lock().obs.clone());
     let game = s.game.lock().active_game.clone();
     let census = s.census.lock().clone();
+    let exe = obs.process_name();
     // Census names replace OBS's own process sweep (until the first census lands).
-    let running = (!census.is_empty()).then(|| census.has_process(&obs.process_name()));
+    let running = (!census.is_empty()).then(|| census.has_process(&exe));
+    if *s.obs_exe.lock() != exe {
+        *s.obs_exe.lock() = exe;
+    }
     let snap = obs.poll_with_running(running, game.as_deref());
     let events = obs.drain_output_events();
     for ev in events {
@@ -1289,12 +1415,19 @@ fn obs_tick(obs: &mut ObsController, s: &Arc<Shared>) -> Option<Duration> {
     if publish(&s.obs, snap) | publish(&s.obs_collections, collections) {
         s.post(WM_APP_OBS);
     }
-    // The bar shows a live timecode while recording.
-    Some(match (recording || s.hub_is(HubTab::Obs) || s.hub_is(HubTab::Gaming), running) {
-        (true, _) => Duration::from_secs(1),
-        (false, true) => Duration::from_secs(2),
-        (false, false) => Duration::from_secs(5),
-    })
+    obs_every(recording, s.hub_is(HubTab::Obs) || s.hub_is(HubTab::Gaming), running, census.is_empty())
+}
+
+/// OBS poll cadence. The bar shows a live timecode while recording. With OBS closed, nothing
+/// recording and no OBS / Gaming hub open, the lane sleeps until the census sees OBS start, a game
+/// starts or a hub opens (before the first census it keeps a 5 s safety poll).
+fn obs_every(recording: bool, watched: bool, running: bool, no_census: bool) -> Option<Duration> {
+    match (recording || watched, running) {
+        (true, _) => Some(Duration::from_secs(1)),
+        (false, true) => Some(Duration::from_secs(2)),
+        (false, false) if no_census => Some(Duration::from_secs(5)),
+        (false, false) => None,
+    }
 }
 
 fn collect_ai(c: &mut AiUsageCollector, s: &Arc<Shared>) {
@@ -1580,6 +1713,9 @@ fn resolve_foreground(s: &Shared, hwnd: isize) {
         *slot = Some(app);
         drop(slot);
         s.post(WM_APP_METRICS);
+        // A newly focused game is detected now rather than at the idle census deadline.
+        s.census_now.store(true, Ordering::Release);
+        s.kick_fast();
     }
 }
 
@@ -1603,39 +1739,75 @@ fn files_tick(_: &mut (), s: &Arc<Shared>) -> Option<Duration> {
 
 // ---- Pollers -------------------------------------------------------------------------------
 
+/// `aether-fast`: Pomodoro, config flush, census, frame feed and metrics. Every job has its own
+/// deadline and the loop sleeps until the earliest one (or a [`Shared::kick_fast`]); nothing polls.
 fn fast_loop(s: Arc<Shared>) {
     let _com = Com::new(COINIT_MULTITHREADED);
     let mut metrics = MetricsCollector::new();
     let mut pacing = PacingFeed::default();
     let start = Instant::now();
-    let (mut next_metrics, mut next_flush, mut next_pomo, mut next_census, mut next_feed) =
-        (start, start, start, start, start);
+    let (mut next_metrics, mut next_census, mut next_feed) = (start, start, start);
+    let mut next_pomo: Option<Instant> = None;
+    let mut flush_at: Option<Instant> = None;
+    let mut last_key: Option<BarMetricsKey> = None;
+    let mut was_paused = false;
     loop {
         let feeding = s.game.lock().active_game.is_some();
-        let mut wake = next_metrics.min(next_flush).min(next_pomo).min(next_census);
-        if feeding {
-            wake = wake.min(next_feed);
+        let mut wake = next_metrics.min(next_census);
+        for t in [next_pomo, flush_at, feeding.then_some(next_feed)].into_iter().flatten() {
+            wake = wake.min(t);
         }
-        if !s.sleep_until(wake) {
+        if !s.wait_fast(wake) {
             return;
         }
+        diag::bump(Counter::WorkerWakeups);
         let now = Instant::now();
-        if now >= next_pomo {
-            advance(&mut next_pomo, POMODORO_EVERY);
-            let changed = s.pomodoro.lock().tick();
-            if changed {
-                s.post(WM_APP_POMODORO);
-            }
+        diag::tick(now);
+        let paused = crate::frame::is_paused();
+        if was_paused && !paused {
+            // Resumed (unlock / display on): fresh values right away, and the slow loop too.
+            (next_metrics, next_census) = (now, now);
+            s.kick_slow();
         }
-        if now >= next_flush {
-            advance(&mut next_flush, CONFIG_FLUSH_CHECK_EVERY);
-            if s.config_store.lock().flush_due() {
+        was_paused = paused;
+
+        // Config: every edit restarts the debounce deadline; a failed flush waits for the next edit.
+        if s.config_kick.swap(false, Ordering::AcqRel) {
+            flush_at = Some(now + CONFIG_FLUSH_AFTER);
+        }
+        if flush_at.is_some_and(|t| now >= t) {
+            flush_at = None;
+            let (due, dirty) = {
+                let store = s.config_store.quiet();
+                (store.flush_due(), store.is_dirty())
+            };
+            if due {
                 s.flush_config_now(false);
+            } else if dirty {
+                flush_at = Some(now + CONFIG_FLUSH_AFTER);
             }
         }
-        if now >= next_census {
-            advance(&mut next_census, census_every(s.game_focus(), s.hub_is(HubTab::Metrics)));
-            sample_census(&s);
+
+        // Pomodoro: 1 Hz only while it runs; a start / resume wakes the loop through the cell.
+        let running = s.pomodoro.quiet().snapshot().running;
+        match (running, next_pomo) {
+            (false, _) => next_pomo = None,
+            (true, None) => next_pomo = Some(now + POMODORO_EVERY),
+            (true, Some(t)) if now >= t => {
+                next_pomo = Some(now + POMODORO_EVERY);
+                if s.pomodoro.quiet().tick() {
+                    s.post(WM_APP_POMODORO);
+                }
+            }
+            (true, Some(_)) => {}
+        }
+
+        let census_forced = s.census_now.swap(false, Ordering::AcqRel);
+        if census_forced || now >= next_census {
+            advance(&mut next_census, census_every(s.game_focus(), s.hub_is(HubTab::Metrics), paused));
+            if !paused {
+                sample_census(&s);
+            }
         }
         let feeding = s.game.lock().active_game.is_some();
         if feeding && now >= next_feed {
@@ -1646,15 +1818,20 @@ fn fast_loop(s: Arc<Shared>) {
         }
         if now >= next_metrics {
             let focus = s.game_focus();
-            advance(&mut next_metrics, if focus == GAME_FOCUS_NONE { METRICS_EVERY } else { METRICS_GAME_EVERY });
             let cfg = s.config.lock().clone();
+            let watched = metrics_watched(&s);
+            advance(&mut next_metrics, metrics_every(focus, watched || bar_shows_live_metrics(&cfg), paused));
+            if paused {
+                continue;
+            }
             let census = s.census.lock().clone();
             let active_game = s.game.lock().active_game.clone();
             let opts = CollectOpts {
                 active_game: active_game.as_deref(),
                 network: network_wanted(&s, &cfg),
                 disks: s.hub_is(HubTab::Metrics),
-                top_processes: focus == GAME_FOCUS_NONE,
+                // The process list is shown only by the Metrics hub.
+                top_processes: focus == GAME_FOCUS_NONE && s.hub_is(HubTab::Metrics),
                 presentmon_fallback: cfg.gaming.presentmon_fallback,
             };
             let mut snap = metrics.collect_census(get_audio(), get_keyboard_layout(), &census, opts);
@@ -1663,15 +1840,89 @@ fn fast_loop(s: Arc<Shared>) {
             if active_game.is_some() {
                 pacing.apply_to(&mut snap.gpu);
             }
+            let key = BarMetricsKey::of(&snap, &cfg);
+            let post = watched || last_key.as_ref() != Some(&key);
+            last_key = Some(key);
             *s.snapshot.lock() = Arc::new(snap);
-            s.post(WM_APP_METRICS);
+            if post {
+                diag::bump(Counter::MetricsPosts);
+                s.post(WM_APP_METRICS);
+            } else {
+                diag::bump(Counter::MetricsSkipped);
+            }
         }
     }
 }
 
-/// Census cadence: 5 s with a game in focus (names only), 2 s while Metrics is visible, else 3 s.
-fn census_every(focus: u8, metrics_open: bool) -> Duration {
-    if focus != GAME_FOCUS_NONE {
+/// Someone shows the full snapshot: the Metrics or Productivity hub, or the Control Center.
+fn metrics_watched(s: &Shared) -> bool {
+    s.hub_is(HubTab::Metrics) || s.hub_is(HubTab::Productivity) || s.cc_is_open()
+}
+
+/// The bar shows a value that moves every sample (CPU, RAM, GPU, network).
+fn bar_shows_live_metrics(cfg: &Config) -> bool {
+    use BarModuleId::{Cpu, Gaming, Gpu, Network, Ram};
+    cfg.bar_layout.modules.iter().any(|m| m.visible && matches!(m.id, Cpu | Ram | Gpu | Network | Gaming))
+}
+
+/// Metrics cadence: game in focus 5 s; someone looks 2 s; else (and while paused) 10 s.
+fn metrics_every(focus: u8, live: bool, paused: bool) -> Duration {
+    if paused {
+        METRICS_IDLE_EVERY
+    } else if focus != GAME_FOCUS_NONE {
+        METRICS_GAME_EVERY
+    } else if live {
+        METRICS_EVERY
+    } else {
+        METRICS_IDLE_EVERY
+    }
+}
+
+/// What the bar draws from a [`SystemSnapshot`], at the precision it draws it. Samples with an
+/// equal key skip `WM_APP_METRICS` (no bar repaint) unless a hub or the Control Center watches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct BarMetricsKey {
+    cpu: Option<u8>,
+    ram: Option<u8>,
+    /// Load %, VRAM in 100 MiB steps, fps, frame time in 0.1 ms, active.
+    gpu: Option<(u8, u64, Option<u16>, Option<u16>, bool)>,
+    /// rx / tx in KiB/s.
+    net: Option<(u64, u64)>,
+    /// Volume and mute (status cluster and the audio module).
+    audio: (u8, bool),
+    layout: Option<String>,
+}
+
+impl BarMetricsKey {
+    fn of(snap: &SystemSnapshot, cfg: &Config) -> Self {
+        let shows = |id: BarModuleId| cfg.bar_layout.modules.iter().any(|m| m.visible && m.id == id);
+        let pct = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        let g = &snap.gpu;
+        Self {
+            cpu: shows(BarModuleId::Cpu).then(|| pct(snap.cpu.usage_pct)),
+            ram: shows(BarModuleId::Ram).then(|| pct(snap.memory.usage_pct)),
+            gpu: (shows(BarModuleId::Gpu) || shows(BarModuleId::Gaming)).then(|| {
+                (
+                    pct(g.load_pct),
+                    g.vram_used_bytes / (100 << 20),
+                    g.fps.map(|f| f.round().clamp(0.0, u16::MAX as f32) as u16),
+                    g.frame_time_ms.map(|f| (f * 10.0).round().clamp(0.0, u16::MAX as f32) as u16),
+                    g.active,
+                )
+            }),
+            net: shows(BarModuleId::Network).then(|| (snap.network.rx_bytes_per_sec >> 10, snap.network.tx_bytes_per_sec >> 10)),
+            audio: (snap.audio.volume_pct, snap.audio.muted),
+            layout: shows(BarModuleId::Keyboard).then(|| snap.keyboard_layout.clone()),
+        }
+    }
+}
+
+/// Census cadence: 5 s with a game in focus (names only), 2 s while Metrics is visible, else 5 s;
+/// 10 s while the session is locked or the display is off.
+fn census_every(focus: u8, metrics_open: bool, paused: bool) -> Duration {
+    if paused {
+        CENSUS_PAUSED_EVERY
+    } else if focus != GAME_FOCUS_NONE {
         CENSUS_GAME_EVERY
     } else if metrics_open {
         CENSUS_METRICS_EVERY
@@ -1689,8 +1940,14 @@ fn network_wanted(s: &Shared, cfg: &Config) -> bool {
 
 /// One `NtQuerySystemInformation` census: game / RTSS / OBS detection by name, published on change.
 fn sample_census(s: &Arc<Shared>) {
+    diag::bump(Counter::CensusSamples);
     let census = Census::capture_shared();
-    *s.census.lock() = census.clone();
+    let prev = std::mem::replace(&mut *s.census.lock(), census.clone());
+    // The OBS lane sleeps while OBS is closed and nobody looks: wake it when OBS appears.
+    let obs = s.obs_exe.lock().clone();
+    if !obs.is_empty() && census.has_process(&obs) && !prev.has_process(&obs) {
+        s.obs_lane.send(|_, _| None);
+    }
     let games = s.config.lock().game_executables.clone();
     let game = detect_game_status_with_census(&census, &games);
     let game_changed = s.game.lock().active_game != game.active_game;
@@ -2415,7 +2672,8 @@ fn slow_loop(s: Arc<Shared>) {
     let _com = Com::new(COINIT_MULTITHREADED);
     let mut media = MediaScan::new();
     let mut profiles = RtssProfiles::default();
-    let mut cached_games: Vec<DiscoveredGame> = Vec::new();
+    let mut cached_games: Arc<Vec<DiscoveredGame>> = Arc::default();
+    let mut games_changed = false;
     let mut games_at: Option<Instant> = None;
     // Startup: the one `schtasks.exe` query outside of user actions.
     let mut helper = helper_state();
@@ -2424,7 +2682,13 @@ fn slow_loop(s: Arc<Shared>) {
     let mut gaming_was_open = false;
     let mut next = Instant::now();
     while s.wait_slow(next) {
+        diag::bump(Counter::WorkerWakeups);
         let now = Instant::now();
+        if crate::frame::is_paused() {
+            // Locked / display off: nothing to show; `aether-fast` kicks this loop on resume.
+            next = now + SLOW_IDLE_EVERY;
+            continue;
+        }
         let cfg = s.config.lock().clone();
         let focused = s.game_focus() != GAME_FOCUS_NONE;
         let game = s.game.lock().clone();
@@ -2435,13 +2699,15 @@ fn slow_loop(s: Arc<Shared>) {
         let launcher_used = s.launcher_used.swap(false, Ordering::AcqRel);
 
         if !playing && games_due(games_at, gaming_opened, launcher_used) {
-            cached_games = aether_games::discover_games(&cfg.gaming);
+            let found = aether_games::discover_games(&cfg.gaming);
+            games_changed |= *cached_games != found;
+            cached_games = Arc::new(found);
             games_at = Some(now);
             // Games in focus are named from discovery, never by opening their process.
             aether_system::app_identity::set_game_names(cached_games.iter().map(|g| (g.exe_name.as_str(), g.name.as_str())));
             if let Some(mut e) = s.engine.try_lock() {
                 if let Some(eng) = e.as_mut() {
-                    eng.set_games(cached_games.clone());
+                    eng.set_games((*cached_games).clone());
                 }
             }
         }
@@ -2481,22 +2747,44 @@ fn slow_loop(s: Arc<Shared>) {
         rtss.helper = helper;
         let mut pacing = s.frame_stats.lock().as_ref().clone();
         pacing.target_cap_fps = live_cap(&rtss);
-        let gs = GameState {
-            status: game.as_ref().clone(),
-            discovered: cached_games.clone(),
-            pacing,
-            display_refresh_hz: hz,
-            recommended_cap_fps: cap,
-            elevated_helper_available: helper == HelperState::Ready,
-            rtss,
-        };
-        if publish(&s.game_state, gs) {
-            s.post(WM_APP_GAMES);
+        let ready = helper == HelperState::Ready;
+        // Compare the cheap parts first: the discovered list is only copied when something moved.
+        let same = !games_changed
+            && prev.status == *game
+            && prev.pacing == pacing
+            && prev.display_refresh_hz == hz
+            && prev.recommended_cap_fps == cap
+            && prev.elevated_helper_available == ready
+            && prev.rtss == rtss;
+        if !same {
+            let discovered = if games_changed { (*cached_games).clone() } else { prev.discovered.clone() };
+            games_changed = false;
+            let gs = GameState {
+                status: game.as_ref().clone(),
+                discovered,
+                pacing,
+                display_refresh_hz: hz,
+                recommended_cap_fps: cap,
+                elevated_helper_available: ready,
+                rtss,
+            };
+            if publish(&s.game_state, gs) {
+                s.post(WM_APP_GAMES);
+            }
         }
 
         let wake = media.tick(&s, &cfg, focused);
-        let every = if focused { SLOW_GAME_EVERY } else { SLOW_EVERY };
+        let every = slow_every(playing, gaming_hub);
         next = wake.map_or(now + every, |w| w.min(now + every));
+    }
+}
+
+/// Slow loop cadence: 3 s while a game runs or the Gaming hub is open, else 10 s.
+fn slow_every(playing: bool, gaming_hub: bool) -> Duration {
+    if playing || gaming_hub {
+        SLOW_GAME_EVERY
+    } else {
+        SLOW_IDLE_EVERY
     }
 }
 
@@ -2545,14 +2833,83 @@ mod tests {
 
     #[test]
     fn census_cadence_follows_focus_and_metrics() {
-        assert_eq!(census_every(GAME_FOCUS_NONE, false), CENSUS_EVERY);
-        assert_eq!(census_every(GAME_FOCUS_NONE, true), CENSUS_METRICS_EVERY);
-        assert_eq!(census_every(GAME_FOCUS_NONE + 1, true), CENSUS_GAME_EVERY);
-        assert_eq!((CENSUS_EVERY, CENSUS_METRICS_EVERY, CENSUS_GAME_EVERY), (
-            Duration::from_secs(3),
+        assert_eq!(census_every(GAME_FOCUS_NONE, false, false), CENSUS_EVERY);
+        assert_eq!(census_every(GAME_FOCUS_NONE, true, false), CENSUS_METRICS_EVERY);
+        assert_eq!(census_every(GAME_FOCUS_NONE + 1, true, false), CENSUS_GAME_EVERY);
+        assert_eq!(census_every(GAME_FOCUS_NONE, true, true), CENSUS_PAUSED_EVERY);
+        assert_eq!((CENSUS_EVERY, CENSUS_METRICS_EVERY, CENSUS_GAME_EVERY, CENSUS_PAUSED_EVERY), (
+            Duration::from_secs(5),
             Duration::from_secs(2),
-            Duration::from_secs(5)
+            Duration::from_secs(5),
+            Duration::from_secs(10)
         ));
+    }
+
+    #[test]
+    fn idle_cadences_back_off_and_obs_sleeps_when_closed() {
+        let (fast, game, idle) = (Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10));
+        assert_eq!(metrics_every(GAME_FOCUS_NONE, true, false), fast);
+        assert_eq!(metrics_every(GAME_FOCUS_NONE, false, false), idle);
+        assert_eq!(metrics_every(GAME_FOCUS_FULLSCREEN, true, false), game);
+        assert_eq!(metrics_every(GAME_FOCUS_NONE, true, true), idle, "paused");
+        assert_eq!(slow_every(false, false), Duration::from_secs(10));
+        assert_eq!(slow_every(true, false), Duration::from_secs(3));
+        assert_eq!(slow_every(false, true), Duration::from_secs(3));
+        assert_eq!(obs_every(false, false, false, false), None, "OBS closed, nobody looks");
+        assert_eq!(obs_every(false, false, false, true), Some(Duration::from_secs(5)), "before the first census");
+        assert_eq!(obs_every(false, false, true, false), Some(Duration::from_secs(2)));
+        assert_eq!(obs_every(true, false, true, false), Some(Duration::from_secs(1)));
+        assert_eq!(obs_every(false, true, false, false), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn bar_metrics_key_tracks_only_what_the_bar_draws() {
+        let mut cfg = Config::default();
+        for m in &mut cfg.bar_layout.modules {
+            m.visible = false;
+        }
+        let mut snap = SystemSnapshot::default();
+        snap.cpu.usage_pct = 12.2;
+        let hidden = BarMetricsKey::of(&snap, &cfg);
+        snap.cpu.usage_pct = 47.9;
+        snap.network.rx_bytes_per_sec = 9 << 20;
+        assert_eq!(BarMetricsKey::of(&snap, &cfg), hidden, "hidden modules never repaint the bar");
+        snap.audio.muted = !snap.audio.muted;
+        assert_ne!(BarMetricsKey::of(&snap, &cfg), hidden, "volume / mute always do");
+        assert!(!bar_shows_live_metrics(&cfg));
+
+        if let Some(m) = cfg.bar_layout.modules.iter_mut().find(|m| m.id == BarModuleId::Cpu) {
+            m.visible = true;
+            assert!(bar_shows_live_metrics(&cfg));
+            let a = BarMetricsKey::of(&snap, &cfg);
+            snap.cpu.usage_pct = 48.2;
+            assert_eq!(BarMetricsKey::of(&snap, &cfg), a, "same rounded percent");
+            snap.cpu.usage_pct = 49.0;
+            assert_ne!(BarMetricsKey::of(&snap, &cfg), a);
+        }
+    }
+
+    #[test]
+    fn config_edits_arm_the_flush_deadline_and_pomodoro_wakes_the_fast_loop() {
+        let s = Shared::new(Config::default());
+        let _ = s.config_store.lock().config().clone();
+        assert!(!s.config_kick.load(Ordering::Acquire), "reads never arm");
+        s.config_store.lock().update(|c| c.pomodoro_focus_mins = 31);
+        assert!(s.config_kick.swap(false, Ordering::AcqRel));
+        assert!(s.fast_kick.swap(false, Ordering::AcqRel));
+        s.flush_config_now(false);
+        assert!(!s.config_kick.load(Ordering::Acquire), "the fast loop's own flush never re-arms");
+        let _ = s.pomodoro_snapshot();
+        assert!(!s.fast_kick.load(Ordering::Acquire));
+        s.pomodoro.lock().toggle_pause();
+        assert!(s.fast_kick.swap(false, Ordering::AcqRel));
+        assert!(s.pomodoro_snapshot().running);
+        assert!(s.wait_fast(Instant::now() + Duration::from_millis(5)));
+        s.kick_fast();
+        let begun = Instant::now();
+        assert!(s.wait_fast(Instant::now() + Duration::from_secs(30)));
+        assert!(begun.elapsed() < Duration::from_secs(5), "a kick ends the wait");
+        assert!(current().is_none(), "unit tests never publish the process-wide state");
     }
 
     #[test]
