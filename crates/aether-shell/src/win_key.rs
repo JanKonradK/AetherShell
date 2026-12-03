@@ -140,13 +140,15 @@ pub struct Mods {
     pub mouse: bool,
 }
 
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
+#[cfg(test)]
 impl Mods {
     pub const NONE: Self = Self { shift: false, ctrl: false, alt: false, mouse: false };
     pub const SHIFT: Self = Self { shift: true, ..Self::NONE };
     pub const CTRL: Self = Self { ctrl: true, ..Self::NONE };
     pub const ALT: Self = Self { alt: true, ..Self::NONE };
+}
 
+impl Mods {
     const fn keys(self) -> bool {
         self.shift || self.ctrl || self.alt
     }
@@ -165,7 +167,7 @@ pub struct KeyEv {
     pub time_ms: u32,
 }
 
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
+#[cfg(test)]
 impl KeyEv {
     pub const fn down(vk: u16, mods: Mods, time_ms: u32) -> Self {
         Self { vk, down: true, up: false, injected: false, mods, time_ms }
@@ -240,7 +242,6 @@ impl RouterOpts {
 
 /// `hook_wanted(cfg, game) = !game && (replace_win_key || replace_win_s || shell_chords || replace_osd)`.
 /// During games the hook is unhooked entirely, so no game ever sees a swallowed key.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn hook_wanted(cfg: &Config, game: bool) -> bool {
     RouterOpts::from_config(cfg, game).any()
 }
@@ -290,7 +291,7 @@ pub struct ChordRouter {
 
 impl ChordRouter {
     /// Verdict for `ev` (see [`ChordRouter::step`] for the injected input).
-    #[allow(dead_code)] // TODO(seam): W2A wires this up.
+    #[cfg(test)]
     pub fn on_event(&mut self, ev: KeyEv, opts: RouterOpts) -> Route {
         self.step(ev, opts).route
     }
@@ -490,7 +491,6 @@ static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 /// Last self-heal, so clicking the taskbar's Start button cannot thrash the hook.
 static LAST_HEAL: Mutex<Option<Instant>> = Mutex::new(None);
 /// The elevated-foreground hint was already given this session.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 static ELEVATED_HINTED: AtomicBool = AtomicBool::new(false);
 
 /// `WPARAM` of `WM_APP_RECONF` that reinstalls the hook even when one is installed.
@@ -527,6 +527,9 @@ pub const fn honest_status(wanted: bool, installed: bool) -> WinKeyStatus {
     }
 }
 
+/// Toast shown once per session when an elevated window is in front (UIPI hides its keys).
+pub const ELEVATED_TEXT: &str = "Shortcuts pause while an administrator window is in front";
+
 /// Toast shown when the hook cannot be claimed.
 pub const FAILURE_TEXT: &str = "Couldn't take over the Windows key. Another app may be holding it.";
 
@@ -550,7 +553,6 @@ fn is_heal_host(exe_path: &str) -> bool {
 /// `true` once per session when the foreground window belongs to an elevated process while this
 /// process is not elevated: UIPI then keeps the hook from seeing keys, so the bar explains why
 /// chords do nothing there. Cheap after the hint was given (no further token queries).
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn elevated_foreground_hint() -> bool {
     if ELEVATED_HINTED.load(Ordering::Acquire) || !opts_now().uses_win() || process_elevated(None) == Some(true) {
         return false;
@@ -572,7 +574,6 @@ fn window_pid(hwnd: HWND) -> u32 {
 
 /// Token elevation of `pid` (`None` = this process). Access denied reads as elevated: a medium
 /// integrity process may not open an elevated process's token.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 fn process_elevated(pid: Option<u32>) -> Option<bool> {
     // SAFETY: handles are closed before returning; the out-struct is sized for the class.
     unsafe {
@@ -666,11 +667,6 @@ impl WinKeyGuard {
             reset_router();
         }
         self.reconfigure(0);
-    }
-
-    #[allow(dead_code)] // TODO(seam): W2A wires this up.
-    pub fn opts(&self) -> RouterOpts {
-        self.opts
     }
 
     /// Asks the hook thread to resync and waits briefly for it, so the status read right after

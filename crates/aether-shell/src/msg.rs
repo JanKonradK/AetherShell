@@ -65,27 +65,20 @@ pub const WM_APP_WIN_S: u32 = WM_APP + 91;
 
 // v5.1 seams (W0). Unused until their Wave 1/2 owners post or dispatch them.
 /// A shell chord from the low-level hook; `wParam` = `ShellChord::to_wparam()`.
-#[allow(dead_code)] // TODO(seam): W1C posts, W2A dispatches.
 pub const WM_APP_CHORD: u32 = WM_APP + 70;
 /// Show the OSD; `wParam` = `OsdMsg::pack()`.
-#[allow(dead_code)] // TODO(seam): W2A/W2B.
 pub const WM_APP_OSD: u32 = WM_APP + 71;
 /// A tray UIA snapshot is ready (`TrayState`). `WM_APP_TRAY` is already the notify-icon callback,
 /// so this id carries the spec's "WM_APP_TRAY" role under a non-colliding name.
-#[allow(dead_code)] // TODO(seam): W2B.
 pub const WM_APP_TRAY_STATE: u32 = WM_APP + 72;
 /// Wi-Fi scan / connect result is ready.
-#[allow(dead_code)] // TODO(seam): W2B.
 pub const WM_APP_WIFI: u32 = WM_APP + 73;
 /// Bluetooth device list or connect result is ready.
-#[allow(dead_code)] // TODO(seam): W2B.
 pub const WM_APP_BT: u32 = WM_APP + 74;
 /// External volume change (`IAudioEndpointVolumeCallback` without our context GUID).
-#[allow(dead_code)] // TODO(seam): W2B.
 pub const WM_APP_VOLUME_EXT: u32 = WM_APP + 75;
 /// `COPYDATASTRUCT::dwData` tag of a `--preset` / `--restore-windows` IPC request sent with
 /// `WM_COPYDATA` to the running bar ("AEP1"). A tag, not a message id.
-#[allow(dead_code)] // TODO(seam): W2A.
 pub const WM_APP_PRESET_IPC: usize = 0x4145_5031;
 /// Private Dock window messages.
 /// Dock AppBar callback (`ABN_POSCHANGED`, `ABN_FULLSCREENAPP`).

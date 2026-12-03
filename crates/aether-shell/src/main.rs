@@ -414,6 +414,7 @@ unsafe fn slot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
             app::invalidate(hwnd);
             if is_controller(hwnd) {
                 roles::run_pending();
+                app::drain_quick_signals();
             }
             Some(LRESULT(0))
         }
@@ -517,15 +518,22 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_APP_OSD => osd::on_message(wp.0),
             osd::WM_APP_OSD_PUMP => osd::pump(),
             WM_APP_VOLUME_EXT => {
-                // Hardware keys or another app changed the volume.
+                // Hardware keys or another app changed the volume. `osd::show` drops external
+                // changes unless `desktop.replace_osd` is on.
                 app::invalidate_bars();
+                control_center::refresh();
                 osd::on_message(wp.0);
             }
             WM_APP_METRICS => {
                 app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Metrics));
                 hub_window::refresh(Some(HubTab::Productivity));
+                app::drain_quick_signals();
             }
+            // Tray UIA snapshot ready: the Background apps popover (no-op while closed).
+            WM_APP_TRAY_STATE => background_apps::refresh(),
+            // Wi-Fi / Bluetooth results: the Control Center drill-downs (no-op while closed).
+            WM_APP_WIFI | WM_APP_BT => control_center::refresh(),
             WM_APP_AI => {
                 app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::AiUsage));
@@ -542,16 +550,22 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_APP_NET => {
                 app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Network));
+                control_center::refresh();
             }
             WM_APP_FILES => hub_window::refresh(Some(HubTab::Files)),
             WM_APP_AUDIO => {
                 app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Audio));
                 hub_window::refresh(Some(HubTab::Network));
+                control_center::refresh();
             }
             WM_APP_SEARCH => launcher_window::search_ready(),
             WM_APP_LAUNCHED => launcher_window::launched(),
-            WM_APP_SHOTS => hub_window::refresh(Some(HubTab::Captures)),
+            WM_APP_SHOTS => {
+                hub_window::refresh(Some(HubTab::Captures));
+                quick_captures::refresh();
+                app::drain_quick_signals();
+            }
             WM_APP_MEDIA | WM_APP_CLIPBOARD => hub_window::refresh(Some(HubTab::Captures)),
             WM_APP_GAMES => {
                 app::invalidate_bars();

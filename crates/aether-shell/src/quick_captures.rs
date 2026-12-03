@@ -225,7 +225,6 @@ pub fn is_open() -> bool {
 }
 
 /// Toggles the popover under `anchor`.
-#[allow(dead_code)] // TODO(seam): W2A bar/chord callers.
 pub fn toggle_at(anchor: &BarAnchor) {
     if is_open() {
         hide();

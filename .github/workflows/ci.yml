@@ -71,3 +71,35 @@ jobs:
             exit 1
           fi
           echo "0 PII hits"
+
+      - name: No ms-screenclip URIs
+        run: |
+          if git grep -n 'ms-screenclip' -- crates; then
+            echo "::error::ms-screenclip: is banned (captures stay in-process)."
+            exit 1
+          fi
+          echo "0 ms-screenclip hits"
+
+      - name: policy.rs is read-only
+        run: |
+          if git grep -nE 'RegSet|RegDelete|RegCreateKey' -- crates/aether-system/src/policy.rs; then
+            echo "::error::policy.rs must only read the registry."
+            exit 1
+          fi
+          echo "0 registry writes in policy.rs"
+
+      - name: Retained paint paths never call UpdateLayeredWindow
+        run: |
+          retained=$(sed -n '/^pub struct RetainedSurface/,/^fn dirty_region/p' crates/aether-ui/src/present.rs)
+          if [ -z "$retained" ]; then
+            echo "::error::RetainedSurface not found in crates/aether-ui/src/present.rs."
+            exit 1
+          fi
+          hits=$(printf '%s\n' "$retained" | grep -vE '^[[:space:]]*//' | grep -nE 'UpdateLayeredWindow|ulw_commit|ulw_cached|relayer' || true)
+          paths=$(git grep -nE 'UpdateLayeredWindow|ulw_cached' -- crates/aether-shell/src/bar_ui.rs crates/aether-shell/src/settings_window.rs crates/aether-shell/src/settings_ui || true)
+          if [ -n "$hits$paths" ]; then
+            printf '%s\n%s\n' "$hits" "$paths"
+            echo "::error::RetainedSurface / bar / settings paint must present via dirty rects, not UpdateLayeredWindow."
+            exit 1
+          fi
+          echo "0 UpdateLayeredWindow calls in retained paint paths"

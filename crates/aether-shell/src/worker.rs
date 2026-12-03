@@ -660,7 +660,6 @@ impl Shared {
     }
 
     /// v5.1: QuickAction signals since the last call (the bar credits its engine with them).
-    #[allow(dead_code)] // TODO(seam): W2A drains this into `quick_action::Engine::record_for`.
     pub fn take_quick_signals(&self) -> Vec<(QuickActionKind, f32)> {
         std::mem::take(&mut *self.quick_signals.lock())
     }

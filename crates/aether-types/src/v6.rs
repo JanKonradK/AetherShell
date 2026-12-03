@@ -62,7 +62,7 @@ impl SecretString {
         let mut v = Vec::with_capacity(self.0.len() + add.len());
         v.extend_from_slice(&self.0);
         v.extend_from_slice(add);
-        buf.iter_mut().for_each(|u| wipe(u));
+        buf.iter_mut().for_each(wipe);
         *self = Self::from_exact(v);
     }
 

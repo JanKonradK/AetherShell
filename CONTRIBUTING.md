@@ -43,6 +43,13 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
 - **Config safety:** never overwrite legacy `%APPDATA%\AetherShell\config.toml`; never overwrite an
   unparseable `config.v3.toml` (keep it, warn, run on defaults).
 - **No personal data in the repo:** no user names, home paths or machine-specific scripts.
+- **No `ms-screenclip:`** anywhere in `crates/`; captures stay in-process.
+- **Policy is read-only:** `aether-system/src/policy.rs` never calls `RegSet*` / `RegDelete*` /
+  `RegCreateKey*`.
+- **Retained painting:** `RetainedSurface`, the bar and Settings present dirty rects and never call
+  `UpdateLayeredWindow*`.
+- **Taskbar journal:** `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` keeps its name; schema
+  changes are additive only, so older builds can still restore it.
 
 UI changes must also follow [`.claude/skills/apple-craft/SKILL.md`](.claude/skills/apple-craft/SKILL.md)
 (elevation levels, radii, type scale, spacing, disclosure, motion).
@@ -64,11 +71,13 @@ When building several worktrees in parallel, give each its own target dir:
 $env:CARGO_TARGET_DIR = "$env:USERPROFILE\.cargo-targets\my-branch"
 ```
 
-Useful runtime flags: `aether-shell.exe --restore-taskbar` (emergency taskbar recovery),
-`--reset-appearance`.
+Useful runtime flags: `aether-shell.exe --restore-windows` (alias `--restore-taskbar`: restore the
+taskbar and turn every OS replacement off), `--preset full-shell|companion`, `--probe-tray` (dump
+the tray's UIA elements), `--reset-appearance`.
 
 After installing a build (`scripts\Install-AetherShell.ps1`), `scripts\Verify-AetherShell-Live.ps1`
-checks integrity level, GPU DLLs, memory and handle budgets on the live process.
+checks integrity level, GPU DLLs, memory and handle budgets on the live process; add `-IdleCpu`
+(optionally `-IdleSeconds 120`) to check average idle CPU stays `<= 0.5%` of one logical CPU.
 
 ## PR checklist
 
@@ -78,6 +87,8 @@ checks integrity level, GPU DLLs, memory and handle budgets on the live process.
 - [ ] No new `timeBeginPeriod`, DXGI, DComp or GPU render targets
 - [ ] New OS-level behaviour is opt-in and reversible
 - [ ] No global `VK_TAB` binding
+- [ ] No `ms-screenclip:`; no registry writes in `policy.rs`; taskbar journal changes are additive
+- [ ] `cargo test -p aether-ui --release --locked -- --test-threads=1`: redraw p99 `<= 4.0 ms`
 - [ ] UI follows the apple-craft rules; checked at 100/150/200% DPI and across all themes
 - [ ] No personal paths, names or credentials; no new network calls without docs in the README
       privacy section

@@ -202,12 +202,6 @@ impl TaskbarController {
         Ok(())
     }
 
-    /// Whether AetherShell currently hides the desktop icons.
-    #[allow(dead_code)] // TODO(seam): W2A wires this up.
-    pub fn desktop_icons_hidden(&self) -> bool {
-        self.icons_hidden
-    }
-
     /// Full Shell desktop icons. Hiding journals `desktop_icons_hidden` and starts the watchdog
     /// BEFORE touching Explorer, so a crash always shows them again; a user who already hides icons
     /// in Explorer is left alone (nothing to hide, nothing to restore later).

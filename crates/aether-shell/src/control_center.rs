@@ -1096,7 +1096,6 @@ pub fn toggle(show: bool) {
 
 /// v5.1: toggles the Control Center under `anchor` (its bar / monitor) on `page`. Open on another
 /// page, it switches pages instead of closing.
-#[allow(dead_code)] // TODO(seam): W2A bar/chord callers.
 pub fn toggle_at(anchor: &crate::anchor::BarAnchor, page: CcPage) {
     let current = with_state(|s| s.pop.as_ref().is_some_and(Pop::is_visible).then_some(s.ui.page)).flatten();
     match current {

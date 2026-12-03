@@ -42,7 +42,6 @@ pub fn startup_recover() {
         let _ = aether_config::clear_pending();
     }
     // `main` already replayed any crash journal (icons shown): bring them back in line with config.
-    // TODO(seam): W2A moves this into its startup `sync_*` sequence.
     if app::config().desktop.hide_desktop_icons {
         if let Err(e) = sync_desktop_icons() {
             app::set_bar_toast(e, false);

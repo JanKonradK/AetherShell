@@ -1220,11 +1220,10 @@ fn press(id: &str) {
     }
 }
 
-/// Deletes `usage.json` (the Auto center action's scores); it is rebuilt from scratch.
+/// Forgets the Auto center action's scores and deletes `usage.json`; it is rebuilt from scratch.
 fn clear_usage() {
-    let status = match std::fs::remove_file(aether_config::usage_path()) {
+    let status = match app::clear_quick_usage() {
         Ok(()) => ("Usage history cleared".to_string(), true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("No usage history yet".to_string(), true),
         Err(e) => (format!("Could not clear usage history: {e}"), false),
     };
     with_win(|w| w.st.status = Some(status));

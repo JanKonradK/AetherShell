@@ -328,7 +328,6 @@ pub fn refresh() {
 
 /// v5.1: toggles Today under `anchor` (its bar / monitor); `focus_note` opens it with the note
 /// input focused (or focuses it when already open).
-#[allow(dead_code)] // TODO(seam): W2A bar/chord callers.
 pub fn toggle_at(anchor: &crate::anchor::BarAnchor, focus_note: bool) {
     if is_open() {
         if focus_note {

@@ -289,7 +289,6 @@ fn pause_changed(paused: bool) {
 
 /// `SetTimer(hwnd, id, ms, proc)` that stops while [`is_paused`] and re-arms on resume. Replaces a
 /// previous registration of the same `(hwnd, id)`. UI thread only.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn arm_timer(hwnd: HWND, id: usize, ms: u32, proc_: TIMERPROC) {
     let t = PausableTimer { hwnd: hwnd.0 as isize, id, ms, proc_ };
     TIMERS.with(|v| {
@@ -306,7 +305,6 @@ pub fn arm_timer(hwnd: HWND, id: usize, ms: u32, proc_: TIMERPROC) {
 }
 
 /// Stops and forgets a timer armed with [`arm_timer`].
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn disarm_timer(hwnd: HWND, id: usize) {
     TIMERS.with(|v| v.borrow_mut().retain(|x| (x.hwnd, x.id) != (hwnd.0 as isize, id)));
     // SAFETY: the timer belongs to the caller's window; killing a dead timer only fails.
@@ -316,7 +314,6 @@ pub fn disarm_timer(hwnd: HWND, id: usize) {
 }
 
 /// Registers `f(paused)` for every pause / resume transition (UI thread; once per function).
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn on_pause_change(f: fn(bool)) {
     PAUSE_HOOKS.with(|h| {
         let mut h = h.borrow_mut();
@@ -396,7 +393,7 @@ pub mod diag {
         COUNTS[c as usize].fetch_add(1, Ordering::Relaxed);
     }
 
-    #[allow(dead_code)] // TODO(seam): W2A wires this up.
+    #[cfg(test)]
     pub fn get(c: Counter) -> u64 {
         COUNTS[c as usize].load(Ordering::Relaxed)
     }

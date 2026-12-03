@@ -105,7 +105,6 @@ pub fn select(monitors: &[Monitor], target: &MonitorTarget) -> Option<usize> {
 // ---- v5.1 multi-monitor ------------------------------------------------------------------------
 
 /// A display plus its EDID-stable identity.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MonitorInfo {
     pub monitor: Monitor,
@@ -122,19 +121,16 @@ impl std::ops::Deref for MonitorInfo {
 }
 
 /// All displays with their device paths (ordered like [`enumerate`]).
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn enumerate_info() -> Vec<MonitorInfo> {
     let paths = display_device_paths();
     enumerate().into_iter().map(|monitor| with_device_path(monitor, &paths)).collect()
 }
 
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 fn with_device_path(monitor: Monitor, paths: &[(String, String)]) -> MonitorInfo {
     let device_path = paths.iter().find(|(gdi, _)| gdi.eq_ignore_ascii_case(&monitor.name)).map(|(_, p)| p.clone());
     MonitorInfo { monitor, device_path }
 }
 
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 fn utf16_z(buf: &[u16]) -> String {
     let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
@@ -142,7 +138,6 @@ fn utf16_z(buf: &[u16]) -> String {
 
 /// `(GDI device name, monitorDevicePath)` of every active path. Empty when the display config
 /// can't be read (remote sessions, driver resets): callers then match by name and rect.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 fn display_device_paths() -> Vec<(String, String)> {
     let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
@@ -197,7 +192,6 @@ fn display_device_paths() -> Vec<(String, String)> {
 
 /// Indices of the monitors that get a bar with `MonitorTarget::All`: every display with an area,
 /// duplicates (same rect) once, primary first, then left-to-right, top-to-bottom.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 fn all_indices(monitors: &[MonitorInfo]) -> Vec<usize> {
     let mut idx: Vec<usize> = Vec::with_capacity(monitors.len());
     for (i, m) in monitors.iter().enumerate() {
@@ -210,14 +204,14 @@ fn all_indices(monitors: &[MonitorInfo]) -> Vec<usize> {
     idx
 }
 
-/// The monitors that get one bar each with `MonitorTarget::All` (see [`all_indices`]).
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
+/// The monitors that get one bar each with `MonitorTarget::All` (see [`all_indices`]); the bar
+/// itself goes through [`plan_slots`].
+#[cfg(test)]
 pub fn select_all(monitors: &[MonitorInfo]) -> Vec<MonitorInfo> {
     all_indices(monitors).into_iter().map(|i| monitors[i].clone()).collect()
 }
 
 /// [`select`] with `Device` also matching the EDID-stable device path (before the GDI name).
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn select_info(monitors: &[MonitorInfo], target: &MonitorTarget) -> Option<usize> {
     if let MonitorTarget::Device(dev) = target {
         let by_path = monitors.iter().position(|m| m.device_path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(dev)));
@@ -230,7 +224,6 @@ pub fn select_info(monitors: &[MonitorInfo], target: &MonitorTarget) -> Option<u
 }
 
 /// What identifies an existing bar slot.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlotKey {
     pub device_path: Option<String>,
@@ -239,7 +232,6 @@ pub struct SlotKey {
     pub dpi: u32,
 }
 
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 impl SlotKey {
     pub fn of(m: &MonitorInfo) -> Self {
         Self { device_path: m.device_path.clone(), name: m.name.clone(), rect: m.rect, dpi: m.dpi }
@@ -247,7 +239,6 @@ impl SlotKey {
 }
 
 /// An existing slot that stays, now on `monitor`.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotMatch {
     pub slot: usize,
@@ -257,7 +248,6 @@ pub struct SlotMatch {
 }
 
 /// Reconciliation from the current bar slots to the wanted ones.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlotPlan {
     /// In wanted-monitor order.
@@ -268,8 +258,8 @@ pub struct SlotPlan {
     pub remove: Vec<usize>,
 }
 
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 impl SlotPlan {
+    #[cfg(test)]
     pub fn is_noop(&self) -> bool {
         self.create.is_empty() && self.remove.is_empty() && self.keep.iter().all(|k| !k.moved)
     }
@@ -279,7 +269,6 @@ impl SlotPlan {
 /// picks. Slots match in three passes: EDID device path, then GDI name, then identical rect; a
 /// name/rect match is refused when both sides know different device paths (another panel on the
 /// same port).
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn plan_slots(current: &[SlotKey], monitors: &[MonitorInfo], target: &MonitorTarget) -> SlotPlan {
     let wanted: Vec<usize> = match target {
         MonitorTarget::All => all_indices(monitors),

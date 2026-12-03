@@ -1,11 +1,20 @@
 <#
 .SYNOPSIS
     Automated + guided Default-desktop verification gate script for AetherShell.
+.PARAMETER IdleCpu
+    Also measure idle CPU: the TotalProcessorTime delta over -IdleSeconds must average
+    <= 0.5% of one logical CPU. Leave the desktop untouched while it runs. With AETHER_DIAG=1 set
+    for the shell, the last diag.log counter lines are printed too.
+.PARAMETER IdleSeconds
+    Idle measurement window in seconds (default 120).
 #>
 [CmdletBinding()]
 param(
     [int]$SoakSeconds = 12,
-    [switch]$SkipLaunch
+    [switch]$SkipLaunch,
+    [switch]$IdleCpu,
+    [ValidateRange(10, 3600)]
+    [int]$IdleSeconds = 120
 )
 
 Set-StrictMode -Version Latest
@@ -123,6 +132,35 @@ if ($proc) {
     }
     Write-Host "[PASS] Integrity=Medium (0x2000) | 0 amd*/ati*/nv*/ig* GPU driver DLLs | Peak Private WS: $maxPriv MB (<=220 target) | Peak Handles: $maxHnd (<=850)" -ForegroundColor Green
 
+    if ($IdleCpu) {
+        $cores = [Environment]::ProcessorCount
+        Write-Host "[INFO] Idle CPU: measuring $IdleSeconds s on $cores logical CPUs (do not touch the desktop)..."
+        $proc.Refresh()
+        $cpu0 = $proc.TotalProcessorTime
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        Start-Sleep -Seconds $IdleSeconds
+        $proc.Refresh()
+        if ($proc.HasExited) {
+            throw "aether-shell exited during the idle CPU window with code $($proc.ExitCode)"
+        }
+        $cpuDelta = $proc.TotalProcessorTime - $cpu0
+        $wallSec = $clock.Elapsed.TotalSeconds
+        $pctOneCpu = 100.0 * $cpuDelta.TotalSeconds / $wallSec
+        $pctAll = $pctOneCpu / $cores
+        $summary = "CPU delta {0:N0} ms over {1:N1} s | {2:N3}% of one logical CPU | {3:N4}% of all {4}" -f $cpuDelta.TotalMilliseconds, $wallSec, $pctOneCpu, $pctAll, $cores
+        $diagLog = Join-Path (Join-Path $env:LOCALAPPDATA 'AetherShell') 'diag.log'
+        if (Test-Path -LiteralPath $diagLog) {
+            Write-Host "[INFO] AETHER_DIAG counters (last lines of $diagLog):"
+            Get-Content -LiteralPath $diagLog -Tail 3 | ForEach-Object { Write-Host "       $_" }
+        } else {
+            Write-Host "[INFO] No diag.log (start the shell with AETHER_DIAG=1 for paint / pacer counters)."
+        }
+        if ($pctOneCpu -gt 0.5) {
+            throw "Idle CPU above 0.5% of one logical CPU: $summary"
+        }
+        Write-Host "[PASS] Idle $summary (<= 0.5%)" -ForegroundColor Green
+    }
+
     if ($startedHere) {
         $null = $proc.CloseMainWindow()
         $null = $proc.WaitForExit(5000)
@@ -130,6 +168,8 @@ if ($proc) {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         }
     }
+} elseif ($IdleCpu) {
+    Write-Warning "-IdleCpu skipped: no running aether-shell (and -SkipLaunch was given)."
 }
 
 Write-Host "`nInteractive Default-Desktop Checklist (verify visually on active session):" -ForegroundColor Cyan

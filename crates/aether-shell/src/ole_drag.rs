@@ -379,7 +379,6 @@ pub fn copy_files_to_clipboard(hwnd: Option<HWND>, paths: &[String]) -> std::res
 /// The Quick Captures "Copy" payload for one capture: `CF_HDROP` (+ drop effect) so chat apps and
 /// Explorer paste the file, plus `"PNG"` and `CF_DIBV5` so image editors paste pixels. Errors when
 /// the file is gone or the image can't be decoded (a capture always is one).
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn capture_payload(path: &Path) -> std::result::Result<ClipPayload, String> {
     let meta = std::fs::metadata(path).map_err(|_| "Screenshot not found".to_string())?;
     if !meta.is_file() {
@@ -396,7 +395,6 @@ pub fn capture_payload(path: &Path) -> std::result::Result<ClipPayload, String> 
 /// Copies a capture so it pastes everywhere: `CF_HDROP` + `PNG` + `CF_DIBV5` written in a single
 /// `OpenClipboard` session ([`write_clipboard`]). Not self-tagged: the copy lands in clipboard
 /// history like any other. Decodes the image: call off the UI thread for large captures.
-#[allow(dead_code)] // TODO(seam): W2A wires this up.
 pub fn copy_capture(path: &Path) -> std::result::Result<(), String> {
     write_clipboard(None, &capture_payload(path)?)
 }

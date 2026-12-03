@@ -20,6 +20,18 @@ elevation, installs no driver or service, and loads no kernel or GPU-vendor comp
 software Direct2D). It reads and writes only per-user locations (`%APPDATA%\AetherShell`,
 `%LOCALAPPDATA%\AetherShell`, `%LOCALAPPDATA%\Programs\AetherShell`).
 
+- **Wi-Fi passphrases** typed into Control Center are held in `aether_types::SecretString`: a UTF-16
+  buffer allocated at its exact length, `Debug` prints `<redacted>`, there is no `Display` or serde, and
+  every buffer is overwritten with volatile zero writes on drop. The WLAN profile XML built from it
+  is wiped the same way. Passphrases are never written to config, logs or `usage.json`.
+- **Group Policy is read, never written.** `aether-system/src/policy.rs` only reads
+  `NoWinKeys` / `DisabledHotkeys` (when set, Full Shell leaves those keys to Windows) and the tray reads
+  `HKCU\Control Panel\NotifyIconSettings` with `KEY_READ`. CI rejects any `RegSet*` /
+  `RegDelete*` / `RegCreateKey*` in `policy.rs`.
+- **Hiding the taskbar is journaled and reversible.** Full Shell records the original state in
+  `%LOCALAPPDATA%\AetherShell\taskbar-journal.json`; `aether-shell.exe --restore-windows` (or the
+  `--guard` watchdog after a crash) restores it.
+
 The one privileged component is the **optional** elevated helper described below. It is not
 installed unless you explicitly pass `-IncludeElevated` / `-RegisterElevatedTask` to the installer
 from an elevated PowerShell.

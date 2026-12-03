@@ -11,7 +11,6 @@
 //!   `{v, updated, scores, current}`: no paths, titles or event logs. Written atomically through
 //!   `aether_config::write_state_atomic`, at most once per 10 minutes plus once on shutdown. A
 //!   corrupt or unknown-version file loads as a fresh state.
-#![allow(dead_code)] // TODO(seam): W2A calls `load`/`record`/`current`/`flush` from the bar.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

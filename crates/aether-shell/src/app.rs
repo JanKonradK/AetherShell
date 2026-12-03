@@ -726,6 +726,7 @@ pub fn reconcile_bars() {
     };
     // `ABM_REMOVE` for every dropped slot.
     doomed.into_iter().for_each(|(h, registered)| destroy_slot_window(h, registered));
+    drain_quick_signals();
 }
 
 /// Docks every slot on its monitor and reserves its edge.
@@ -910,11 +911,49 @@ fn quick_tick() {
     }
 }
 
+/// Credits the bar's Quick Action engine with the popovers' signals (capture copied / dragged),
+/// queued on `Shared` because popovers never own the engine. Called on bar redraws, metrics ticks,
+/// new screenshots and bar reconciles; idle stays at 0 Hz (no timer of its own).
+pub fn drain_quick_signals() {
+    let signals = shared().take_quick_signals();
+    if signals.is_empty() {
+        return;
+    }
+    let pref = config().bar_layout.quick_action.clone();
+    let now = chrono::Utc::now().timestamp();
+    let changed = with_app(|a| {
+        let q = &mut a.bar.shared.quick;
+        let before = q.current(&pref);
+        for (kind, weight) in signals {
+            q.record_for(&pref, kind, weight, now);
+        }
+        q.current(&pref) != before
+    })
+    .unwrap_or(false);
+    if changed {
+        invalidate_bars();
+    }
+}
+
 /// Records a Quick Action use (opens, captures, Lens runs).
 pub fn record_quick(kind: QuickActionKind) {
     let pref = config().bar_layout.quick_action.clone();
     let now = chrono::Utc::now().timestamp();
-    with_app(|a| a.bar.shared.quick.record_for(&pref, kind, 1.0, now));
+    with_app(|a| a.bar.shared.quick.record_for(&pref, kind, crate::quick_action::OPEN_WEIGHT, now));
+}
+
+/// Settings ▸ "Clear usage history": forgets the bar engine's scores and deletes `usage.json`.
+/// Deleting only the file would let the next flush write the old scores back.
+pub fn clear_quick_usage() -> Result<(), String> {
+    shared().take_quick_signals();
+    let res = with_app(|a| a.bar.shared.quick.clear()).unwrap_or_else(|| {
+        match std::fs::remove_file(aether_config::usage_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("remove usage.json: {e}")),
+            _ => Ok(()),
+        }
+    });
+    invalidate_bars();
+    res
 }
 
 /// What a slot refresh rendered, in client pixels.
@@ -2363,6 +2402,10 @@ unsafe extern "system" fn on_foreground_event(
 ) {
     if id_object == OBJID_WINDOW.0 {
         refresh_game_focus(hwnd);
+        // UIPI: an elevated window in front hides keys from our hook. Say so once per session.
+        if crate::win_key::elevated_foreground_hint() {
+            set_bar_toast(crate::win_key::ELEVATED_TEXT.into(), false);
+        }
     }
 }
 
