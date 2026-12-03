@@ -62,6 +62,31 @@ pub const WM_APP_DOCK_EVENT: u32 = WM_APP + 51;
 /// Input waiting on the capture card.
 pub const WM_APP_CARD: u32 = WM_APP + 60;
 pub const WM_APP_WIN_S: u32 = WM_APP + 91;
+
+// v5.1 seams (W0). Unused until their Wave 1/2 owners post or dispatch them.
+/// A shell chord from the low-level hook; `wParam` = `ShellChord::to_wparam()`.
+#[allow(dead_code)] // TODO(seam): W1C posts, W2A dispatches.
+pub const WM_APP_CHORD: u32 = WM_APP + 70;
+/// Show the OSD; `wParam` = `OsdMsg::pack()`.
+#[allow(dead_code)] // TODO(seam): W2A/W2B.
+pub const WM_APP_OSD: u32 = WM_APP + 71;
+/// A tray UIA snapshot is ready (`TrayState`). `WM_APP_TRAY` is already the notify-icon callback,
+/// so this id carries the spec's "WM_APP_TRAY" role under a non-colliding name.
+#[allow(dead_code)] // TODO(seam): W2B.
+pub const WM_APP_TRAY_STATE: u32 = WM_APP + 72;
+/// Wi-Fi scan / connect result is ready.
+#[allow(dead_code)] // TODO(seam): W2B.
+pub const WM_APP_WIFI: u32 = WM_APP + 73;
+/// Bluetooth device list or connect result is ready.
+#[allow(dead_code)] // TODO(seam): W2B.
+pub const WM_APP_BT: u32 = WM_APP + 74;
+/// External volume change (`IAudioEndpointVolumeCallback` without our context GUID).
+#[allow(dead_code)] // TODO(seam): W2B.
+pub const WM_APP_VOLUME_EXT: u32 = WM_APP + 75;
+/// `COPYDATASTRUCT::dwData` tag of a `--preset` / `--restore-windows` IPC request sent with
+/// `WM_COPYDATA` to the running bar ("AEP1"). A tag, not a message id.
+#[allow(dead_code)] // TODO(seam): W2A.
+pub const WM_APP_PRESET_IPC: usize = 0x4145_5031;
 /// Private Dock window messages.
 /// Dock AppBar callback (`ABN_POSCHANGED`, `ABN_FULLSCREENAPP`).
 pub const WM_DOCK_APPBAR: u32 = WM_APP + 0x3B0;
@@ -85,6 +110,7 @@ mod tests {
             WM_APP_SETTINGS_MENU, WM_APP_LAUNCHER_ICONS, WM_APP_CAPTURE, WM_APP_DOCK_DROP, WM_APP_SHELL_FLASH,
             WM_APP_CONTROL_CENTER, WM_APP_TODAY, WM_APP_APP_MENU, WM_APP_DOCK_EVENT, WM_APP_CARD, WM_APP_WIN_S,
             WM_APP_RECYCLE_CHANGED, WM_AETHER_FRAME, WM_DOCK_APPBAR, WM_DOCK_WINDOWS, WM_DOCK_RECYCLE,
+            WM_APP_CHORD, WM_APP_OSD, WM_APP_TRAY_STATE, WM_APP_WIFI, WM_APP_BT, WM_APP_VOLUME_EXT,
         ];
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();

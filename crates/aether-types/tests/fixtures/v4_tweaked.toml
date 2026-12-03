@@ -1,0 +1,153 @@
+# PII-free v4 config with user tweaks: ram/gpu swapped, network hidden, audio and clock moved
+# right, notifications shown. No config_version and no bar_layout.version (pre-v5).
+monitor = "secondary"
+theme = "pure_oled"
+bar_height = 30
+pinned_apps = ["explorer.exe", "wt.exe"]
+
+[dock]
+enabled = true
+
+[[bar_layout.modules]]
+id = "launcher"
+zone = "left"
+order = 10
+visible = true
+display_mode = "icon_only"
+priority = 5
+
+[[bar_layout.modules]]
+id = "cpu"
+zone = "left"
+order = 20
+visible = true
+display_mode = "icon_and_text"
+priority = 20
+
+[[bar_layout.modules]]
+id = "ram"
+zone = "left"
+order = 40
+visible = true
+display_mode = "icon_and_text"
+priority = 25
+
+[[bar_layout.modules]]
+id = "gpu"
+zone = "left"
+order = 30
+visible = true
+display_mode = "icon_and_text"
+priority = 45
+
+[[bar_layout.modules]]
+id = "network"
+zone = "left"
+order = 50
+visible = false
+display_mode = "icon_and_text"
+priority = 60
+
+[[bar_layout.modules]]
+id = "audio"
+zone = "right"
+order = 80
+visible = true
+display_mode = "icon_and_text"
+priority = 30
+
+[[bar_layout.modules]]
+id = "keyboard"
+zone = "left"
+order = 70
+visible = true
+display_mode = "icon_and_text"
+priority = 70
+
+[[bar_layout.modules]]
+id = "schedule"
+zone = "center"
+order = 10
+visible = true
+display_mode = "icon_and_text"
+priority = 10
+
+[[bar_layout.modules]]
+id = "focus"
+zone = "center"
+order = 20
+visible = true
+display_mode = "icon_and_text"
+priority = 35
+
+[[bar_layout.modules]]
+id = "gaming"
+zone = "right"
+order = 10
+visible = true
+display_mode = "icon_and_text"
+priority = 40
+
+[[bar_layout.modules]]
+id = "obs"
+zone = "right"
+order = 20
+visible = true
+display_mode = "icon_and_text"
+priority = 42
+
+[[bar_layout.modules]]
+id = "ai_usage"
+zone = "right"
+order = 30
+visible = true
+display_mode = "icon_and_text"
+priority = 38
+
+[[bar_layout.modules]]
+id = "captures"
+zone = "right"
+order = 40
+visible = true
+display_mode = "icon_only"
+priority = 55
+
+[[bar_layout.modules]]
+id = "files"
+zone = "right"
+order = 50
+visible = true
+display_mode = "icon_only"
+priority = 65
+
+[[bar_layout.modules]]
+id = "lens"
+zone = "right"
+order = 60
+visible = true
+display_mode = "icon_only"
+priority = 50
+
+[[bar_layout.modules]]
+id = "settings"
+zone = "right"
+order = 70
+visible = true
+display_mode = "icon_only"
+priority = 48
+
+[[bar_layout.modules]]
+id = "notifications"
+zone = "right"
+order = 90
+visible = true
+display_mode = "icon_only"
+priority = 46
+
+[[bar_layout.modules]]
+id = "clock"
+zone = "right"
+order = 100
+visible = true
+display_mode = "icon_and_text"
+priority = 0

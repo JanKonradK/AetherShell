@@ -1,6 +1,8 @@
 //! Display list shared by the bar, hub and launcher. Pure data: no Win32 or D2D types,
 //! so every layout can be unit-tested without a window.
 
+use std::sync::Arc;
+
 use aether_types::{ThemeName, ThemePalette};
 
 /// Rectangle in device-independent pixels.
@@ -74,7 +76,7 @@ pub const VU_STOPS: [u32; 3] = [0x4ADE80FF, 0xFBBF24FF, 0xF87171FF];
 pub enum Cmd {
     Fill { rect: Rect, radius: f32, color: u32 },
     Stroke { rect: Rect, radius: f32, color: u32, width: f32 },
-    Text { rect: Rect, text: String, font: Font, color: u32, align: Align },
+    Text { rect: Rect, text: Arc<str>, font: Font, color: u32, align: Align },
     Line { a: (f32, f32), b: (f32, f32), color: u32, width: f32 },
     /// Polyline with a gradient fill fading out towards `base_y`.
     Spark { points: Vec<(f32, f32)>, color: u32, fill: u32, base_y: f32 },
@@ -208,7 +210,7 @@ impl<A> Canvas<A> {
         self.push(Cmd::Stroke { rect, radius, color, width: 1.0 });
     }
 
-    pub fn text(&mut self, rect: Rect, text: impl Into<String>, font: Font, color: u32, align: Align) {
+    pub fn text(&mut self, rect: Rect, text: impl Into<Arc<str>>, font: Font, color: u32, align: Align) {
         self.push(Cmd::Text { rect, text: text.into(), font, color, align });
     }
 

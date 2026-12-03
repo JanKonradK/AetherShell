@@ -86,6 +86,8 @@ pub fn select(monitors: &[Monitor], target: &MonitorTarget) -> Option<usize> {
         MonitorTarget::Secondary => monitors.iter().position(|m| !m.primary),
         MonitorTarget::Index(i) => (*i < monitors.len()).then_some(*i),
         MonitorTarget::Device(dev) => monitors.iter().position(|m| m.name.eq_ignore_ascii_case(dev)),
+        // TODO(seam): W1C `plan_slots` gives `All` one bar per monitor; a single slot uses the primary.
+        MonitorTarget::All => primary,
     };
     wanted.or(primary).or((!monitors.is_empty()).then_some(0))
 }

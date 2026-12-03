@@ -549,7 +549,7 @@ mod tests {
         c.cmds
             .iter()
             .filter_map(|cmd| match cmd {
-                Cmd::Text { text, .. } => Some(text.as_str()),
+                Cmd::Text { text, .. } => Some(&**text),
                 _ => None,
             })
             .collect()

@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{default_true, Config, TaskbarMode, VpnEntry, VpnSnapshot};
+use crate::{default_true, Config, Guid128, MonitorTarget, PowerMode, SecretString, TaskbarMode, VpnEntry, VpnSnapshot};
 
-/// Current `Config::config_version` written after the v4 -> v5 migration.
-pub const CONFIG_VERSION: u32 = 5;
+/// Current `Config::config_version`: `5` = v5.0, `6` = v5.1 (see `aether_config::read_one`).
+pub const CONFIG_VERSION: u32 = 6;
 
 /// Whether a game owns the foreground, and how.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -235,7 +235,9 @@ impl ControlCenterSnapshot {
 }
 
 /// A user action from the Control Center, executed off the UI thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` never prints a Wi-Fi key (see [`SecretString`]).
+#[derive(Clone, PartialEq, Eq)]
 pub enum ControlCommand {
     SetRadio(RadioKind, bool),
     /// [`VpnSummary::id`].
@@ -245,6 +247,53 @@ pub enum ControlCommand {
     SetAetherQuiet(bool),
     /// A fixed `ms-settings:` deep link.
     OpenUri(&'static str),
+    /// v5.1: rescan Wi-Fi networks.
+    WifiScan,
+    /// v5.1: connect to `ssid`; `key` is `None` for open or known networks.
+    WifiConnect { ssid: Box<str>, key: Option<SecretString> },
+    WifiDisconnect,
+    /// Forget the saved profile of this SSID.
+    WifiForget(Box<str>),
+    /// [`crate::BtDevice::id`].
+    BtConnect(Box<str>),
+    BtDisconnect(Box<str>),
+    /// Default capture device id.
+    SetDefaultInput(Box<str>),
+    /// Default capture device volume `0..=100`.
+    InputVolume(u8),
+    InputMute(bool),
+    SetPowerPlan(Guid128),
+    SetPowerMode(PowerMode),
+}
+
+impl std::fmt::Debug for ControlCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetRadio(kind, on) => f.debug_tuple("SetRadio").field(kind).field(on).finish(),
+            Self::ToggleVpn(id) => f.debug_tuple("ToggleVpn").field(id).finish(),
+            Self::SetBrightness { monitor_key, pct } => {
+                f.debug_struct("SetBrightness").field("monitor_key", monitor_key).field("pct", pct).finish()
+            }
+            Self::Media(cmd) => f.debug_tuple("Media").field(cmd).finish(),
+            Self::SetAetherQuiet(on) => f.debug_tuple("SetAetherQuiet").field(on).finish(),
+            Self::OpenUri(uri) => f.debug_tuple("OpenUri").field(uri).finish(),
+            Self::WifiScan => f.write_str("WifiScan"),
+            Self::WifiConnect { ssid, key } => f
+                .debug_struct("WifiConnect")
+                .field("ssid", ssid)
+                .field("key", &key.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::WifiDisconnect => f.write_str("WifiDisconnect"),
+            Self::WifiForget(ssid) => f.debug_tuple("WifiForget").field(ssid).finish(),
+            Self::BtConnect(id) => f.debug_tuple("BtConnect").field(id).finish(),
+            Self::BtDisconnect(id) => f.debug_tuple("BtDisconnect").field(id).finish(),
+            Self::SetDefaultInput(id) => f.debug_tuple("SetDefaultInput").field(id).finish(),
+            Self::InputVolume(v) => f.debug_tuple("InputVolume").field(v).finish(),
+            Self::InputMute(on) => f.debug_tuple("InputMute").field(on).finish(),
+            Self::SetPowerPlan(g) => f.debug_tuple("SetPowerPlan").field(g).finish(),
+            Self::SetPowerMode(m) => f.debug_tuple("SetPowerMode").field(m).finish(),
+        }
+    }
 }
 
 /// Which page the launcher opens on.
@@ -324,10 +373,15 @@ pub enum PresetId {
     /// AetherShell next to an untouched Windows shell: every OS replacement off.
     #[default]
     Companion,
-    /// Dock + auto-hidden taskbar + hot corners; Win key and Win+S stay with Windows.
+    /// Deprecated in v5.1 (not shown in Quick setup): kept so old pending files and configs parse,
+    /// and `preset_plan(CleanDesktop)` stays identical to v5.0.
     CleanDesktop,
     /// Nothing that can intercept input during games: no hooks, no corners, no dock.
     Gamer,
+    /// v5.1 "Hide Windows": taskbar, Start, Search, desktop icons and Windows pop-ups replaced, one
+    /// bar per monitor. Undo with Companion.
+    #[serde(rename = "full_shell")]
+    FullShell,
 }
 
 /// Snapshot of every OS-replacement switch; `Default` is the all-off state.
@@ -341,6 +395,14 @@ pub struct OsSurfaceState {
     pub hot_corners_enabled: bool,
     pub win_n_button: bool,
     pub clipboard_disk_cache: bool,
+    /// v5.1: `desktop.shell_chords`.
+    pub shell_chords: bool,
+    /// v5.1: `desktop.replace_osd`.
+    pub replace_osd: bool,
+    /// v5.1: `desktop.hide_desktop_icons`.
+    pub hide_desktop_icons: bool,
+    /// v5.1: `Config::monitor`. Only [`MonitorTarget::All`] counts as an OS replacement.
+    pub bar_monitor: MonitorTarget,
 }
 
 impl OsSurfaceState {
@@ -353,9 +415,15 @@ impl OsSurfaceState {
             hot_corners_enabled: cfg.hot_corners.enabled,
             win_n_button: cfg.desktop.win_n_button,
             clipboard_disk_cache: cfg.media.clipboard_disk_cache,
+            shell_chords: cfg.desktop.shell_chords,
+            replace_osd: cfg.desktop.replace_osd,
+            hide_desktop_icons: cfg.desktop.hide_desktop_icons,
+            bar_monitor: cfg.monitor.clone(),
         }
     }
 
+    /// Writes every switch to `cfg`. Entering [`MonitorTarget::All`] remembers the previous monitor
+    /// in `desktop.restore_monitor`; leaving it clears that memory (T4).
     pub fn apply_to(&self, cfg: &mut Config) {
         cfg.replace_win_key = self.replace_win_key;
         cfg.desktop.replace_win_s = self.replace_win_s;
@@ -364,11 +432,48 @@ impl OsSurfaceState {
         cfg.hot_corners.enabled = self.hot_corners_enabled;
         cfg.desktop.win_n_button = self.win_n_button;
         cfg.media.clipboard_disk_cache = self.clipboard_disk_cache;
+        cfg.desktop.shell_chords = self.shell_chords;
+        cfg.desktop.replace_osd = self.replace_osd;
+        cfg.desktop.hide_desktop_icons = self.hide_desktop_icons;
+        let (was_all, now_all) = (cfg.monitor == MonitorTarget::All, self.bar_monitor == MonitorTarget::All);
+        if now_all && !was_all {
+            cfg.desktop.restore_monitor = Some(cfg.monitor.clone());
+        } else if !now_all && was_all {
+            cfg.desktop.restore_monitor = None;
+        }
+        cfg.monitor = self.bar_monitor.clone();
     }
 
-    /// Whether every OS replacement is off.
+    /// Whether every OS replacement is off. Explicit (T2): a single-monitor bar on any target
+    /// (`secondary`, an index, a device) is not a replacement; only [`MonitorTarget::All`] is.
     pub fn all_off(&self) -> bool {
-        *self == Self::default()
+        let Self {
+            replace_win_key,
+            replace_win_s,
+            taskbar_mode,
+            dock_enabled,
+            hot_corners_enabled,
+            win_n_button,
+            clipboard_disk_cache,
+            shell_chords,
+            replace_osd,
+            hide_desktop_icons,
+            bar_monitor,
+        } = self;
+        ![
+            *replace_win_key,
+            *replace_win_s,
+            *dock_enabled,
+            *hot_corners_enabled,
+            *win_n_button,
+            *clipboard_disk_cache,
+            *shell_chords,
+            *replace_osd,
+            *hide_desktop_icons,
+        ]
+        .contains(&true)
+            && *taskbar_mode == TaskbarMode::Untouched
+            && *bar_monitor != MonitorTarget::All
     }
 
     /// Changes needed to go from `self` to `to`, in a safe apply order (hooks before taskbar).
@@ -381,9 +486,14 @@ impl OsSurfaceState {
         };
         push(self.replace_win_key != to.replace_win_key, OsChange::ReplaceWinKey(to.replace_win_key));
         push(self.replace_win_s != to.replace_win_s, OsChange::ReplaceWinS(to.replace_win_s));
+        push(self.shell_chords != to.shell_chords, OsChange::ShellChords(to.shell_chords));
+        push(self.replace_osd != to.replace_osd, OsChange::ReplaceOsd(to.replace_osd));
         push(self.win_n_button != to.win_n_button, OsChange::WinNButton(to.win_n_button));
         push(self.hot_corners_enabled != to.hot_corners_enabled, OsChange::HotCorners(to.hot_corners_enabled));
         push(self.dock_enabled != to.dock_enabled, OsChange::Dock(to.dock_enabled));
+        push(self.hide_desktop_icons != to.hide_desktop_icons, OsChange::HideDesktopIcons(to.hide_desktop_icons));
+        let (from_all, to_all) = (self.bar_monitor == MonitorTarget::All, to.bar_monitor == MonitorTarget::All);
+        push(from_all != to_all, OsChange::BarAllMonitors(to_all));
         push(self.taskbar_mode != to.taskbar_mode, OsChange::TaskbarMode(to.taskbar_mode));
         push(self.clipboard_disk_cache != to.clipboard_disk_cache, OsChange::ClipboardDiskCache(to.clipboard_disk_cache));
         out
@@ -401,6 +511,15 @@ pub enum OsChange {
     HotCorners(bool),
     WinNButton(bool),
     ClipboardDiskCache(bool),
+    /// v5.1: `desktop.shell_chords`.
+    ShellChords(bool),
+    /// v5.1: `desktop.replace_osd`.
+    ReplaceOsd(bool),
+    /// v5.1: `desktop.hide_desktop_icons`.
+    HideDesktopIcons(bool),
+    /// v5.1: `true` = one bar per monitor; `false` = back to `desktop.restore_monitor` (T3: no
+    /// `MonitorTarget` payload so the enum stays `Copy`).
+    BarAllMonitors(bool),
 }
 
 /// What applying a preset changes; persisted as `preset_pending.toml` while it is applied so an
@@ -472,6 +591,100 @@ mod tests {
         assert_eq!(OsSurfaceState::from_config(&cfg), on);
         assert_eq!(off.diff(&on), vec![OsChange::Dock(true), OsChange::TaskbarMode(TaskbarMode::AutoHide)]);
         assert!(on.diff(&on).is_empty());
+    }
+
+    #[test]
+    fn all_off_is_explicit_and_ignores_single_monitor_targets() {
+        let off = OsSurfaceState::default();
+        for m in [MonitorTarget::Secondary, MonitorTarget::Index(2), MonitorTarget::Device("DISPLAY2".into())] {
+            assert!(OsSurfaceState { bar_monitor: m, ..off.clone() }.all_off());
+        }
+        assert!(!OsSurfaceState { bar_monitor: MonitorTarget::All, ..off.clone() }.all_off());
+        assert!(!OsSurfaceState { shell_chords: true, ..off.clone() }.all_off());
+        assert!(!OsSurfaceState { replace_osd: true, ..off.clone() }.all_off());
+        assert!(!OsSurfaceState { hide_desktop_icons: true, ..off.clone() }.all_off());
+        assert!(!OsSurfaceState { taskbar_mode: TaskbarMode::AutoHide, ..off.clone() }.all_off());
+        let mut cfg = Config::default();
+        cfg.monitor = MonitorTarget::Secondary;
+        assert!(OsSurfaceState::from_config(&cfg).all_off());
+    }
+
+    #[test]
+    fn v51_diff_order_and_monitor_memory() {
+        let mut cfg = Config::default();
+        cfg.monitor = MonitorTarget::Secondary;
+        let before = OsSurfaceState::from_config(&cfg);
+        let full = OsSurfaceState {
+            replace_win_key: true,
+            replace_win_s: true,
+            shell_chords: true,
+            replace_osd: true,
+            win_n_button: true,
+            hot_corners_enabled: true,
+            dock_enabled: true,
+            hide_desktop_icons: true,
+            bar_monitor: MonitorTarget::All,
+            taskbar_mode: TaskbarMode::Replace,
+            clipboard_disk_cache: true,
+        };
+        assert_eq!(
+            before.diff(&full),
+            vec![
+                OsChange::ReplaceWinKey(true),
+                OsChange::ReplaceWinS(true),
+                OsChange::ShellChords(true),
+                OsChange::ReplaceOsd(true),
+                OsChange::WinNButton(true),
+                OsChange::HotCorners(true),
+                OsChange::Dock(true),
+                OsChange::HideDesktopIcons(true),
+                OsChange::BarAllMonitors(true),
+                OsChange::TaskbarMode(TaskbarMode::Replace),
+                OsChange::ClipboardDiskCache(true),
+            ]
+        );
+        // A single-monitor change is not an OS change.
+        let moved = OsSurfaceState { bar_monitor: MonitorTarget::Primary, ..before.clone() };
+        assert!(before.diff(&moved).is_empty());
+        full.apply_to(&mut cfg);
+        assert_eq!((&cfg.monitor, &cfg.desktop.restore_monitor), (&MonitorTarget::All, &Some(MonitorTarget::Secondary)));
+        assert_eq!(OsSurfaceState::from_config(&cfg), full);
+        // Re-applying All keeps the remembered monitor.
+        full.apply_to(&mut cfg);
+        assert_eq!(cfg.desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        before.apply_to(&mut cfg);
+        assert_eq!((&cfg.monitor, &cfg.desktop.restore_monitor), (&MonitorTarget::Secondary, &None));
+        let copy: OsChange = OsChange::BarAllMonitors(true);
+        let _still_copy = (copy, copy);
+    }
+
+    #[test]
+    fn control_command_debug_redacts_wifi_keys() {
+        let c = ControlCommand::WifiConnect { ssid: "Cafe".into(), key: Some(SecretString::from_str("hunter2-secret")) };
+        let dbg = format!("{c:?}");
+        assert!(dbg.contains("Cafe") && dbg.contains("<redacted>") && !dbg.contains("hunter2"), "{dbg}");
+        assert_eq!(c.clone(), c);
+        let open = ControlCommand::WifiConnect { ssid: "Open".into(), key: None };
+        assert!(format!("{open:?}").contains("key: None"));
+        assert_eq!(format!("{:?}", ControlCommand::SetAetherQuiet(true)), "SetAetherQuiet(true)");
+        assert_eq!(format!("{:?}", ControlCommand::WifiScan), "WifiScan");
+    }
+
+    #[test]
+    fn preset_ids_keep_v50_serde_names() {
+        #[derive(Serialize, Deserialize)]
+        struct W {
+            p: PresetId,
+        }
+        for (id, key) in [
+            (PresetId::Companion, "companion"),
+            (PresetId::CleanDesktop, "clean_desktop"),
+            (PresetId::Gamer, "gamer"),
+            (PresetId::FullShell, "full_shell"),
+        ] {
+            assert_eq!(toml::to_string(&W { p: id }).unwrap().trim(), format!("p = \"{key}\""));
+            assert_eq!(toml::from_str::<W>(&format!("p = \"{key}\"")).unwrap().p, id);
+        }
     }
 
     #[test]

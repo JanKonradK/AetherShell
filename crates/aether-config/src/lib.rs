@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use aether_types::{
-    AppRef, BarDisplayMode, BarLayoutConfig, BarModuleConfig, BarModuleId, BarZone, Config, OsSurfaceState, PresetId,
-    PresetPlan, TaskbarMode, BAR_LAYOUT_VERSION,
+    AppRef, BarDisplayMode, BarLayoutConfig, BarModuleConfig, BarModuleId, BarZone, Config, MonitorTarget, OsSurfaceState,
+    PresetId, PresetPlan, TaskbarMode, BAR_LAYOUT_VERSION,
 };
 use toml_edit::{DocumentMut, Item, Table, Value};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -21,8 +21,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 /// Schema version written by this build (`Config::config_version`).
-pub const CONFIG_VERSION: u32 = 5;
-const _: () = assert!(CONFIG_VERSION == aether_types::CONFIG_VERSION);
+pub const CONFIG_VERSION: u32 = aether_types::CONFIG_VERSION;
+const _: () = assert!(CONFIG_VERSION == 6 && BAR_LAYOUT_VERSION == 6);
 
 const DEBOUNCE: Duration = Duration::from_millis(400);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -43,19 +43,42 @@ pub fn bak_path() -> PathBuf {
     app_dir().join("config.v3.toml.bak")
 }
 
-/// One-shot copy of a pre-v5 `config.v3.toml`, taken before the first v5 write.
+/// One-shot copy of a pre-v5 `config.v3.toml`, taken before the first v5.1 write.
 pub fn pre_v5_path() -> PathBuf {
-    pre_v5_path_for(&v3_path())
+    backup_path_for(&v3_path(), PRE_V5)
 }
 
-fn pre_v5_path_for(v3: &Path) -> PathBuf {
+/// One-shot copy of a v5.0 `config.v3.toml`, taken before the first v5.1 write.
+pub fn pre_v51_path() -> PathBuf {
+    backup_path_for(&v3_path(), PRE_V51)
+}
+
+const PRE_V5: &str = ".pre-v5";
+const PRE_V51: &str = ".pre-v5.1";
+
+/// Which one-shot backup a file migrated from `src` gets: `.pre-v5` for pre-v5 files, `.pre-v5.1`
+/// for v5.0 files, none for current ones.
+pub fn pre_migration_backup(src: u32) -> Option<&'static str> {
+    match src {
+        s if s < 5 => Some(PRE_V5),
+        5 => Some(PRE_V51),
+        _ => None,
+    }
+}
+
+fn backup_path_for(v3: &Path, suffix: &str) -> PathBuf {
     let name = v3.file_name().and_then(|n| n.to_str()).unwrap_or("config.v3.toml");
-    v3.with_file_name(format!("{name}.pre-v5"))
+    v3.with_file_name(format!("{name}{suffix}"))
 }
 
 /// Crash-safe marker of a desktop preset being applied (see [`write_pending`]).
 pub fn pending_path() -> PathBuf {
     app_dir().join("preset_pending.toml")
+}
+
+/// Quick Action usage scores (`aether-shell` `quick_action.rs`). Never stored in `config.v3.toml`.
+pub fn usage_path() -> PathBuf {
+    app_dir().join("usage.json")
 }
 
 /// Best path to show/open for editing in external editors.
@@ -78,8 +101,9 @@ pub struct LoadReport {
     pub unparseable_file: Option<PathBuf>,
     pub raw_text: Option<String>,
     pub mtime: Option<SystemTime>,
-    /// The file predates v5 and was migrated in memory (see [`migrate_v4_to_v5`]).
-    pub migrated_to_v5: bool,
+    /// `config_version` of a file older than [`CONFIG_VERSION`] that was migrated in memory
+    /// (`0` = pre-v5, `5` = v5.0); `None` for current files and defaults.
+    pub migrated_from: Option<u32>,
 }
 
 /// Reads configuration without writing or modifying any file on disk.
@@ -102,52 +126,53 @@ pub fn load_readonly_from(v3: &Path, legacy: &Path) -> LoadReport {
         unparseable_file: None,
         raw_text: None,
         mtime: None,
-        migrated_to_v5: false,
+        migrated_from: None,
     }
 }
 
 fn read_one(path: &Path, is_legacy: bool) -> LoadReport {
     let mtime = file_mtime(path);
-    match fs::read_to_string(path) {
-        Ok(raw) => match toml::from_str::<Config>(&raw) {
-            Ok(mut cfg) => {
-                let doc = raw.parse::<DocumentMut>().ok();
-                migrate_defaults(&mut cfg, doc.as_ref());
-                let migrated_to_v5 = cfg.config_version < CONFIG_VERSION;
-                if migrated_to_v5 {
-                    migrate_v4_to_v5(&mut cfg, doc.as_ref());
-                }
-                clamp_config(&mut cfg);
-                LoadReport {
-                    config: cfg,
-                    source_path: Some(path.to_path_buf()),
-                    imported_from_legacy: is_legacy,
-                    unparseable_file: None,
-                    raw_text: Some(raw),
-                    mtime,
-                    migrated_to_v5,
-                }
-            }
-            Err(_) => LoadReport {
-                config: Config::default(),
-                source_path: Some(path.to_path_buf()),
-                imported_from_legacy: false,
-                unparseable_file: Some(path.to_path_buf()),
-                raw_text: None,
-                mtime,
-                migrated_to_v5: false,
-            },
-        },
-        Err(_) => LoadReport {
-            config: Config::default(),
-            source_path: Some(path.to_path_buf()),
-            imported_from_legacy: false,
-            unparseable_file: Some(path.to_path_buf()),
-            raw_text: None,
-            mtime,
-            migrated_to_v5: false,
-        },
+    let unparseable = || LoadReport {
+        config: Config::default(),
+        source_path: Some(path.to_path_buf()),
+        imported_from_legacy: false,
+        unparseable_file: Some(path.to_path_buf()),
+        raw_text: None,
+        mtime,
+        migrated_from: None,
+    };
+    let Ok(raw) = fs::read_to_string(path) else { return unparseable() };
+    let Ok(mut cfg) = toml::from_str::<Config>(&raw) else { return unparseable() };
+    let doc = raw.parse::<DocumentMut>().ok();
+    migrate_defaults(&mut cfg, doc.as_ref());
+    let migrated_from = migrate(&mut cfg, doc.as_ref());
+    clamp_config(&mut cfg);
+    LoadReport {
+        config: cfg,
+        source_path: Some(path.to_path_buf()),
+        imported_from_legacy: is_legacy,
+        unparseable_file: None,
+        raw_text: Some(raw),
+        mtime,
+        migrated_from,
     }
+}
+
+/// Runs every schema step a parsed file needs, in memory. Returns the source `config_version` when
+/// the file was older than [`CONFIG_VERSION`].
+///
+/// T1: the v4 -> v5 step is gated on the literal `5`, never on [`CONFIG_VERSION`], so a v5.0 file
+/// never re-seeds pins or takes the v4 bar path.
+pub fn migrate(cfg: &mut Config, doc: Option<&DocumentMut>) -> Option<u32> {
+    let src = cfg.config_version;
+    if src < 5 {
+        migrate_v4_to_v5(cfg, doc);
+    }
+    if cfg.bar_layout.version < 6 {
+        migrate_bar_v51(&mut cfg.bar_layout);
+    }
+    cfg.config_version = CONFIG_VERSION;
+    (src < CONFIG_VERSION).then_some(src)
 }
 
 /// Moves old defaults to the current ones, once: `[appearance] corner_smoothing` marks a file that was
@@ -166,18 +191,21 @@ fn migrate_defaults(cfg: &mut Config, doc: Option<&DocumentMut>) {
     }
 }
 
-/// Upgrades a pre-v5 config in memory. Pure: no I/O, never enables an OS replacement flag.
+/// Upgrades a pre-v5 config to the frozen v5.0 shape in memory. Pure: no I/O, never enables an OS
+/// replacement flag. Every version check inside uses the literal `5` (T1); [`migrate_bar_v51`]
+/// takes the result to v5.1.
 ///
-/// - An untouched v4 bar becomes [`BarLayoutConfig::v5_default`]; a customized one keeps every
-///   module and gains `AppTitle` (after the launcher) and `StatusCluster` (before the clock).
+/// - An untouched v4 bar (same module set, any list order) becomes
+///   [`BarLayoutConfig::v5_0_default`]; a customized one keeps every module and gains `AppTitle`
+///   (after the launcher) and `StatusCluster` (before the clock).
 /// - `[app_menu] pinned` is seeded from `pinned_apps` unless the file sets it explicitly.
 pub fn migrate_v4_to_v5(cfg: &mut Config, doc: Option<&DocumentMut>) {
-    if cfg.bar_layout.version < BAR_LAYOUT_VERSION {
-        if cfg.bar_layout.modules == BarLayoutConfig::v4_default().modules {
-            cfg.bar_layout = BarLayoutConfig::v5_default();
+    if cfg.bar_layout.version < 5u8 {
+        if same_modules(&cfg.bar_layout.modules, &BarLayoutConfig::v4_default().modules) {
+            cfg.bar_layout = BarLayoutConfig { quick_action: cfg.bar_layout.quick_action.clone(), ..BarLayoutConfig::v5_0_default() };
         } else {
             insert_v5_modules(&mut cfg.bar_layout);
-            cfg.bar_layout.version = BAR_LAYOUT_VERSION;
+            cfg.bar_layout.version = 5u8;
         }
     }
     let explicit_pins = doc
@@ -192,7 +220,147 @@ pub fn migrate_v4_to_v5(cfg: &mut Config, doc: Option<&DocumentMut>) {
             }
         }
     }
-    cfg.config_version = cfg.config_version.max(CONFIG_VERSION);
+    cfg.config_version = cfg.config_version.max(5u32);
+}
+
+/// Whether two module lists hold the same modules (every field), ignoring list order.
+fn same_modules(a: &[BarModuleConfig], b: &[BarModuleConfig]) -> bool {
+    fn sorted(v: &[BarModuleConfig]) -> Vec<&BarModuleConfig> {
+        let mut out: Vec<_> = v.iter().collect();
+        out.sort_by(|x, y| {
+            let key = |m: &BarModuleConfig| (format!("{:?}", m.id), m.zone as u8, m.order);
+            key(x).cmp(&key(y))
+        });
+        out
+    }
+    a.len() == b.len() && sorted(a) == sorted(b)
+}
+
+/// Shape of a pre-v5.1 bar, judged by module sets (never list order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarShape {
+    /// Same set as the v4, v5.0 or v5.1 default: replaced by [`BarLayoutConfig::v51_default`].
+    Pristine,
+    /// Center holds only Schedule / Focus / Island and the clock is on the right or missing
+    /// (v4, v5.0 custom from `insert_v5_modules`).
+    V4Center,
+    /// Center holds only a visible Clock, the Island and a hidden Schedule (v5.0 with left/right edits).
+    V50Center,
+    /// Anything else: the center is the user's and stays untouched.
+    CustomCenter,
+}
+
+/// Classifies `layout` for [`migrate_bar_v51`]. Pure.
+pub fn classify_bar(layout: &BarLayoutConfig) -> BarShape {
+    use BarModuleId::{Clock, Focus, Island, Schedule};
+    let pristine = [BarLayoutConfig::v4_default(), BarLayoutConfig::v5_0_default(), BarLayoutConfig::v51_default()];
+    if pristine.iter().any(|p| same_modules(&layout.modules, &p.modules)) {
+        return BarShape::Pristine;
+    }
+    let center: Vec<&BarModuleConfig> = layout.modules.iter().filter(|m| m.zone == BarZone::Center).collect();
+    // The v4 clock lives on the right; a clock the user moved elsewhere marks a custom layout.
+    let clock_right_or_missing = layout.modules.iter().filter(|m| m.id == Clock).all(|m| m.zone == BarZone::Right);
+    if clock_right_or_missing && center.iter().all(|m| matches!(m.id, Schedule | Focus | Island)) {
+        return BarShape::V4Center;
+    }
+    let clock_visible = center.iter().any(|m| m.id == Clock && m.visible);
+    let v50 = center.iter().all(|m| match m.id {
+        Clock | Island => true,
+        Schedule => !m.visible,
+        _ => false,
+    });
+    if clock_visible && v50 {
+        BarShape::V50Center
+    } else {
+        BarShape::CustomCenter
+    }
+}
+
+/// Upgrades a v5.0 (or freshly v4-migrated) bar to v5.1 in memory. Pure and idempotent.
+///
+/// Only the center changes: the clock moves to the middle with the Quick Action pill, Schedule and
+/// Focus are hidden there, and the island anchor follows. Left and Right ids, zones, orders,
+/// visibility, labels and icons are never edited; `TrayPeek` and `QuickAction` are only appended.
+/// A custom center is left alone and only gains a hidden `QuickAction`.
+pub fn migrate_bar_v51(layout: &mut BarLayoutConfig) {
+    use BarModuleId::{Clock, Focus, Island, QuickAction, Schedule, StatusCluster, TrayPeek};
+    if layout.version >= 6 {
+        return;
+    }
+    let shape = classify_bar(layout);
+    let module = |id, zone, order, visible, display_mode, priority| BarModuleConfig {
+        id,
+        zone,
+        order,
+        visible,
+        display_mode,
+        icon: None,
+        label: None,
+        priority,
+    };
+    let has = |l: &BarLayoutConfig, id: &BarModuleId| l.modules.iter().any(|m| m.id == *id);
+    let insert_tray_peek = |l: &mut BarLayoutConfig| {
+        if has(l, &TrayPeek) {
+            return;
+        }
+        let sc = l.modules.iter().position(|m| m.id == StatusCluster && m.zone == BarZone::Right);
+        let (at, order) = match sc {
+            Some(i) => (i, l.modules[i].order),
+            None => {
+                let last = l.modules.iter().filter(|m| m.zone == BarZone::Right).map(|m| m.order).max();
+                (l.modules.len(), last.map_or(10, |o| o.saturating_add(10)))
+            }
+        };
+        l.modules.insert(at, module(TrayPeek, BarZone::Right, order, true, BarDisplayMode::IconOnly, 60));
+    };
+    match shape {
+        BarShape::Pristine => {
+            *layout = BarLayoutConfig { quick_action: layout.quick_action.clone(), ..BarLayoutConfig::v51_default() };
+            return;
+        }
+        BarShape::V4Center => {
+            match layout.modules.iter_mut().find(|m| m.id == Clock) {
+                Some(clock) => (clock.zone, clock.order) = (BarZone::Center, 20),
+                None => layout.modules.push(module(Clock, BarZone::Center, 20, true, BarDisplayMode::TextOnly, 0)),
+            }
+            for m in layout.modules.iter_mut().filter(|m| m.zone == BarZone::Center) {
+                match m.id {
+                    Focus => (m.visible, m.order) = (false, 100),
+                    Schedule => (m.visible, m.order) = (false, 110),
+                    Island => m.order = 40,
+                    _ => {}
+                }
+            }
+            if !has(layout, &Island) {
+                layout.modules.push(module(Island, BarZone::Center, 40, true, BarDisplayMode::TextOnly, 1));
+            }
+            if !has(layout, &QuickAction) {
+                layout.modules.push(module(QuickAction, BarZone::Center, 30, true, BarDisplayMode::IconOnly, 3));
+            }
+            insert_tray_peek(layout);
+        }
+        BarShape::V50Center => {
+            for m in layout.modules.iter_mut().filter(|m| m.zone == BarZone::Center) {
+                match m.id {
+                    Clock => m.order = 20,
+                    Island => m.order = 40,
+                    _ => {}
+                }
+            }
+            if !has(layout, &QuickAction) {
+                layout.modules.push(module(QuickAction, BarZone::Center, 30, true, BarDisplayMode::IconOnly, 3));
+            }
+        }
+        BarShape::CustomCenter => {
+            if !has(layout, &QuickAction) {
+                let max = layout.modules.iter().filter(|m| m.zone == BarZone::Center).map(|m| m.order).max();
+                let order = max.map_or(10, |o| o.saturating_add(10));
+                layout.modules.push(module(QuickAction, BarZone::Center, order, false, BarDisplayMode::IconOnly, 3));
+            }
+            insert_tray_peek(layout);
+        }
+    }
+    layout.version = 6;
 }
 
 /// Adds the v5 modules a custom layout lacks without moving or dropping anything already there.
@@ -236,13 +404,23 @@ fn insert_v5_modules(layout: &mut BarLayoutConfig) {
 
 /// What applying `id` to `cfg` would change. Presets never touch `clipboard_disk_cache`: that is a
 /// privacy choice, not desktop shape.
+///
+/// Leaving a Full Shell (`monitor = "all"`) state through Companion or Gamer puts the bar back on
+/// `desktop.restore_monitor` (or Primary); [`OsSurfaceState::apply_to`] keeps that memory (T4).
 pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
     let before = OsSurfaceState::from_config(cfg);
-    let keep = OsSurfaceState { clipboard_disk_cache: before.clipboard_disk_cache, ..OsSurfaceState::default() };
+    let single_monitor = match before.bar_monitor {
+        MonitorTarget::All => cfg.desktop.restore_monitor.clone().filter(|m| *m != MonitorTarget::All).unwrap_or_default(),
+        ref m => m.clone(),
+    };
     let after = match id {
         // Every OS replacement off; the clipboard privacy choice is not a replacement.
-        PresetId::Companion => keep,
-        // Full shell: AetherShell replaces the taskbar, Start (Win) and Search (Win+S).
+        PresetId::Companion => OsSurfaceState {
+            clipboard_disk_cache: before.clipboard_disk_cache,
+            bar_monitor: single_monitor,
+            ..OsSurfaceState::default()
+        },
+        // Deprecated v5.0 preset, unchanged: AetherShell replaces the taskbar, Start and Search.
         PresetId::CleanDesktop => OsSurfaceState {
             taskbar_mode: TaskbarMode::Replace,
             dock_enabled: true,
@@ -251,7 +429,19 @@ pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
             ..before.clone()
         },
         // Gamer only rearranges bar modules (Settings UI); it never touches the OS taskbar or hooks.
-        PresetId::Gamer => before.clone(),
+        PresetId::Gamer => OsSurfaceState { bar_monitor: single_monitor, ..before.clone() },
+        // Hide Windows: taskbar, Start, Search, chords, OSD and desktop icons, one bar per monitor.
+        PresetId::FullShell => OsSurfaceState {
+            taskbar_mode: TaskbarMode::Replace,
+            dock_enabled: true,
+            replace_win_key: true,
+            replace_win_s: true,
+            shell_chords: true,
+            replace_osd: true,
+            hide_desktop_icons: true,
+            bar_monitor: MonitorTarget::All,
+            ..before.clone()
+        },
     };
     let changes = before.diff(&after);
     PresetPlan { preset: id, before, after, changes }
@@ -274,18 +464,37 @@ pub fn clear_pending() -> Result<(), String> {
 pub fn write_pending_at(path: &Path, plan: &PresetPlan) -> Result<(), String> {
     let text = toml::to_string(plan).map_err(|e| format!("serialize preset plan: {e}"))?;
     toml::from_str::<PresetPlan>(&text).map_err(|e| format!("self-check preset plan: {e}"))?;
-    let parent = path.parent().ok_or_else(|| "pending path has no parent".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
-    let written = File::create(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
-        .map_err(|e| format!("write {}: {e}", tmp.display()))
-        .and_then(|_| move_file_atomic(&tmp, path));
-    if written.is_err() {
+    write_state_atomic(path, text.as_bytes())
+}
+
+/// Atomically replaces a small state file (`preset_pending.toml`, `usage.json`): writes
+/// `{name}.{pid}.{seq}.tmp` next to it, `sync_all`s it, then moves it over `path`. A failed write
+/// leaves the old file and no temp file behind.
+pub fn write_state_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = write_temp(path, bytes)?;
+    let moved = move_file_atomic(&tmp, path);
+    if moved.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    written
+    moved
+}
+
+/// Creates the parent directory and a synced `{name}.{pid}.{seq}.tmp` beside `target`.
+fn write_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let parent = target.parent().ok_or_else(|| format!("{} has no parent", target.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let tmp = parent.join(format!("{name}.{pid}.{seq}.tmp"));
+    let written = File::create(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all()));
+    match written {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(format!("write {}: {e}", tmp.display()))
+        }
+    }
 }
 
 pub fn read_pending_at(path: &Path) -> Option<PresetPlan> {
@@ -329,8 +538,9 @@ pub struct ConfigStore {
     unparseable_file: Option<PathBuf>,
     imported_from_legacy: bool,
     conflict: bool,
-    /// The file on disk predates v5: copy it to `*.pre-v5` before the first write.
-    pre_v5_backup: bool,
+    /// The file on disk predates this schema: copy it to `*{suffix}` before the first write
+    /// (see [`pre_migration_backup`]). Never set for unparseable or legacy files.
+    pre_migration_backup: Option<&'static str>,
 }
 
 impl ConfigStore {
@@ -353,7 +563,7 @@ impl ConfigStore {
             unparseable_file: None,
             imported_from_legacy: false,
             conflict: false,
-            pre_v5_backup: false,
+            pre_migration_backup: None,
         }
     }
 
@@ -377,7 +587,7 @@ impl ConfigStore {
             unparseable_file: rep.unparseable_file,
             imported_from_legacy: rep.imported_from_legacy,
             conflict: false,
-            pre_v5_backup: rep.migrated_to_v5 && v3.exists(),
+            pre_migration_backup: rep.migrated_from.filter(|_| v3.exists()).and_then(pre_migration_backup),
         };
         // Persist initial v3 snapshot ONLY if v3 didn't exist and there was no parse error on legacy.
         if !v3.exists() && store.unparseable_file.is_none() {
@@ -439,7 +649,9 @@ impl ConfigStore {
             }
         }
         self.config = rep.config;
-        self.pre_v5_backup |= rep.migrated_to_v5 && self.v3.exists();
+        if self.v3.exists() {
+            self.pre_migration_backup = self.pre_migration_backup.or(rep.migrated_from.and_then(pre_migration_backup));
+        }
         self.last_mtime = if self.v3.exists() { rep.mtime } else { None };
         self.dirty = false;
         self.pending_since = None;
@@ -496,9 +708,9 @@ impl ConfigStore {
         let serialized = self.doc.to_string();
         // Verify round-trip parsing before touching disk.
         toml::from_str::<Config>(&serialized).map_err(|e| format!("self-check TOML failed: {e}"))?;
-        if self.pre_v5_backup {
-            backup_pre_v5(&self.v3)?;
-            self.pre_v5_backup = false;
+        if let Some(suffix) = self.pre_migration_backup {
+            backup_once(&self.v3, suffix)?;
+            self.pre_migration_backup = None;
         }
         atomic_write_with_backup(&self.v3, &self.bak, serialized.as_bytes())?;
         self.last_mtime = file_mtime(&self.v3);
@@ -529,13 +741,13 @@ pub fn patch_string_key_at(v3: &Path, legacy: &Path, bak: &Path, key: &str, valu
     atomic_write_with_backup(v3, bak, text.as_bytes())
 }
 
-/// Copies a pre-v5 `v3` once; an existing backup is never replaced.
-fn backup_pre_v5(v3: &Path) -> Result<(), String> {
-    let dst = pre_v5_path_for(v3);
+/// Copies `v3` to `v3{suffix}` once; an existing backup is never replaced.
+fn backup_once(v3: &Path, suffix: &str) -> Result<(), String> {
+    let dst = backup_path_for(v3, suffix);
     if !v3.exists() || dst.exists() {
         return Ok(());
     }
-    fs::copy(v3, &dst).map(|_| ()).map_err(|e| format!("pre-v5 backup {}: {e}", dst.display()))
+    fs::copy(v3, &dst).map(|_| ()).map_err(|e| format!("{suffix} backup {}: {e}", dst.display()))
 }
 
 fn serialize_to_doc(cfg: &Config) -> Result<DocumentMut, String> {
@@ -615,23 +827,7 @@ fn merge_tables(dst: &mut Table, src: &Table) {
 }
 
 fn atomic_write_with_backup(target: &Path, backup: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target.parent().ok_or_else(|| "config path has no parent".to_string())?;
-    fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("config.v3.toml");
-    let tmp = parent.join(format!("{name}.{pid}.{seq}.tmp"));
-
-    {
-        let mut f = File::create(&tmp).map_err(|e| format!("create temp {}: {e}", tmp.display()))?;
-        f.write_all(bytes).map_err(|e| format!("write temp: {e}"))?;
-        f.sync_all().map_err(|e| format!("sync temp: {e}"))?;
-    }
-
+    let tmp = write_temp(target, bytes)?;
     let res = if target.exists() {
         replace_file_atomic(target, &tmp, backup)
     } else {
@@ -702,7 +898,7 @@ impl Drop for ConfigFileLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_types::ThemeName;
+    use aether_types::{OsChange, ThemeName};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("aether-cfg-test-{tag}-{}", std::process::id()));
@@ -923,8 +1119,8 @@ mod tests {
         let doc: DocumentMut = AUTHOR.parse().unwrap();
         let os_before = OsSurfaceState::from_config(&cfg);
         migrate_v4_to_v5(&mut cfg, Some(&doc));
-        assert_eq!(cfg.bar_layout, BarLayoutConfig::v5_default());
-        assert_eq!(cfg.config_version, CONFIG_VERSION);
+        assert_eq!(cfg.bar_layout, BarLayoutConfig::v5_0_default());
+        assert_eq!(cfg.config_version, 5, "the v4 step stops at v5.0 (T1)");
         assert_eq!(OsSurfaceState::from_config(&cfg), os_before, "dock stays as the user set it");
         assert_eq!(cfg.app_menu.pinned[0], AppRef::Exe("FPilot.exe".into()));
         assert_eq!(cfg.app_menu.pinned.len(), 4);
@@ -952,7 +1148,7 @@ mod tests {
         cfg.bar_layout = bar.clone();
         migrate_v4_to_v5(&mut cfg, None);
         let l = &cfg.bar_layout;
-        assert_eq!(l.version, BAR_LAYOUT_VERSION);
+        assert_eq!(l.version, 5);
         assert_eq!(l.modules.len(), bar.modules.len() + 2);
         assert!(bar.modules.iter().all(|m| l.modules.contains(m)), "nothing dropped or edited");
         assert_eq!(ids(l, BarZone::Left)[..3], [Unknown("from_v9".into()), Launcher, AppTitle]);
@@ -960,7 +1156,7 @@ mod tests {
         let sc = right.iter().position(|i| *i == StatusCluster).unwrap();
         assert_eq!(right[sc + 1], Clock);
         // No launcher / clock: AppTitle leads the left zone, StatusCluster trails the right one.
-        let mut bare = BarLayoutConfig { version: 0, modules: vec![BarModuleConfig { id: Obs, zone: BarZone::Right, order: 20, ..Default::default() }] };
+        let mut bare = BarLayoutConfig { version: 0, modules: vec![BarModuleConfig { id: Obs, zone: BarZone::Right, order: 20, ..Default::default() }], ..Default::default() };
         let mut c2 = Config { bar_layout: bare.clone(), config_version: 0, ..Config::default() };
         migrate_v4_to_v5(&mut c2, None);
         bare.modules = c2.bar_layout.modules.clone();
@@ -983,14 +1179,16 @@ mod tests {
     fn pre_v5_backup_is_taken_once_and_legacy_and_invalid_files_are_untouched() {
         let (dir, mut store) = store_with("prev5", AUTHOR);
         let v3 = dir.join("config.v3.toml");
-        let pre = pre_v5_path_for(&v3);
+        let pre = backup_path_for(&v3, PRE_V5);
         assert_eq!(store.config().config_version, CONFIG_VERSION);
         assert!(!pre.exists(), "loading alone writes nothing");
         store.update(|c| c.bar_height = 30);
         assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
         assert_eq!(fs::read_to_string(&pre).unwrap(), AUTHOR);
         let written = fs::read_to_string(&v3).unwrap();
-        assert!(written.contains("config_version = 5") && written.contains("app_title"), "{written}");
+        assert!(written.contains("config_version = 6") && written.contains("app_title"), "{written}");
+        assert!(written.contains("quick_action"), "{written}");
+        assert!(!backup_path_for(&v3, PRE_V51).exists(), "pre-v5 files get only .pre-v5");
         store.update(|c| c.bar_height = 31);
         store.flush(false).unwrap();
         assert_eq!(fs::read_to_string(&pre).unwrap(), AUTHOR, "never replaced");
@@ -1004,7 +1202,7 @@ mod tests {
         store.update(|c| c.bar_height = 30);
         store.flush(false).unwrap();
         assert_eq!(fs::read_to_string(&leg).unwrap(), AUTHOR);
-        assert!(!pre_v5_path_for(&v3).exists());
+        assert!(!backup_path_for(&v3, PRE_V5).exists());
         let _ = fs::remove_dir_all(&dir);
 
         // Unparseable v3: no backup, no write.
@@ -1012,7 +1210,7 @@ mod tests {
         store.update(|c| c.bar_height = 30);
         assert_eq!(store.flush(false).unwrap(), FlushStatus::SkippedUnparseable);
         assert_eq!(fs::read_to_string(dir.join("config.v3.toml")).unwrap(), "theme = [broken");
-        assert!(!pre_v5_path_for(&dir.join("config.v3.toml")).exists());
+        assert!(!backup_path_for(&dir.join("config.v3.toml"), PRE_V5).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1050,5 +1248,443 @@ mod tests {
         let leftovers = fs::read_dir(&dir).unwrap().count();
         assert_eq!(leftovers, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // v5.1 (schema 6): defaults, presets, migration matrix
+    // ---------------------------------------------------------------------------------------------
+
+    const V4_TWEAKED: &str = include_str!("../../aether-types/tests/fixtures/v4_tweaked.toml");
+    const V50_DEFAULT: &str = include_str!("../../aether-types/tests/fixtures/v50_default.toml");
+    const V51_CUSTOM: &str = include_str!("../../aether-types/tests/fixtures/v51_custom.toml");
+
+    /// Everything a migration must never touch.
+    fn invariants(c: &Config) -> String {
+        format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}",
+            OsSurfaceState::from_config(c),
+            c.theme,
+            c.monitor,
+            c.edge,
+            c.dock,
+            c.launcher_hotkey,
+            c.lens_hotkey,
+            c.pinned_apps
+        )
+    }
+
+    fn parse(text: &str) -> (Config, DocumentMut) {
+        (toml::from_str(text).unwrap(), text.parse().unwrap())
+    }
+
+    /// Runs [`migrate`] twice and checks idempotency plus the never-touch list.
+    fn migrated(text: &str) -> (Config, Option<u32>) {
+        let (mut cfg, doc) = parse(text);
+        let before = invariants(&cfg);
+        let from = migrate(&mut cfg, Some(&doc));
+        assert_eq!(invariants(&cfg), before, "migration touched a protected field");
+        let once = format!("{cfg:?}");
+        assert_eq!(migrate(&mut cfg, Some(&doc)), None, "second run is a no-op");
+        assert_eq!(format!("{cfg:?}"), once, "idempotent");
+        (cfg, from)
+    }
+
+    fn visible(l: &BarLayoutConfig, zone: BarZone) -> Vec<BarModuleId> {
+        let mut v: Vec<usize> = (0..l.modules.len()).filter(|i| l.modules[*i].zone == zone && l.modules[*i].visible).collect();
+        v.sort_by_key(|i| (l.modules[*i].order, *i));
+        v.into_iter().map(|i| l.modules[i].id.clone()).collect()
+    }
+
+    fn zone_set(l: &BarLayoutConfig, zone: BarZone) -> Vec<BarModuleConfig> {
+        let mut v: Vec<_> = l.modules.iter().filter(|m| m.zone == zone).cloned().collect();
+        v.sort_by_key(|m| format!("{:?}", m.id));
+        v
+    }
+
+    fn find(l: &BarLayoutConfig, id: BarModuleId) -> &BarModuleConfig {
+        l.modules.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("{id:?} missing"))
+    }
+
+    fn files_named(dir: &Path, suffix: &str) -> usize {
+        fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(suffix)).count()
+    }
+
+    #[test]
+    fn default_config_is_all_off_on_primary_with_v51_bar() {
+        let c = Config::default();
+        assert!(OsSurfaceState::from_config(&c).all_off());
+        assert_eq!(c.monitor, MonitorTarget::Primary);
+        let d = &c.desktop;
+        assert!(!d.hide_desktop_icons && !d.shell_chords && !d.replace_osd && !d.pass_media_keys && !d.win_n_button);
+        assert!(!c.replace_win_key && !d.replace_win_s && d.taskbar_mode == TaskbarMode::Untouched);
+        assert!(!c.dock.enabled && !c.hot_corners.enabled && !c.media.clipboard_disk_cache);
+        assert_eq!(d.restore_monitor, None);
+        assert!(!c.show_seconds);
+        assert_eq!((c.config_version, c.bar_layout.clone()), (6, BarLayoutConfig::v51_default()));
+        assert!(preset_plan(PresetId::Companion, &c).is_noop());
+    }
+
+    #[test]
+    fn full_shell_plan_then_companion_restores_the_previous_monitor() {
+        let mut cfg = Config::default();
+        cfg.monitor = MonitorTarget::Secondary;
+        cfg.media.clipboard_disk_cache = true;
+        cfg.hot_corners.enabled = true;
+        let full = preset_plan(PresetId::FullShell, &cfg);
+        let a = &full.after;
+        assert_eq!(a.taskbar_mode, TaskbarMode::Replace);
+        assert!(a.dock_enabled && a.replace_win_key && a.replace_win_s && a.shell_chords && a.replace_osd && a.hide_desktop_icons);
+        assert_eq!(a.bar_monitor, MonitorTarget::All);
+        assert!(a.clipboard_disk_cache && a.hot_corners_enabled, "privacy and corners unchanged");
+        assert!(!a.win_n_button);
+        assert_eq!(
+            full.changes,
+            vec![
+                OsChange::ReplaceWinKey(true),
+                OsChange::ReplaceWinS(true),
+                OsChange::ShellChords(true),
+                OsChange::ReplaceOsd(true),
+                OsChange::Dock(true),
+                OsChange::HideDesktopIcons(true),
+                OsChange::BarAllMonitors(true),
+                OsChange::TaskbarMode(TaskbarMode::Replace),
+            ]
+        );
+        // Apply + Keep: the pending plan is gone, but the old monitor is remembered in config (T4).
+        full.after.apply_to(&mut cfg);
+        assert_eq!(cfg.desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        assert!(preset_plan(PresetId::FullShell, &cfg).is_noop());
+        let text = toml::to_string(&cfg).unwrap();
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        let companion = preset_plan(PresetId::Companion, &cfg);
+        assert_eq!(companion.after.bar_monitor, MonitorTarget::Secondary);
+        assert!(companion.changes.contains(&OsChange::BarAllMonitors(false)));
+        assert!(!companion.after.hot_corners_enabled && companion.after.clipboard_disk_cache);
+        companion.after.apply_to(&mut cfg);
+        assert_eq!((&cfg.monitor, &cfg.desktop.restore_monitor), (&MonitorTarget::Secondary, &None));
+        let mut off = OsSurfaceState::from_config(&cfg);
+        off.clipboard_disk_cache = false;
+        assert!(off.all_off());
+
+        // Gamer from Full Shell keeps the OS switches but restores the monitor; no memory -> Primary.
+        let mut all = Config::default();
+        all.monitor = MonitorTarget::All;
+        let gamer = preset_plan(PresetId::Gamer, &all);
+        assert_eq!(gamer.changes, vec![OsChange::BarAllMonitors(false)]);
+        assert_eq!(gamer.after.bar_monitor, MonitorTarget::Primary);
+        all.desktop.restore_monitor = Some(MonitorTarget::Index(2));
+        assert_eq!(preset_plan(PresetId::Companion, &all).after.bar_monitor, MonitorTarget::Index(2));
+        // Companion/Gamer never move a single-monitor bar.
+        let mut dev = Config::default();
+        dev.monitor = MonitorTarget::Device("DISPLAY2".into());
+        assert!(preset_plan(PresetId::Companion, &dev).is_noop() && preset_plan(PresetId::Gamer, &dev).is_noop());
+
+        // Pending files hold every monitor shape.
+        let dir = temp_dir("pending-v6");
+        let path = dir.join("preset_pending.toml");
+        let mut plan = preset_plan(PresetId::FullShell, &dev);
+        write_pending_at(&path, &plan).unwrap();
+        assert_eq!(read_pending_at(&path).unwrap(), plan);
+        plan.before.bar_monitor = MonitorTarget::Index(1);
+        write_pending_at(&path, &plan).unwrap();
+        assert_eq!(read_pending_at(&path).unwrap(), plan);
+        // A v5.0 pending file (no v6 fields) still parses with the new fields off.
+        fs::write(&path, "preset = \"clean_desktop\"\nchanges = [{ dock = true }]\n[before]\n[after]\ndock_enabled = true\n").unwrap();
+        let old = read_pending_at(&path).unwrap();
+        assert_eq!(old.preset, PresetId::CleanDesktop);
+        assert!(old.before.all_off() && old.after.bar_monitor == MonitorTarget::Primary);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_desktop_plan_is_unchanged_from_v50() {
+        let mut cfg = Config::default();
+        cfg.monitor = MonitorTarget::Secondary;
+        let clean = preset_plan(PresetId::CleanDesktop, &cfg);
+        assert_eq!(
+            clean.changes,
+            vec![OsChange::ReplaceWinKey(true), OsChange::ReplaceWinS(true), OsChange::Dock(true), OsChange::TaskbarMode(TaskbarMode::Replace)]
+        );
+        assert_eq!(clean.after.bar_monitor, MonitorTarget::Secondary);
+        assert!(!clean.after.shell_chords && !clean.after.hide_desktop_icons);
+    }
+
+    #[test]
+    fn write_state_atomic_replaces_and_leaves_no_temp_files() {
+        let dir = temp_dir("state");
+        let path = dir.join("nested").join("usage.json");
+        write_state_atomic(&path, b"{\"v\":1}").unwrap();
+        write_state_atomic(&path, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":2}");
+        assert_eq!(files_named(&dir.join("nested"), ".tmp"), 0);
+        assert!(usage_path().ends_with("usage.json") && usage_path() != v3_path());
+        assert_eq!((pre_migration_backup(0), pre_migration_backup(5), pre_migration_backup(6)), (Some(PRE_V5), Some(PRE_V51), None));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 1: no file.
+    #[test]
+    fn matrix_fresh_install() {
+        let dir = temp_dir("m1");
+        let v3 = dir.join("config.v3.toml");
+        let store = ConfigStore::load_at(v3.clone(), dir.join("config.toml"), dir.join("x.bak"));
+        assert_eq!(store.config().bar_layout, BarLayoutConfig::v51_default());
+        assert_eq!(store.config().config_version, 6);
+        assert!(OsSurfaceState::from_config(store.config()).all_off());
+        let written: Config = toml::from_str(&fs::read_to_string(&v3).unwrap()).unwrap();
+        assert_eq!((written.config_version, written.bar_layout.version), (6, 6));
+        assert_eq!(files_named(&dir, ".pre-v5") + files_named(&dir, ".pre-v5.1"), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 2: untouched v4.
+    #[test]
+    fn matrix_v4_exact() {
+        let (cfg, from) = migrated(AUTHOR);
+        assert_eq!(from, Some(0));
+        assert_eq!(cfg.bar_layout, BarLayoutConfig::v51_default());
+        assert_eq!(cfg.app_menu.pinned.len(), 4, "pins seeded once");
+    }
+
+    // Matrix 3: v4 with the user's kind of tweaks.
+    #[test]
+    fn matrix_v4_tweaked() {
+        use BarModuleId::*;
+        let (raw, _) = parse(V4_TWEAKED);
+        assert_eq!((raw.config_version, raw.bar_layout.version), (0, 0));
+        assert_eq!(classify_bar(&raw.bar_layout), BarShape::V4Center);
+        let (cfg, from) = migrated(V4_TWEAKED);
+        assert_eq!(from, Some(0));
+        let l = &cfg.bar_layout;
+        assert_eq!(l.version, 6);
+        // Left: the input plus AppTitle. Right: the input minus Clock plus StatusCluster and TrayPeek.
+        let mut left_in = zone_set(&raw.bar_layout, BarZone::Left);
+        let left_out = zone_set(l, BarZone::Left);
+        assert!(left_in.iter().all(|m| left_out.contains(m)));
+        left_in.push(find(l, AppTitle).clone());
+        assert_eq!(left_out.len(), left_in.len());
+        let right_in: Vec<_> = zone_set(&raw.bar_layout, BarZone::Right).into_iter().filter(|m| m.id != Clock).collect();
+        let right_out = zone_set(l, BarZone::Right);
+        assert!(right_in.iter().all(|m| right_out.contains(m)));
+        let added: Vec<_> = right_out.iter().filter(|m| !right_in.contains(m)).map(|m| m.id.clone()).collect();
+        assert_eq!(added, [StatusCluster, TrayPeek]);
+        assert_eq!(visible(l, BarZone::Center), [Clock, QuickAction, Island]);
+        assert!(!find(l, Schedule).visible && !find(l, Focus).visible);
+        let clock = find(l, Clock);
+        assert_eq!((clock.zone, clock.order, clock.display_mode), (BarZone::Center, 20, BarDisplayMode::IconAndText));
+        assert!(!find(l, Network).visible, "hidden stays hidden");
+        assert_eq!(visible(l, BarZone::Left), [Launcher, AppTitle, Cpu, Gpu, Ram, Keyboard]);
+
+        // Through the store: `.pre-v5` once, on the first flush only.
+        let (dir, mut store) = store_with("m3", V4_TWEAKED);
+        let v3 = dir.join("config.v3.toml");
+        assert_eq!(store.config().bar_layout, cfg.bar_layout);
+        assert!(!backup_path_for(&v3, PRE_V5).exists(), "loading writes nothing");
+        assert_eq!(fs::read_to_string(&v3).unwrap(), V4_TWEAKED);
+        store.update(|c| c.bar_height = 31);
+        assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
+        assert_eq!(fs::read_to_string(backup_path_for(&v3, PRE_V5)).unwrap(), V4_TWEAKED);
+        assert!(!backup_path_for(&v3, PRE_V51).exists());
+        store.update(|c| c.bar_height = 32);
+        store.flush(false).unwrap();
+        assert_eq!(fs::read_to_string(backup_path_for(&v3, PRE_V5)).unwrap(), V4_TWEAKED);
+        // Reloading the written v6 file is stable.
+        assert!(store.reload_from_disk());
+        assert_eq!(store.config().bar_layout, cfg.bar_layout);
+        assert_eq!(store.config().theme, aether_types::ThemeName::PureOled);
+        assert_eq!(store.config().monitor, MonitorTarget::Secondary);
+        assert!(store.config().dock.enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 4: v4 with a custom center.
+    #[test]
+    fn matrix_v4_custom_center() {
+        use BarModuleId::*;
+        let mut cfg = Config { config_version: 0, ..Config::default() };
+        let mut bar = BarLayoutConfig::v4_default();
+        bar.modules.iter_mut().find(|m| m.id == Cpu).unwrap().zone = BarZone::Center;
+        cfg.bar_layout = bar.clone();
+        let text = toml::to_string(&cfg).unwrap();
+        let (out, _) = migrated(&text);
+        let l = &out.bar_layout;
+        assert_eq!(find(l, Clock).zone, BarZone::Right, "clock stays right");
+        let qa = find(l, QuickAction);
+        assert!(!qa.visible && qa.zone == BarZone::Center && qa.order == 30);
+        assert_eq!(visible(l, BarZone::Center), [Schedule, Cpu, Focus]);
+        // Nothing else moved: every v4 module is still there unchanged.
+        assert!(bar.modules.iter().all(|m| l.modules.contains(m)));
+    }
+
+    // Matrix 5: v5.0 default (and T1).
+    #[test]
+    fn matrix_v50_default_and_t1_regression() {
+        let (raw, _) = parse(V50_DEFAULT);
+        assert!(same_modules(&raw.bar_layout.modules, &BarLayoutConfig::v5_0_default().modules));
+        let (cfg, from) = migrated(V50_DEFAULT);
+        assert_eq!(from, Some(5));
+        assert_eq!(cfg.bar_layout, BarLayoutConfig::v51_default());
+        assert!(cfg.app_menu.pinned.is_empty(), "T1: a v5 file never re-seeds pins");
+        assert!(cfg.show_seconds, "explicit values survive");
+
+        let (dir, mut store) = store_with("m5", V50_DEFAULT);
+        let v3 = dir.join("config.v3.toml");
+        assert!(store.config().app_menu.pinned.is_empty());
+        store.update(|c| c.bar_height = 30);
+        store.flush(false).unwrap();
+        assert_eq!(fs::read_to_string(backup_path_for(&v3, PRE_V51)).unwrap(), V50_DEFAULT);
+        assert!(!backup_path_for(&v3, PRE_V5).exists(), "T1: no .pre-v5 for a v5 file");
+        store.update(|c| c.bar_height = 31);
+        store.flush(false).unwrap();
+        assert_eq!(fs::read_to_string(backup_path_for(&v3, PRE_V51)).unwrap(), V50_DEFAULT, "copy once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 6: v5.0 with left/right tweaks, center untouched.
+    #[test]
+    fn matrix_v50_side_tweaks() {
+        use BarModuleId::*;
+        let mut cfg = Config { config_version: 5, ..Config::default() };
+        let mut bar = BarLayoutConfig::v5_0_default();
+        bar.modules.iter_mut().find(|m| m.id == Cpu).unwrap().visible = true;
+        bar.modules.iter_mut().find(|m| m.id == Obs).unwrap().visible = false;
+        bar.modules.push(BarModuleConfig { id: Custom("weather".into()), zone: BarZone::Right, order: 45, ..Default::default() });
+        cfg.bar_layout = bar.clone();
+        let (out, _) = migrated(&toml::to_string(&cfg).unwrap());
+        let l = &out.bar_layout;
+        assert_eq!(classify_bar(&bar), BarShape::V50Center);
+        assert_eq!(visible(l, BarZone::Center), [Clock, QuickAction, Island]);
+        assert_eq!((find(l, Clock).order, find(l, QuickAction).order, find(l, Island).order), (20, 30, 40));
+        assert_eq!(zone_set(l, BarZone::Left), zone_set(&bar, BarZone::Left));
+        assert_eq!(zone_set(l, BarZone::Right), zone_set(&bar, BarZone::Right));
+    }
+
+    // Matrix 7: v5.0 with a custom center.
+    #[test]
+    fn matrix_v50_custom_center() {
+        use BarModuleId::*;
+        let mut cfg = Config { config_version: 5, ..Config::default() };
+        let mut bar = BarLayoutConfig::v5_0_default();
+        let clock = bar.modules.iter_mut().find(|m| m.id == Clock).unwrap();
+        (clock.zone, clock.order) = (BarZone::Left, 5);
+        bar.modules.iter_mut().find(|m| m.id == Schedule).unwrap().visible = true;
+        cfg.bar_layout = bar.clone();
+        let (out, _) = migrated(&toml::to_string(&cfg).unwrap());
+        let l = &out.bar_layout;
+        assert_eq!(classify_bar(&bar), BarShape::CustomCenter);
+        assert_eq!(l.modules.len(), bar.modules.len() + 1);
+        assert!(bar.modules.iter().all(|m| l.modules.contains(m)), "untouched");
+        let qa = find(l, QuickAction);
+        assert!(!qa.visible && qa.zone == BarZone::Center && qa.order == 110);
+        // Schedule visible next to the clock is custom too.
+        let mut next = BarLayoutConfig::v5_0_default();
+        next.modules.iter_mut().find(|m| m.id == Schedule).unwrap().visible = true;
+        assert_eq!(classify_bar(&next), BarShape::CustomCenter);
+    }
+
+    // Matrix 8: current file.
+    #[test]
+    fn matrix_v51_custom_loads_unchanged_and_writes_nothing() {
+        let (raw, _) = parse(V51_CUSTOM);
+        let (cfg, from) = migrated(V51_CUSTOM);
+        assert_eq!(from, None);
+        assert_eq!(cfg.bar_layout, raw.bar_layout);
+        assert_eq!(format!("{cfg:?}"), format!("{raw:?}"));
+        assert_eq!(cfg.bar_layout.quick_action, aether_types::QuickActionPref::Lens);
+        assert!(!cfg.desktop.tray_uia);
+        let (dir, store) = store_with("m8", V51_CUSTOM);
+        assert!(!store.is_dirty());
+        assert_eq!(fs::read_to_string(dir.join("config.v3.toml")).unwrap(), V51_CUSTOM);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no backups, no temp files");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 9: unparseable v3.
+    #[test]
+    fn matrix_unparseable_v3_is_never_written_or_backed_up() {
+        let bad = "config_version = 5\ntheme = [broken";
+        let (dir, mut store) = store_with("m9", bad);
+        assert!(store.unparseable_file().is_some());
+        assert_eq!(store.config().bar_layout, BarLayoutConfig::v51_default());
+        store.update(|c| c.bar_height = 30);
+        assert_eq!(store.flush(false).unwrap(), FlushStatus::SkippedUnparseable);
+        assert_eq!(fs::read_to_string(dir.join("config.v3.toml")).unwrap(), bad);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 10: legacy-only.
+    #[test]
+    fn matrix_legacy_only_is_imported_and_never_written() {
+        let dir = temp_dir("m10");
+        let (v3, leg) = (dir.join("config.v3.toml"), dir.join("config.toml"));
+        fs::write(&leg, V4_TWEAKED).unwrap();
+        let mut store = ConfigStore::load_at(v3.clone(), leg.clone(), dir.join("x.bak"));
+        assert!(v3.exists());
+        store.update(|c| c.bar_height = 30);
+        store.flush(false).unwrap();
+        assert_eq!(fs::read_to_string(&leg).unwrap(), V4_TWEAKED);
+        assert_eq!(files_named(&dir, PRE_V5) + files_named(&dir, PRE_V51), 0);
+        let written: Config = toml::from_str(&fs::read_to_string(&v3).unwrap()).unwrap();
+        assert_eq!((written.config_version, written.bar_layout.version), (6, 6));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 11: unknown quick action value.
+    #[test]
+    fn matrix_unknown_quick_action_roundtrips_verbatim() {
+        use aether_types::QuickActionPref;
+        let text = V51_CUSTOM.replace("quick_action = \"lens\"", "quick_action = \"sparkles\"");
+        let (cfg, _) = migrated(&text);
+        assert_eq!(cfg.bar_layout.quick_action, QuickActionPref::Unknown("sparkles".into()));
+        assert!(cfg.bar_layout.quick_action.is_auto());
+        let (dir, mut store) = store_with("m11", &text);
+        store.update(|c| c.bar_height = 30);
+        store.flush(false).unwrap();
+        let written = fs::read_to_string(dir.join("config.v3.toml")).unwrap();
+        assert!(written.contains("quick_action = \"sparkles\""), "{written}");
+        // A v5.0 pristine bar keeps the pref while it becomes v5.1.
+        let v50 = V50_DEFAULT.replace("[bar_layout]", "[bar_layout]\nquick_action = \"notes\"");
+        assert_eq!(migrated(&v50).0.bar_layout.quick_action, QuickActionPref::Notes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Matrix 12: unknown and custom ids survive every path.
+    #[test]
+    fn matrix_unknown_and_custom_ids_survive() {
+        use BarModuleId::*;
+        let extra = [
+            BarModuleConfig { id: Custom("weather".into()), zone: BarZone::Right, order: 90, ..Default::default() },
+            BarModuleConfig { id: Unknown("from_v9".into()), zone: BarZone::Left, order: 5, ..Default::default() },
+            BarModuleConfig { id: Unknown("center_v9".into()), zone: BarZone::Center, order: 50, visible: false, ..Default::default() },
+        ];
+        for (version, base) in [(0, BarLayoutConfig::v4_default()), (5, BarLayoutConfig::v5_0_default()), (6, BarLayoutConfig::v51_default())] {
+            let mut cfg = Config { config_version: version, ..Config::default() };
+            cfg.bar_layout = base;
+            cfg.bar_layout.modules.extend(extra.iter().cloned());
+            let (out, _) = migrated(&toml::to_string(&cfg).unwrap());
+            for m in &extra {
+                assert!(out.bar_layout.modules.contains(m), "v{version}: {:?}", m.id);
+            }
+            assert_eq!(out.bar_layout.version, 6);
+            assert_eq!(out.bar_layout.modules.iter().filter(|m| m.id == QuickAction).count(), 1, "v{version}");
+        }
+    }
+
+    #[test]
+    fn set_equality_ignores_list_order_but_not_fields() {
+        let v4 = BarLayoutConfig::v4_default();
+        let mut shuffled = v4.clone();
+        shuffled.modules.reverse();
+        assert_eq!(classify_bar(&shuffled), BarShape::Pristine);
+        let mut cfg = Config { config_version: 0, bar_layout: shuffled, ..Config::default() };
+        migrate(&mut cfg, None);
+        assert_eq!(cfg.bar_layout, BarLayoutConfig::v51_default());
+        let mut edited = v4.clone();
+        edited.modules[3].priority = 99;
+        assert_ne!(classify_bar(&edited), BarShape::Pristine);
+        let mut dup = v4.clone();
+        dup.modules[0] = dup.modules[1].clone();
+        assert!(!same_modules(&dup.modules, &v4.modules));
     }
 }

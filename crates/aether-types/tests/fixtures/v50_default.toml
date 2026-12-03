@@ -1,0 +1,185 @@
+# PII-free v5.0 config: the shipped v5.0 bar, legacy pinned_apps and no [app_menu] table.
+config_version = 5
+monitor = "secondary"
+theme = "tokyo_night"
+show_seconds = true
+pinned_apps = ["explorer.exe", "wt.exe"]
+
+[bar_layout]
+version = 5
+
+[[bar_layout.modules]]
+id = "launcher"
+zone = "left"
+order = 10
+visible = true
+display_mode = "icon_only"
+priority = 5
+
+[[bar_layout.modules]]
+id = "app_title"
+zone = "left"
+order = 20
+visible = true
+display_mode = "text_only"
+priority = 30
+
+[[bar_layout.modules]]
+id = "focus"
+zone = "left"
+order = 30
+visible = true
+display_mode = "icon_and_text"
+priority = 35
+
+[[bar_layout.modules]]
+id = "clock"
+zone = "center"
+order = 10
+visible = true
+display_mode = "icon_and_text"
+priority = 0
+
+[[bar_layout.modules]]
+id = "island"
+zone = "center"
+order = 20
+visible = true
+display_mode = "text_only"
+priority = 1
+
+[[bar_layout.modules]]
+id = "gaming"
+zone = "right"
+order = 10
+visible = true
+display_mode = "icon_and_text"
+priority = 40
+
+[[bar_layout.modules]]
+id = "obs"
+zone = "right"
+order = 20
+visible = true
+display_mode = "icon_and_text"
+priority = 42
+
+[[bar_layout.modules]]
+id = "captures"
+zone = "right"
+order = 30
+visible = true
+display_mode = "icon_only"
+priority = 55
+
+[[bar_layout.modules]]
+id = "tray_peek"
+zone = "right"
+order = 40
+visible = true
+display_mode = "icon_only"
+priority = 60
+
+[[bar_layout.modules]]
+id = "status_cluster"
+zone = "right"
+order = 50
+visible = true
+display_mode = "icon_only"
+priority = 2
+
+[[bar_layout.modules]]
+id = "cpu"
+zone = "left"
+order = 100
+visible = false
+display_mode = "icon_and_text"
+priority = 20
+
+[[bar_layout.modules]]
+id = "ram"
+zone = "left"
+order = 110
+visible = false
+display_mode = "icon_and_text"
+priority = 25
+
+[[bar_layout.modules]]
+id = "gpu"
+zone = "left"
+order = 120
+visible = false
+display_mode = "icon_and_text"
+priority = 45
+
+[[bar_layout.modules]]
+id = "network"
+zone = "left"
+order = 130
+visible = false
+display_mode = "icon_and_text"
+priority = 60
+
+[[bar_layout.modules]]
+id = "audio"
+zone = "left"
+order = 140
+visible = false
+display_mode = "icon_and_text"
+priority = 30
+
+[[bar_layout.modules]]
+id = "keyboard"
+zone = "left"
+order = 150
+visible = false
+display_mode = "icon_and_text"
+priority = 70
+
+[[bar_layout.modules]]
+id = "schedule"
+zone = "center"
+order = 100
+visible = false
+display_mode = "icon_and_text"
+priority = 10
+
+[[bar_layout.modules]]
+id = "ai_usage"
+zone = "right"
+order = 100
+visible = false
+display_mode = "icon_and_text"
+priority = 38
+
+[[bar_layout.modules]]
+id = "files"
+zone = "right"
+order = 110
+visible = false
+display_mode = "icon_only"
+priority = 65
+
+[[bar_layout.modules]]
+id = "lens"
+zone = "right"
+order = 120
+visible = false
+display_mode = "icon_only"
+priority = 50
+
+[[bar_layout.modules]]
+id = "settings"
+zone = "right"
+order = 130
+visible = false
+display_mode = "icon_only"
+priority = 48
+
+[[bar_layout.modules]]
+id = "notifications"
+zone = "right"
+order = 140
+visible = false
+display_mode = "icon_only"
+priority = 46

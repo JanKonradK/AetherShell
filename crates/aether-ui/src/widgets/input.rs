@@ -194,7 +194,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        let shows = |c: &Canvas<u32>, s: &str| c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, .. } if text == s));
+        let shows = |c: &Canvas<u32>, s: &str| c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, .. } if &**text == s));
         let mut c = canvas(None);
         w.draw(&mut c, rect, Some(1u32), measure);
         assert!(shows(&c, "Search"));

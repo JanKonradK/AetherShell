@@ -394,7 +394,7 @@ mod context_tests {
     #[test]
     fn idle_contextual_pills_hide_at_rest() {
         use BarModuleId::*;
-        let base = BarLayoutConfig::v5_default();
+        let base = BarLayoutConfig::v5_0_default();
         let rest = BarContext::default().apply(&base);
         assert_eq!(visible(&rest), vec![Launcher, AppTitle, Clock, Island, StatusCluster]);
         let busy = BarContext {

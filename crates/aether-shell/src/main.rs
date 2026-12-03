@@ -1,9 +1,11 @@
 //! AetherShell: native Win32 + Direct2D status bar, hubs and launcher.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anchor;
 mod app;
 mod appbar;
 mod autohide;
+mod background_apps;
 mod bar_ui;
 mod clipboard_watch;
 mod control_center;
@@ -23,8 +25,12 @@ mod launcher_window;
 mod msg;
 mod ole_drag;
 mod ole_drop;
+mod osd;
 mod overlay_window;
 mod power_ui;
+mod power_user_menu;
+mod quick_action;
+mod quick_captures;
 mod replay_toast;
 mod roles;
 mod scene;

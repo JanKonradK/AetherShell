@@ -1125,8 +1125,9 @@ mod tests {
         for title in ["Companion", "Clean desktop", "Gamer"] {
             assert!(t.iter().any(|x| x == title), "{title}");
         }
-        // Defaults: Companion and Gamer are already in use, Clean desktop can be reviewed.
-        assert_eq!(t.iter().filter(|x| *x == "In use").count(), 2);
+        // Defaults: Companion is in use (the v5.1 bar hides OBS, so Gamer is not), Clean desktop can
+        // be reviewed.
+        assert_eq!(t.iter().filter(|x| *x == "In use").count(), 1);
         assert!(has(&f, Act::QuickPreset(PresetId::CleanDesktop)));
         assert!(!has(&f, Act::PresetApply));
 
@@ -1275,7 +1276,7 @@ mod tests {
         assert!(search.right() <= RAIL_W && search.y < 20.0);
         st.search.set("top-left");
         let f = frame(&st, &cfg, Instant::now());
-        let note = |c: &Cmd| matches!(c, Cmd::Text { text, .. } if text == "Applies when Hot corners is on");
+        let note = |c: &Cmd| matches!(c, Cmd::Text { text, .. } if &**text == "Applies when Hot corners is on");
         assert!(f.canvas.cmds.iter().any(note));
         st.search.set("legacy");
         assert!(has(&frame(&st, &cfg, Instant::now()), Act::Button(schema::index_of("advanced.reimport").unwrap())));
@@ -1306,7 +1307,7 @@ mod tests {
             let r = f.canvas.hits.iter().find(|h| h.1 == act).unwrap().0;
             assert_eq!(hit_test(&f.canvas.hits, (r.x + r.w / 2.0, r.y + r.h / 2.0)), Some(act));
         }
-        assert!(f.canvas.cmds.iter().any(|c| matches!(c, Cmd::Text { text, .. } if text == "10s")));
+        assert!(f.canvas.cmds.iter().any(|c| matches!(c, Cmd::Text { text, .. } if &**text == "10s")));
         assert!(f.area.viewport.bottom() < SIZE.1);
     }
 
@@ -1339,7 +1340,7 @@ mod tests {
         assert!(!d.follow(track.right() + 900.0), "jitter past the end changes nothing");
         st.drag = Some(d);
         let f = frame(&st, &cfg, Instant::now());
-        assert!(f.canvas.cmds.iter().any(|c| matches!(c, Cmd::Text { text, .. } if text == "56px")));
+        assert!(f.canvas.cmds.iter().any(|c| matches!(c, Cmd::Text { text, .. } if &**text == "56px")));
         assert_eq!(cfg.bar_height, 32);
         assert_eq!(f.sliders.iter().find(|x| x.0 == i).unwrap().1, track);
     }

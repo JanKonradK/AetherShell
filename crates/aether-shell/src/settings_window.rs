@@ -120,9 +120,37 @@ pub fn open() {
     }
 }
 
-/// Opens the window at a section (unknown ids fall back to the first).
-pub fn open_section(section: &str) {
-    let index = schema::section_index(section).unwrap_or(0);
+/// Typed Settings sections for v5.1 entry points (Full Shell health row, Win+X menu, bar menus).
+#[allow(dead_code)] // TODO(seam): W2A/W2C callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    QuickSetup,
+    Desktop,
+    TopBar,
+}
+
+#[allow(dead_code)] // TODO(seam): W2A/W2C callers.
+impl SettingsSection {
+    /// The `schema::SECTIONS` id.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::QuickSetup => "quick",
+            Self::Desktop => "desktop",
+            Self::TopBar => "bar",
+        }
+    }
+}
+
+impl AsRef<str> for SettingsSection {
+    fn as_ref(&self) -> &str {
+        self.id()
+    }
+}
+
+/// Opens the window at a section: a `schema::SECTIONS` id or a [`SettingsSection`] (unknown ids
+/// fall back to the first).
+pub fn open_section(section: impl AsRef<str>) {
+    let index = schema::section_index(section.as_ref()).unwrap_or(0);
     if is_open() {
         blur();
         with_win(|w| w.st.go(index));
@@ -812,7 +840,20 @@ fn quick_preset(id: PresetId) {
             commit(quick::apply_gamer);
             apply_preset(id);
         }
-        PresetId::Companion => apply_preset(id),
+        // TODO(seam): W2C shows Full Shell in Quick setup ("Hide Windows"); not reachable yet.
+        PresetId::Companion | PresetId::FullShell => apply_preset(id),
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    #[test]
+    fn settings_sections_name_real_schema_ids() {
+        for s in [SettingsSection::QuickSetup, SettingsSection::Desktop, SettingsSection::TopBar] {
+            assert!(schema::section_index(s.as_ref()).is_some(), "{s:?}");
+        }
     }
 }
 

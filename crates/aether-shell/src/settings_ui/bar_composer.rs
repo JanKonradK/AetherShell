@@ -56,6 +56,7 @@ pub(super) fn module_info(id: &BarModuleId) -> (&str, &'static str) {
         BarModuleId::StatusCluster => ("Status", "\u{E9E9}"),
         BarModuleId::TrayPeek => ("Tray", "\u{E76C}"),
         BarModuleId::Island => ("Activity", "\u{E7C4}"),
+        BarModuleId::QuickAction => ("Quick action", "\u{E722}"),
         BarModuleId::Unknown(name) => (name, "\u{E9CE}"),
     }
 }

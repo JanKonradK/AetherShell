@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 mod palette;
 mod v5;
+mod v6;
 
 pub use palette::*;
 pub use v5::*;
+pub use v6::*;
 
 /// Target monitor for docking the AetherShell passive bar and hub panels.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +21,9 @@ pub enum MonitorTarget {
     Primary,
     Index(usize),
     Device(String),
+    /// v5.1: one bar per connected monitor (Full Shell). v5.0 builds cannot parse this value.
+    #[serde(rename = "all")]
+    All,
 }
 
 /// Screen edge where the passive AppBar reserves space.
@@ -735,13 +740,15 @@ pub enum BarModuleId {
     TrayPeek,
     /// v5: anchor slot of the live activity island.
     Island,
+    /// v5.1: adaptive center action (screenshots, Lens, clipboard, ...), see [`QuickActionPref`].
+    QuickAction,
     /// A module id this build does not know; round-trips unchanged.
     Unknown(String),
 }
 
 impl BarModuleId {
     /// Every named (unit) variant with its serialized key.
-    const NAMED: [(&'static str, BarModuleId); 22] = [
+    const NAMED: [(&'static str, BarModuleId); 23] = [
         ("clock", Self::Clock),
         ("cpu", Self::Cpu),
         ("ram", Self::Ram),
@@ -764,6 +771,7 @@ impl BarModuleId {
         ("status_cluster", Self::StatusCluster),
         ("tray_peek", Self::TrayPeek),
         ("island", Self::Island),
+        ("quick_action", Self::QuickAction),
     ];
 
     /// Parses a serialized key; unknown keys map to [`BarModuleId::Unknown`].
@@ -868,14 +876,18 @@ impl Default for BarModuleConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarLayoutConfig {
-    /// Layout schema; `0` = written before v5 (see `aether_config::migrate_v4_to_v5`).
+    /// Layout schema; `0` = written before v5 (see `aether_config::migrate_v4_to_v5`), `5` = v5.0,
+    /// `6` = v5.1 (see `aether_config::migrate_bar_v51`).
     #[serde(default)]
     pub version: u8,
     pub modules: Vec<BarModuleConfig>,
+    /// v5.1: what the center [`BarModuleId::QuickAction`] pill shows.
+    #[serde(default)]
+    pub quick_action: QuickActionPref,
 }
 
 /// Current [`BarLayoutConfig::version`].
-pub const BAR_LAYOUT_VERSION: u8 = 5;
+pub const BAR_LAYOUT_VERSION: u8 = 6;
 
 fn bar_module(
     id: BarModuleId,
@@ -890,7 +902,7 @@ fn bar_module(
 
 impl Default for BarLayoutConfig {
     fn default() -> Self {
-        Self::v5_default()
+        Self::v51_default()
     }
 }
 
@@ -903,6 +915,7 @@ impl BarLayoutConfig {
         let m = bar_module;
         Self {
             version: 0,
+            quick_action: QuickActionPref::Auto,
             modules: vec![
                 m(Launcher, Left, 10, true, IconOnly, 5),
                 m(Cpu, Left, 20, true, IconAndText, 20),
@@ -926,15 +939,17 @@ impl BarLayoutConfig {
         }
     }
 
-    /// The v5 layout: launcher + app title + focus | clock + island | gaming, OBS, captures,
-    /// tray peek and the status cluster. Every v4 telemetry/utility module stays listed but hidden.
-    pub fn v5_default() -> Self {
+    /// The frozen v5.0 shipping layout: launcher + app title + focus | clock + island | gaming, OBS,
+    /// captures, tray peek and the status cluster. Every v4 telemetry/utility module stays listed but
+    /// hidden. Kept verbatim for migration (`classify_bar`) and tests; never edit it.
+    pub fn v5_0_default() -> Self {
         use BarDisplayMode::{IconAndText, IconOnly, TextOnly};
         use BarModuleId::*;
         use BarZone::{Center, Left, Right};
         let m = bar_module;
         Self {
-            version: BAR_LAYOUT_VERSION,
+            version: 5,
+            quick_action: QuickActionPref::Auto,
             modules: vec![
                 m(Launcher, Left, 10, true, IconOnly, 5),
                 m(AppTitle, Left, 20, true, TextOnly, 30),
@@ -960,6 +975,60 @@ impl BarLayoutConfig {
                 m(Notifications, Right, 140, false, IconOnly, 46),
             ],
         }
+    }
+
+    /// The v5.1 layout: launcher + app title | clock (text) + quick action + island | status cluster,
+    /// with gaming and tray peek contextual on the right. Telemetry, Focus, Schedule, OBS, Captures
+    /// and the utility pills stay listed but hidden so the composer can re-enable them.
+    pub fn v51_default() -> Self {
+        use BarDisplayMode::{IconAndText, IconOnly, TextOnly};
+        use BarModuleId::*;
+        use BarZone::{Center, Left, Right};
+        let m = bar_module;
+        Self {
+            version: BAR_LAYOUT_VERSION,
+            quick_action: QuickActionPref::Auto,
+            modules: vec![
+                m(Launcher, Left, 10, true, IconOnly, 5),
+                m(AppTitle, Left, 20, true, TextOnly, 30),
+                m(Clock, Center, 20, true, TextOnly, 0),
+                m(QuickAction, Center, 30, true, IconOnly, 3),
+                m(Island, Center, 40, true, TextOnly, 1),
+                m(StatusCluster, Right, 50, true, IconOnly, 2),
+                m(Gaming, Right, 10, true, IconAndText, 40),
+                m(TrayPeek, Right, 40, true, IconOnly, 60),
+                m(Cpu, Left, 100, false, IconAndText, 20),
+                m(Ram, Left, 110, false, IconAndText, 25),
+                m(Gpu, Left, 120, false, IconAndText, 45),
+                m(Network, Left, 130, false, IconAndText, 60),
+                m(Audio, Left, 140, false, IconAndText, 30),
+                m(Keyboard, Left, 150, false, IconAndText, 70),
+                m(Focus, Center, 100, false, IconAndText, 35),
+                m(Schedule, Center, 110, false, IconAndText, 10),
+                m(Obs, Right, 100, false, IconAndText, 42),
+                m(Captures, Right, 110, false, IconOnly, 55),
+                m(AiUsage, Right, 120, false, IconAndText, 38),
+                m(Files, Right, 130, false, IconOnly, 65),
+                m(Lens, Right, 140, false, IconOnly, 50),
+                m(Settings, Right, 150, false, IconOnly, 48),
+                m(Notifications, Right, 160, false, IconOnly, 46),
+            ],
+        }
+    }
+
+    /// [`BarLayoutConfig::v51_default`] with CPU, RAM and GPU visible at Left 30/40/50.
+    pub fn telemetry() -> Self {
+        let mut l = Self::v51_default();
+        for m in &mut l.modules {
+            let order = match m.id {
+                BarModuleId::Cpu => 30,
+                BarModuleId::Ram => 40,
+                BarModuleId::Gpu => 50,
+                _ => continue,
+            };
+            (m.order, m.visible) = (order, true);
+        }
+        l
     }
 }
 
@@ -1083,6 +1152,25 @@ pub struct DesktopConfig {
     pub replace_win_s: bool,
     pub win_n_button: bool,
     pub first_run_banner_dismissed: bool,
+    /// v5.1 (Full Shell): hide the Explorer desktop icons; restored on exit and by the guard.
+    #[serde(default)]
+    pub hide_desktop_icons: bool,
+    /// v5.1 (Full Shell): Win+A/N/V/D/W/X/1..9, Win+Shift+S, Ctrl+Esc route to AetherShell.
+    #[serde(default)]
+    pub shell_chords: bool,
+    /// v5.1 (Full Shell): volume/media keys show the AetherShell OSD instead of the Windows flyout.
+    #[serde(default)]
+    pub replace_osd: bool,
+    /// With `replace_osd`: let media keys reach Windows (SMTC) instead of AetherShell.
+    #[serde(default)]
+    pub pass_media_keys: bool,
+    /// The bar monitor before Full Shell switched it to [`MonitorTarget::All`]; restored by
+    /// Companion / Gamer and then cleared.
+    #[serde(default)]
+    pub restore_monitor: Option<MonitorTarget>,
+    /// Read the tray icons through UI Automation (read-only; not an OS replacement).
+    #[serde(default = "default_true")]
+    pub tray_uia: bool,
 }
 
 impl Default for DesktopConfig {
@@ -1092,6 +1180,12 @@ impl Default for DesktopConfig {
             replace_win_s: false,
             win_n_button: false,
             first_run_banner_dismissed: false,
+            hide_desktop_icons: false,
+            shell_chords: false,
+            replace_osd: false,
+            pass_media_keys: false,
+            restore_monitor: None,
+            tray_uia: true,
         }
     }
 }
@@ -1243,7 +1337,8 @@ impl Default for Config {
             opacity: 0.94,
             screenshots_dir: String::new(),
             launcher_hotkey: "Alt+Space".to_string(),
-            show_seconds: true,
+            // v5.1: minute ticks keep the idle bar at 1/60 Hz. Files keep their explicit value.
+            show_seconds: false,
             pomodoro_focus_mins: 25,
             pomodoro_break_mins: 5,
             game_executables: Vec::new(),
@@ -2348,8 +2443,8 @@ id = "clock"
         let v4 = BarLayoutConfig::v4_default();
         assert_eq!((v4.version, v4.modules.len()), (0, 18));
         assert!(v4.modules.iter().all(|m| BarModuleId::from_key(m.id.key().unwrap()) == m.id));
-        let v5 = BarLayoutConfig::v5_default();
-        assert_eq!(BarLayoutConfig::default(), v5);
+        let v5 = BarLayoutConfig::v5_0_default();
+        assert_eq!((v5.version, v5.modules.len()), (5, 22));
         let visible = |z: BarZone| -> Vec<BarModuleId> {
             let mut v: Vec<_> = v5.modules.iter().filter(|m| m.visible && m.zone == z).collect();
             v.sort_by_key(|m| m.order);
@@ -2362,6 +2457,56 @@ id = "clock"
         assert!(v5.modules.iter().filter(|m| m.id.is_telemetry()).all(|m| !m.visible));
         // Every v4 module is still listed so the composer can re-enable it.
         assert!(v4.modules.iter().all(|m| v5.modules.iter().any(|n| n.id == m.id)));
+    }
+
+    fn visible_ids(l: &BarLayoutConfig, z: BarZone) -> Vec<BarModuleId> {
+        let mut v: Vec<_> = l.modules.iter().filter(|m| m.visible && m.zone == z).collect();
+        v.sort_by_key(|m| m.order);
+        v.into_iter().map(|m| m.id.clone()).collect()
+    }
+
+    #[test]
+    fn v51_layout_is_the_default_and_lists_every_module() {
+        use BarModuleId::*;
+        let v51 = BarLayoutConfig::v51_default();
+        assert_eq!(BarLayoutConfig::default(), v51);
+        assert_eq!((v51.version, v51.modules.len(), BAR_LAYOUT_VERSION), (6, 23, 6));
+        assert_eq!(v51.quick_action, QuickActionPref::Auto);
+        assert_eq!(visible_ids(&v51, BarZone::Left), [Launcher, AppTitle]);
+        assert_eq!(visible_ids(&v51, BarZone::Center), [Clock, QuickAction, Island]);
+        assert_eq!(visible_ids(&v51, BarZone::Right), [Gaming, TrayPeek, StatusCluster]);
+        let clock = v51.modules.iter().find(|m| m.id == Clock).unwrap();
+        assert_eq!(clock.display_mode, BarDisplayMode::TextOnly);
+        // Every named id appears exactly once.
+        for (key, id) in BarModuleId::NAMED.iter() {
+            assert_eq!(v51.modules.iter().filter(|m| m.id == *id).count(), 1, "{key}");
+            assert_eq!(BarModuleId::from_key(key), *id);
+        }
+        assert!(v51.modules.iter().filter(|m| m.id.is_telemetry()).all(|m| !m.visible));
+        let t = BarLayoutConfig::telemetry();
+        assert_eq!(visible_ids(&t, BarZone::Left), [Launcher, AppTitle, Cpu, Ram, Gpu]);
+        assert_eq!(t.modules.len(), v51.modules.len());
+        let back: BarLayoutConfig = toml::from_str(&toml::to_string(&v51).unwrap()).unwrap();
+        assert_eq!(back, v51);
+        assert_eq!(serde_json::to_string(&QuickAction).unwrap(), "\"quick_action\"");
+    }
+
+    #[test]
+    fn v51_desktop_flags_default_off_and_monitor_all_roundtrips() {
+        let c = Config::default();
+        let d = &c.desktop;
+        assert!(!d.hide_desktop_icons && !d.shell_chords && !d.replace_osd && !d.pass_media_keys);
+        assert!(d.restore_monitor.is_none() && d.tray_uia);
+        assert!(!c.show_seconds);
+        let empty: Config = toml::from_str("[desktop]\nreplace_win_s = false\n").unwrap();
+        assert!(empty.desktop.tray_uia && !empty.desktop.shell_chords);
+        let all: Config = toml::from_str("monitor = \"all\"\n[desktop]\nrestore_monitor = \"secondary\"\n").unwrap();
+        assert_eq!(all.monitor, MonitorTarget::All);
+        assert_eq!(all.desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        let text = toml::to_string(&all).unwrap();
+        assert!(text.contains("monitor = \"all\""), "{text}");
+        let dev: Config = toml::from_str("[monitor]\ndevice = 'DISPLAY2'\n").unwrap();
+        assert!(matches!(dev.monitor, MonitorTarget::Device(_)));
     }
 
     #[test]

@@ -594,14 +594,14 @@ mod tests {
         assert!(matches!(c.cmds[0], Cmd::FillRect { rect: r, color, .. } if r == rect && color == p.pill_bg));
         assert!(matches!(c.cmds[1], Cmd::FillRect { rect: r, color, .. } if r == l.icon && color == p.accent));
         assert!(!c.cmds.iter().any(|k| matches!(k, Cmd::StrokeRect { .. })), "tiles are borderless");
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, role: FontRole::Body, .. } if text == "Wi-Fi")));
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, role: FontRole::Body, .. } if &**text == "Wi-Fi")));
         assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, role: FontRole::Small, color, .. }
-            if text == "Home" && *color == p.muted)));
+            if &**text == "Home" && *color == p.muted)));
         let mut c = canvas::<u8>(None);
         ControlTile::new("\u{E702}", "Bluetooth", false).draw(&mut c, rect, None::<u8>);
         assert!(c.hits.is_empty());
         assert!(matches!(c.cmds[1], Cmd::FillRect { color, .. } if color == p.pill_hover));
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, .. } if text == "Off")));
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, .. } if &**text == "Off")));
         assert_no_circles(&c.cmds);
     }
 
@@ -734,7 +734,7 @@ mod tests {
             c.cmds
                 .iter()
                 .find_map(|k| match k {
-                    Cmd::Text { text, color, .. } if text == label => Some(*color),
+                    Cmd::Text { text, color, .. } if &**text == label => Some(*color),
                     _ => None,
                 })
                 .unwrap()
@@ -786,7 +786,7 @@ mod tests {
         assert!(!c.cmds.iter().any(|k| matches!(k, Cmd::Text { .. })), "readout hidden at rest");
         let mut c = canvas::<u32>(None);
         Slider::new(50.0, 0.0, 100.0, 1.0, "%").draw(&mut c, rect, Some(1));
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, .. } if text == "50%")));
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, .. } if &**text == "50%")));
         assert_no_circles(&c.cmds);
     }
 

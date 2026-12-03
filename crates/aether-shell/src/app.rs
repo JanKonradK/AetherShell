@@ -235,6 +235,12 @@ pub fn config() -> Arc<Config> {
     shared().config.lock().clone()
 }
 
+/// v5.1 seam: design tokens of the current config.
+#[allow(dead_code)] // TODO(seam): W2A caches by `Arc::ptr_eq` of the config + DPI/theme and migrates callers.
+pub fn tokens() -> Arc<aether_types::DesignTokens> {
+    Arc::new(aether_types::DesignTokens::from_config(&config()))
+}
+
 /// Edits the live config and persists it in the background.
 pub fn edit_config(f: impl FnOnce(&mut Config)) {
     f(Arc::make_mut(&mut *shared().config.lock()));

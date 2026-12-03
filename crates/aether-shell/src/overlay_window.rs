@@ -340,7 +340,7 @@ mod tests {
         c.cmds
             .iter()
             .filter_map(|c| match c {
-                Cmd::Text { text, color, .. } if !text.is_empty() => Some((text.clone(), *color)),
+                Cmd::Text { text, color, .. } if !text.is_empty() => Some((text.to_string(), *color)),
                 _ => None,
             })
             .collect()

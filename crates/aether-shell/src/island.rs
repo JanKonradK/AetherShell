@@ -336,7 +336,7 @@ pub fn build_popover(act: &IslandActivity, overlay_on: bool, tokens: &DesignToke
     let text = c.pal.text;
     // 3 DIP state bar: the same color as the capsule's, never a decorative stroke.
     c.fill(Rect::new(pad, pad + 8.0, 3.0, 20.0), 1.0, act.accent);
-    c.text(Rect::new(pad + 12.0, pad, iw - 12.0, 36.0), &act.compact_label, FontRole::Body, text, Align::Left);
+    c.text(Rect::new(pad + 12.0, pad, iw - 12.0, 36.0), act.compact_label.as_str(), FontRole::Body, text, Align::Left);
     let list = actions(&act.kind, overlay_on);
     let y = pad + 36.0 + 8.0;
     let row_h = 44.0;

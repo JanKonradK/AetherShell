@@ -1,0 +1,64 @@
+# PII-free v5.1 config with a custom bar (clock on the left, pinned Lens action).
+config_version = 6
+monitor = "primary"
+theme = "nord"
+
+[desktop]
+tray_uia = false
+
+[bar_layout]
+version = 6
+quick_action = "lens"
+
+[[bar_layout.modules]]
+id = "launcher"
+zone = "left"
+order = 10
+visible = true
+display_mode = "icon_only"
+priority = 5
+
+[[bar_layout.modules]]
+id = "cpu"
+zone = "left"
+order = 20
+visible = true
+display_mode = "icon_and_text"
+priority = 20
+
+[[bar_layout.modules]]
+id = "clock"
+zone = "left"
+order = 30
+visible = true
+display_mode = "icon_and_text"
+priority = 0
+
+[[bar_layout.modules]]
+id = "quick_action"
+zone = "center"
+order = 10
+visible = true
+display_mode = "icon_only"
+priority = 3
+
+[[bar_layout.modules]]
+id = "island"
+zone = "center"
+order = 20
+visible = true
+display_mode = "text_only"
+priority = 1
+
+[[bar_layout.modules]]
+id = "status_cluster"
+zone = "right"
+order = 50
+visible = true
+display_mode = "icon_only"
+priority = 2
+
+[[bar_layout.modules]]
+id = { custom = "weather" }
+zone = "right"
+order = 60

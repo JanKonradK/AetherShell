@@ -13,12 +13,16 @@ parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 windows = { workspace = true, features = [
+    "Devices_Bluetooth",
+    "Devices_Enumeration",
     "Devices_Radios",
     "Foundation",
+    "Foundation_Collections",
     "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Foundation",
+    "Win32_Media_KernelStreaming",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_Rras",

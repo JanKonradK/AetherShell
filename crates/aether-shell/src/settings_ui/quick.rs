@@ -19,6 +19,7 @@ pub fn title(id: PresetId) -> &'static str {
         PresetId::Companion => "Companion",
         PresetId::CleanDesktop => "Clean desktop",
         PresetId::Gamer => "Gamer",
+        PresetId::FullShell => "Full Shell",
     }
 }
 
@@ -27,6 +28,7 @@ pub fn description(id: PresetId) -> &'static str {
         PresetId::Companion => "AetherShell next to Windows. Every Windows replacement stays off.",
         PresetId::CleanDesktop => "AetherShell replaces the taskbar, Start and Search, with the App Dock.",
         PresetId::Gamer => "Gaming and OBS on the bar. Nothing in Windows changes.",
+        PresetId::FullShell => "Hides the taskbar, Start, Search, desktop icons and Windows pop-ups. Undo anytime.",
     }
 }
 
@@ -36,6 +38,7 @@ pub fn spec_id(id: PresetId) -> &'static str {
         PresetId::Companion => "preset.companion",
         PresetId::CleanDesktop => "preset.clean_desktop",
         PresetId::Gamer => "preset.gamer",
+        PresetId::FullShell => "preset.full_shell",
     }
 }
 
@@ -61,6 +64,14 @@ pub fn change_label(change: OsChange) -> &'static str {
         OsChange::WinNButton(false) => "The notification button leaves the bar",
         OsChange::ClipboardDiskCache(true) => "Clipboard history is kept on disk",
         OsChange::ClipboardDiskCache(false) => "Clipboard history stays in memory",
+        OsChange::ShellChords(true) => "Win+A, Win+N, Win+V and similar shortcuts open AetherShell",
+        OsChange::ShellChords(false) => "Windows shortcuts open Windows again",
+        OsChange::ReplaceOsd(true) => "Volume and media keys show the AetherShell indicator",
+        OsChange::ReplaceOsd(false) => "Volume and media keys show the Windows indicator again",
+        OsChange::HideDesktopIcons(true) => "Desktop icons are hidden",
+        OsChange::HideDesktopIcons(false) => "Desktop icons come back",
+        OsChange::BarAllMonitors(true) => "The top bar appears on every display",
+        OsChange::BarAllMonitors(false) => "The top bar returns to one display",
     }
 }
 

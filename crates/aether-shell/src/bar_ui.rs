@@ -517,7 +517,8 @@ fn content(d: &BarData<'_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleId
         },
         BarModuleId::TrayPeek => Content::plain("\u{2303}", String::new(), "Tray".into(), Font::Small, pal.text, pal.muted, Some(TRAY_PEEK_ACTION?)),
         // The live strip is injected by live_layout; unknown ids from newer builds stay hidden.
-        BarModuleId::Island | BarModuleId::Unknown(_) => return None,
+        // TODO(seam): W2A draws `QuickAction` (`quick_content`); hidden until then.
+        BarModuleId::Island | BarModuleId::QuickAction | BarModuleId::Unknown(_) => return None,
         BarModuleId::Custom(name) if !known_custom(name) || name == ISLAND_ID => return None,
         BarModuleId::Custom(name) => named("\u{E734}", name, HitAction::Dock),
     })
@@ -967,7 +968,7 @@ fn build_active_strip(c: &mut C, d: &BarData<'_>, r: Rect, pal: &ThemePalette) {
     }
 
     let text_r = Rect::new(r.x + 16.0, r.y, (r.w - 22.0).max(20.0), r.h);
-    c.text(text_r, &act.compact_label, Font::Mono, pal.text, Align::Left);
+    c.text(text_r, act.compact_label.as_str(), Font::Mono, pal.text, Align::Left);
     c.hit(r, HitAction::IslandPrimary);
 }
 fn schedule_whisper(d: &BarData<'_>) -> Option<String> {
@@ -1187,7 +1188,7 @@ mod tests {
         c.cmds
             .iter()
             .filter_map(|c| match c {
-                Cmd::Text { text, .. } => Some(text.clone()),
+                Cmd::Text { text, .. } => Some(text.to_string()),
                 _ => None,
             })
             .collect()
@@ -1197,7 +1198,7 @@ mod tests {
         c.cmds
             .iter()
             .find_map(|c| match c {
-                Cmd::Text { text, color, .. } if text == want => Some(*color),
+                Cmd::Text { text, color, .. } if &**text == want => Some(*color),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing {want}: {:?}", texts(c)))
@@ -1496,7 +1497,7 @@ mod tests {
                 .iter()
                 .filter_map(|cmd| match cmd {
                     Cmd::Text { rect, text, color, .. } if rect.x >= r.x && rect.right() <= r.right() + 3.0 => {
-                        Some((text.clone(), *color))
+                        Some((text.to_string(), *color))
                     }
                     _ => None,
                 })

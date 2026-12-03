@@ -235,6 +235,13 @@ pub fn refresh() {
     }
 }
 
+/// v5.1 seam: toggles Today under `anchor`; `focus_note` opens it with the note input focused.
+#[allow(dead_code)] // TODO(seam): W2B anchors to `anchor.popover()` and focuses the note; W2A callers.
+pub fn toggle_at(anchor: &crate::anchor::BarAnchor, focus_note: bool) {
+    let _ = (anchor, focus_note);
+    toggle();
+}
+
 /// `WM_APP_TODAY`: toggles the panel.
 pub fn toggle() {
     if is_open() {
@@ -462,7 +469,7 @@ mod tests {
     }
 
     fn texts(c: &Canvas<TodayAction>) -> Vec<String> {
-        c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.clone()) } else { None }).collect()
+        c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.to_string()) } else { None }).collect()
     }
 
     fn view<'a>(s: &'a ScheduleSnapshot, p: &'a PomodoroSnapshot, notes: &'a [QuickNote], input: &'a str) -> TodayView<'a> {

@@ -519,6 +519,13 @@ pub fn is_open() -> bool {
     with_state(|s| s.pop.as_ref().is_some_and(Pop::is_visible)).unwrap_or(false)
 }
 
+/// v5.1 seam: toggles the Control Center under `anchor` on `page`.
+#[allow(dead_code)] // TODO(seam): W2B anchors to `anchor.popover()` and opens `page`; W2A callers.
+pub fn toggle_at(anchor: &crate::anchor::BarAnchor, page: aether_types::CcPage) {
+    let _ = (anchor, page);
+    toggle(false);
+}
+
 /// Repaints after a data change (no-op while closed).
 pub fn refresh() {
     data_changed();
@@ -930,7 +937,7 @@ mod tests {
     }
 
     fn texts(c: &Canvas<CcAction>) -> Vec<String> {
-        c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.clone()) } else { None }).collect()
+        c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.to_string()) } else { None }).collect()
     }
 
     fn has(c: &Canvas<CcAction>, a: &CcAction) -> bool {
@@ -1072,7 +1079,7 @@ mod tests {
         let ui = CcUi::default();
         let (c, _) = build(&CcView { cc: &cc, mixer: &AudioMixerSnapshot::default(), snap: &snap, ui: &ui, power: PowerCaps::default() }, &tokens(), None);
         let color = |want: &str| c.cmds.iter().find_map(|k| match k {
-            Cmd::Text { text, color, .. } if text == want => Some(*color),
+            Cmd::Text { text, color, .. } if &**text == want => Some(*color),
             _ => None,
         });
         assert_eq!(color("CPU 40%"), Some(c.pal.muted));

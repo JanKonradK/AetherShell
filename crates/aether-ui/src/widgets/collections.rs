@@ -545,11 +545,11 @@ mod tests {
         let x = row.text_x(&c.tokens, rect);
         assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Line { a, color, width, .. }
             if a.0 == x && *color == alpha(border, 0x80) && *width == 1.0)), "inset hairline");
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, color, .. } if text == "48 kHz" && *color == muted)));
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, color, .. } if &**text == "48 kHz" && *color == muted)));
         let mut c = canvas::<u32>(None);
         two.draw(&mut c, Rect { h: 54.0, ..rect }, ListRowStyle::default(), None);
         assert!(c.hits.is_empty());
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, role: FontRole::Small, .. } if text == "Speakers")));
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Text { text, role: FontRole::Small, .. } if &**text == "Speakers")));
         assert!(!c.cmds.iter().any(|k| matches!(k, Cmd::Line { .. } | Cmd::FillRect { .. })), "resting row draws no chrome");
         assert_no_circles(&c.cmds);
     }

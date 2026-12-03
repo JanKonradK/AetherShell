@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use aether_types::{OsChange, PresetId, PresetPlan, TaskbarMode};
+use aether_types::{MonitorTarget, OsChange, PresetId, PresetPlan, TaskbarMode};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
@@ -109,6 +109,8 @@ fn apply_change(change: OsChange) -> Result<(), String> {
         }
         // Read live from config by their owners.
         OsChange::WinNButton(_) | OsChange::ClipboardDiskCache(_) => {}
+        // TODO(seam): W1C syncs chords/OSD/icons/multi-monitor bars; Full Shell is not offered yet.
+        OsChange::ShellChords(_) | OsChange::ReplaceOsd(_) | OsChange::HideDesktopIcons(_) | OsChange::BarAllMonitors(_) => {}
     }
     Ok(())
 }
@@ -136,6 +138,20 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
         OsChange::HotCorners(v) => cfg.hot_corners.enabled = v,
         OsChange::WinNButton(v) => cfg.desktop.win_n_button = v,
         OsChange::ClipboardDiskCache(v) => cfg.media.clipboard_disk_cache = v,
+        OsChange::ShellChords(v) => cfg.desktop.shell_chords = v,
+        OsChange::ReplaceOsd(v) => cfg.desktop.replace_osd = v,
+        OsChange::HideDesktopIcons(v) => cfg.desktop.hide_desktop_icons = v,
+        // Same monitor memory as `OsSurfaceState::apply_to` (T4).
+        OsChange::BarAllMonitors(true) => {
+            if cfg.monitor != MonitorTarget::All {
+                cfg.desktop.restore_monitor = Some(std::mem::replace(&mut cfg.monitor, MonitorTarget::All));
+            }
+        }
+        OsChange::BarAllMonitors(false) => {
+            if cfg.monitor == MonitorTarget::All {
+                cfg.monitor = cfg.desktop.restore_monitor.take().filter(|m| *m != MonitorTarget::All).unwrap_or_default();
+            }
+        }
     }
 }
 
@@ -227,11 +243,23 @@ mod tests {
             hot_corners_enabled: true,
             win_n_button: true,
             clipboard_disk_cache: true,
+            shell_chords: true,
+            replace_osd: true,
+            hide_desktop_icons: true,
+            bar_monitor: MonitorTarget::All,
         };
-        for change in OsSurfaceState::default().diff(&on) {
+        cfg.monitor = MonitorTarget::Secondary;
+        let off = OsSurfaceState::from_config(&cfg);
+        for change in off.diff(&on) {
             set_change(&mut cfg, change);
         }
         assert_eq!(OsSurfaceState::from_config(&cfg), on);
+        assert_eq!(cfg.desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        for change in on.diff(&off) {
+            set_change(&mut cfg, change);
+        }
+        assert_eq!(OsSurfaceState::from_config(&cfg), off);
+        assert_eq!(cfg.desktop.restore_monitor, None);
     }
 
     #[test]

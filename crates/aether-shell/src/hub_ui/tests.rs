@@ -331,7 +331,7 @@ fn texts(c: &C) -> Vec<String> {
     c.cmds
         .iter()
         .filter_map(|c| match c {
-            Cmd::Text { text, .. } => Some(text.clone()),
+            Cmd::Text { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect()
@@ -1083,7 +1083,7 @@ fn bar_texts(c: &crate::scene::Canvas<crate::bar_ui::HitAction>) -> Vec<String> 
     c.cmds
         .iter()
         .filter_map(|c| match c {
-            Cmd::Text { text, .. } => Some(text.clone()),
+            Cmd::Text { text, .. } => Some(text.to_string()),
             _ => None,
         })
         .collect()

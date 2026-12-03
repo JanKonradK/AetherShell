@@ -132,7 +132,7 @@ pub enum Cmd {
     },
     Text {
         rect: Rect,
-        text: String,
+        text: Arc<str>,
         role: FontRole,
         color: u32,
         align: Align,
@@ -359,7 +359,7 @@ impl<A> Canvas<A> {
     pub fn text(
         &mut self,
         rect: Rect,
-        text: impl Into<String>,
+        text: impl Into<Arc<str>>,
         role: FontRole,
         color: u32,
         align: Align,

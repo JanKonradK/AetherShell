@@ -655,7 +655,7 @@ mod tests {
         c.cmds
             .iter()
             .filter_map(|cmd| match cmd {
-                Cmd::Text { text, .. } => Some(text.clone()),
+                Cmd::Text { text, .. } => Some(text.to_string()),
                 _ => None,
             })
             .collect()
@@ -663,7 +663,7 @@ mod tests {
 
     fn text_cmd(c: &C, want: &str) -> Option<(Font, u32)> {
         c.cmds.iter().find_map(|cmd| match cmd {
-            Cmd::Text { text, font, color, .. } if text == want => Some((*font, *color)),
+            Cmd::Text { text, font, color, .. } if &**text == want => Some((*font, *color)),
             _ => None,
         })
     }
@@ -832,7 +832,7 @@ mod tests {
                 .cmds
                 .iter()
                 .filter_map(|c| match c {
-                    Cmd::Text { text, color, .. } if *color == pal.warn => Some(text.clone()),
+                    Cmd::Text { text, color, .. } if *color == pal.warn => Some(text.to_string()),
                     _ => None,
                 })
                 .collect::<Vec<_>>()

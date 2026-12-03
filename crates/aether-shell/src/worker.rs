@@ -1485,6 +1485,18 @@ fn run_control(v: &mut V5, s: &Arc<Shared>, cmd: ControlCommand) -> Option<Outco
             crate::app::open_target(uri.to_string());
             Ok(())
         }
+        // TODO(seam): W2B wires these to the W1B backends; nothing sends them yet.
+        ControlCommand::WifiScan
+        | ControlCommand::WifiConnect { .. }
+        | ControlCommand::WifiDisconnect
+        | ControlCommand::WifiForget(_)
+        | ControlCommand::BtConnect(_)
+        | ControlCommand::BtDisconnect(_)
+        | ControlCommand::SetDefaultInput(_)
+        | ControlCommand::InputVolume(_)
+        | ControlCommand::InputMute(_)
+        | ControlCommand::SetPowerPlan(_)
+        | ControlCommand::SetPowerMode(_) => Err("Not available yet".to_string()),
     };
     result.err().map(|e| Outcome { result: Err(e), loud: false })
 }

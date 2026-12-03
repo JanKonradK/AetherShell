@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(note_burst(&mut q, t0 + Duration::from_millis(1800)), 3);
         assert_eq!(note_burst(&mut q, t0 + Duration::from_millis(4500)), 1, "old captures age out");
         let c = build_capture_card_scene(&tokens(), &card(None), 3, None, None);
-        assert!(c.cmds.iter().any(|x| matches!(x, Cmd::Text { text, .. } if text == "3 new screenshots")));
+        assert!(c.cmds.iter().any(|x| matches!(x, Cmd::Text { text, .. } if &**text == "3 new screenshots")));
     }
 
     #[test]

@@ -741,7 +741,7 @@ mod tests {
         assert!(c
             .cmds
             .iter()
-            .any(|cmd| matches!(cmd, Cmd::Text { text, align: Align::Right, .. } if text == "Ctrl+O")));
+            .any(|cmd| matches!(cmd, Cmd::Text { text, align: Align::Right, .. } if &**text == "Ctrl+O")));
         assert!(c
             .cmds
             .iter()
@@ -758,7 +758,7 @@ mod tests {
         let c = build_menu_scene(&t, &m, Some((20.0, 12.0)));
         assert_eq!(c.hits.len(), 1);
         assert!(c.cmds.iter().any(
-            |x| matches!(x, Cmd::Text { text, color, .. } if text == "Firefox" && *color == t.palette.muted)
+            |x| matches!(x, Cmd::Text { text, color, .. } if &**text == "Firefox" && *color == t.palette.muted)
         ));
         m.move_next();
         assert_eq!(m.selected, Some(1));

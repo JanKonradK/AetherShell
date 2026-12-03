@@ -1580,6 +1580,12 @@ pub fn toggle() {
     toggle_mode(LauncherMode::Spotlight);
 }
 
+/// v5.1 seam (Win+W): the open-windows picker sharing the dock MRU.
+#[allow(dead_code)] // TODO(seam): W2C picker; W2A dispatches `ShellChord::WindowPicker`.
+pub fn open_windows_picker() {
+    open_mode(LauncherMode::Spotlight);
+}
+
 fn take_focus(hwnd: HWND) {
     // SAFETY: own visible window.
     unsafe {
@@ -3595,7 +3601,7 @@ mod tests {
         c.cmds
             .iter()
             .filter_map(|cmd| match cmd {
-                Cmd::Text { text, .. } => Some(text.as_str()),
+                Cmd::Text { text, .. } => Some(&**text),
                 _ => None,
             })
             .collect()
@@ -3603,7 +3609,7 @@ mod tests {
 
     fn text_cmd<'a>(c: &'a Canvas<LaunchHit>, want: &str) -> (Rect, Font, u32) {
         let found = c.cmds.iter().find_map(|cmd: &'a Cmd| match cmd {
-            Cmd::Text { text, rect, font, color, .. } if text == want => Some((*rect, *font, *color)),
+            Cmd::Text { text, rect, font, color, .. } if &**text == want => Some((*rect, *font, *color)),
             _ => None,
         });
         found.unwrap_or_else(|| panic!("no text {want:?}"))
