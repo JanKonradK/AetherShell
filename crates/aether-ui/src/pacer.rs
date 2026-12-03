@@ -45,6 +45,23 @@ pub enum RateCap {
     Max(u16),
 }
 
+impl RateCap {
+    /// Cap for clients that redraw their whole surface every frame (bar, settings, launcher when a
+    /// frame is not transform-only): 120 Hz. Transform-only reveals and small dirty frames keep
+    /// [`RateCap::Monitor`].
+    pub const FULL_REDRAW: RateCap = RateCap::Max(120);
+    /// Dirty frames up to this many physical pixels may run at the monitor rate.
+    pub const SMALL_DIRTY_PX: i64 = 64_000;
+
+    /// The cap for a frame that redraws `dirty_px` physical pixels (`None` = transform only).
+    pub fn for_frame(dirty_px: Option<i64>) -> RateCap {
+        match dirty_px {
+            Some(px) if px > Self::SMALL_DIRTY_PX => Self::FULL_REDRAW,
+            _ => RateCap::Monitor,
+        }
+    }
+}
+
 /// One paced frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameInfo {
@@ -728,6 +745,17 @@ mod tests {
         assert_eq!(effective_hz(144.0, 1.0, RateCap::Monitor, 100), 144.0, "GDI 'default' rate ignored");
         assert_eq!(effective_hz(f32::NAN, 0.0, RateCap::Max(0), 0), 1.0);
         assert_eq!(effective_hz(0.0, 0.0, RateCap::Monitor, 0), 60.0);
+    }
+
+    #[test]
+    fn full_redraw_cap_is_120_hz_on_every_display() {
+        for (display, want) in [(60.0, 60.0), (120.0, 120.0), (144.0, 120.0), (165.0, 120.0), (240.0, 120.0), (360.0, 120.0)] {
+            assert_eq!(effective_hz(display, display, RateCap::FULL_REDRAW, 3840 * 64), want, "{display} Hz");
+        }
+        assert_eq!(effective_hz(240.0, 240.0, RateCap::FULL_REDRAW, 3840 * 2160), 120.0, "composes with the big-surface cap");
+        assert_eq!(RateCap::for_frame(None), RateCap::Monitor);
+        assert_eq!(RateCap::for_frame(Some(20_000)), RateCap::Monitor);
+        assert_eq!(RateCap::for_frame(Some(1_000_000)), RateCap::FULL_REDRAW);
     }
 
     #[test]

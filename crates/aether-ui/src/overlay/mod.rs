@@ -9,6 +9,7 @@
 
 pub mod capture_card;
 pub mod menu;
+pub mod osd;
 pub mod popover;
 pub mod toast;
 pub mod tooltip;
@@ -17,6 +18,7 @@ pub use capture_card::{
     build_capture_card_scene, place_card, Anchor, CardAction, CaptureCard, CaptureCardHost, CaptureKind, CardHit,
 };
 pub use menu::{build_menu_scene, place_popup, ContextMenuHost, MenuEntry, MenuOutcome, MenuState};
+pub use osd::{place_osd, OsdHost, OsdMsg};
 pub use popover::{place_popover, PopoverHost};
 pub use toast::{
     build_toast_scene, enum_monitors, monitor_index_at, pick_toast_monitor, MonitorRect, ToastHit, ToastHost,
@@ -26,6 +28,7 @@ pub use tooltip::{build_tooltip_scene, place_tooltip, TipSide, TooltipHost, Tool
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::Duration;
 
 use aether_types::{DesignTokens, ThemePalette};
@@ -51,6 +54,26 @@ pub(crate) const POPUP_MS: u64 = 120;
 
 /// Defined by Win32 in `Win32_UI_Controls`, a feature this crate does not enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// One-shot wake timer of an overlay window ([`OverlayWindow::wake_after`]).
+const WAKE_TIMER_ID: usize = 0xAE71;
+
+thread_local! {
+    static THREAD_GFX: RefCell<Option<Rc<Gfx>>> = const { RefCell::new(None) };
+}
+
+/// The calling UI thread's shared [`Gfx`]: every popover / overlay host on one thread uses the
+/// same D2D + DirectWrite factories and format / layout / squircle caches, so opening a popover
+/// never pays a cold start. Created on first use.
+pub fn thread_gfx() -> Result<Rc<Gfx>> {
+    THREAD_GFX.with(|slot| {
+        if let Some(g) = slot.borrow().as_ref() {
+            return Ok(g.clone());
+        }
+        let g = Rc::new(Gfx::new()?);
+        *slot.borrow_mut() = Some(g.clone());
+        Ok(g)
+    })
+}
 
 /// Raw input captured by an overlay window; coordinates are client physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,6 +383,26 @@ impl OverlayWindow {
         }
     }
 
+    /// Queues one [`OverlayEvent::Frame`] after `ms` without a pacer subscription (a 0 Hz wait,
+    /// e.g. an auto-hide deadline). Replaces a pending wake.
+    pub(crate) fn wake_after(&self, ms: u32) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: timer on our own window; WM_TIMER is handled by `overlay_wndproc`.
+            unsafe {
+                SetTimer(Some(hwnd), WAKE_TIMER_ID, ms.max(1), None);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_wake(&self) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: our own window's timer; a missing timer only fails.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), WAKE_TIMER_ID);
+            }
+        }
+    }
+
     /// Seconds covered by the latest paced frame (for hosts stepping motion on [`OverlayEvent::Frame`]).
     pub(crate) fn frame_dt(&self) -> f32 {
         self.shared.last_dt.get()
@@ -503,6 +546,7 @@ impl OverlayWindow {
     pub(crate) fn hide(&self) {
         self.cancel_transit();
         self.stop_frames();
+        self.cancel_wake();
         if let Some(hwnd) = self.hwnd() {
             // SAFETY: `hwnd` is owned by `self`.
             unsafe {
@@ -604,6 +648,12 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     shared.push(OverlayEvent::Frame);
                 }
                 shared.sync_frames(hwnd);
+                return LRESULT(0);
+            }
+            WM_TIMER if wp.0 == WAKE_TIMER_ID => {
+                let _ = KillTimer(Some(hwnd), WAKE_TIMER_ID);
+                shared.last_dt.set(0.0);
+                shared.push(OverlayEvent::Frame);
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => shared.push(OverlayEvent::MouseLeave),
@@ -738,15 +788,8 @@ pub(crate) mod test_util {
     pub fn assert_circle_free(cmds: &[Cmd]) {
         crate::scene::assert_transforms_balanced(cmds);
         for c in cmds {
-            if let Cmd::FillRect { rect, radius, .. }
-            | Cmd::StrokeRect { rect, radius, .. }
-            | Cmd::GradRect { rect, radius, .. }
-            | Cmd::BitmapRounded { rect, radius, .. } = c
-            {
-                assert!(
-                    *radius <= rect.w.min(rect.h) * 0.4 + 0.01,
-                    "circular primitive: {c:?}"
-                );
+            if let Some((rect, radius)) = c.rounded_shape() {
+                assert!(radius <= 0.4 * rect.w.min(rect.h).max(0.0) + 1e-3, "circular: {c:?}");
             }
         }
     }

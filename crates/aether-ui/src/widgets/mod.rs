@@ -251,12 +251,8 @@ pub(crate) mod test_util {
     pub fn assert_no_circles(cmds: &[Cmd]) {
         crate::scene::assert_transforms_balanced(cmds);
         for cmd in cmds {
-            if let Cmd::FillRect { rect, radius, .. }
-            | Cmd::StrokeRect { rect, radius, .. }
-            | Cmd::GradRect { rect, radius, .. }
-            | Cmd::BitmapRounded { rect, radius, .. } = cmd
-            {
-                assert!(*radius <= 0.4 * rect.w.min(rect.h).max(0.0) + 1e-3, "circular: {cmd:?}");
+            if let Some((rect, radius)) = cmd.rounded_shape() {
+                assert!(radius <= 0.4 * rect.w.min(rect.h).max(0.0) + 1e-3, "circular: {cmd:?}");
             }
         }
     }

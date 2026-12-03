@@ -20,6 +20,11 @@ pub const MAX_DT: f32 = 0.05;
 const SETTLE_X: f32 = 0.002;
 /// Velocity tolerance at which a spring lands exactly on its target.
 const SETTLE_V: f32 = 0.02;
+/// Positional tolerance of springs measured in DIPs (selection pills, scrolling, slots): the final
+/// snap is at most 0.1 device px at 200%.
+pub const PX_EPS: f32 = 0.05;
+/// Velocity tolerance of DIP springs, in DIP/s.
+pub const PX_V_EPS: f32 = 2.0;
 
 pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -102,6 +107,10 @@ pub struct Spring {
     pub target: f32,
     pub omega: f32,
     pub zeta: f32,
+    /// Distance from the target at which the spring lands exactly on it (in its own unit).
+    pub eps: f32,
+    /// Speed below which the spring may land (units per second).
+    pub v_eps: f32,
 }
 
 impl Default for Spring {
@@ -112,7 +121,24 @@ impl Default for Spring {
 
 impl Spring {
     pub fn new(value: f32, omega: f32, zeta: f32) -> Self {
-        Self { x: value, v: 0.0, target: value, omega, zeta }
+        Self { x: value, v: 0.0, target: value, omega, zeta, eps: SETTLE_X, v_eps: SETTLE_V }
+    }
+
+    /// Unit-aware settle tolerances: springs moving DIPs use [`PX_EPS`] / [`PX_V_EPS`] instead of
+    /// the unit-range defaults, which would spend ~25 % of a glide on invisible tail frames.
+    pub fn with_eps(mut self, eps: f32, v_eps: f32) -> Self {
+        if eps.is_finite() && eps > 0.0 {
+            self.eps = eps;
+        }
+        if v_eps.is_finite() && v_eps > 0.0 {
+            self.v_eps = v_eps;
+        }
+        self
+    }
+
+    /// [`Self::with_eps`] with the DIP tolerances.
+    pub fn px(self) -> Self {
+        self.with_eps(PX_EPS, PX_V_EPS)
     }
 
     /// Liquid Tourbillon morph curve (gentle underdamped settle, ω=22, ζ=0.82).
@@ -153,7 +179,7 @@ impl Spring {
     }
 
     pub fn settled(&self) -> bool {
-        (self.target - self.x).abs() < SETTLE_X && self.v.abs() < SETTLE_V
+        (self.target - self.x).abs() < self.eps && self.v.abs() < self.v_eps
     }
 
     /// Advances by `dt` seconds analytically; returns whether still moving.
@@ -486,6 +512,12 @@ pub const FADE_THROUGH_RISE_DIP: f32 = 6.0;
 const FADE_OUT_SHARE: f32 = 0.35;
 /// `|wheel delta|` of one mouse-wheel notch; smaller deltas come from precision touchpads.
 pub const WHEEL_DELTA: i32 = 120;
+/// Touchpad inertia decay rate (1/s).
+pub const FLING_DECAY: f32 = 6.0;
+/// Inertia below this speed (DIP/s) stops.
+const FLING_MIN_V: f32 = 5.0;
+/// Largest rubber-band overscroll, in DIPs.
+pub const OVERSCROLL_MAX_DIP: f32 = 24.0;
 
 impl Spring {
     /// Spring described like a design tool: `response` = seconds per undamped period, `damping` =
@@ -620,7 +652,7 @@ pub struct SelectionPill {
 
 impl Default for SelectionPill {
     fn default() -> Self {
-        let s = preset::GLIDE.spring(0.0);
+        let s = preset::GLIDE.spring(0.0).px();
         Self { x: s, y: s, w: s, h: s, placed: false, animate: true }
     }
 }
@@ -688,11 +720,21 @@ pub struct SmoothScroll {
     spring: Spring,
     max: f32,
     animate: bool,
+    /// Touchpad inertia velocity (DIP/s, positive = towards `max`).
+    inertia: f32,
+    /// Rubber-band displacement past an edge (DIPs, clamped to [`OVERSCROLL_MAX_DIP`]).
+    over: Spring,
 }
 
 impl Default for SmoothScroll {
     fn default() -> Self {
-        Self { spring: preset_v5::SCROLL.spring(0.0), max: 0.0, animate: true }
+        Self {
+            spring: preset_v5::SCROLL.spring(0.0).px(),
+            max: 0.0,
+            animate: true,
+            inertia: 0.0,
+            over: preset::GLIDE.spring(0.0).px(),
+        }
     }
 }
 
@@ -719,6 +761,7 @@ impl SmoothScroll {
         if !delta.is_finite() {
             return;
         }
+        self.inertia = 0.0;
         let t = (self.spring.target + delta).clamp(0.0, self.max);
         self.spring.retune(preset_v5::SCROLL);
         self.spring.go(t, self.animate);
@@ -728,6 +771,7 @@ impl SmoothScroll {
         if !offset.is_finite() {
             return;
         }
+        self.inertia = 0.0;
         self.spring.retune(preset_v5::SCROLL);
         self.spring.go(offset.clamp(0.0, self.max), self.animate);
     }
@@ -735,7 +779,30 @@ impl SmoothScroll {
     /// Jumps to `offset` (clamped) without gliding.
     pub fn jump_to(&mut self, offset: f32) {
         let o = if offset.is_finite() { offset.clamp(0.0, self.max) } else { 0.0 };
+        self.inertia = 0.0;
         self.spring.snap(o);
+    }
+
+    /// Lifts the finger off a precision touchpad at `v` DIP/s (positive = towards `max`): the list
+    /// keeps moving with exponential decay ([`FLING_DECAY`]/s); running into an edge turns the
+    /// remaining speed into a rubber band of at most [`OVERSCROLL_MAX_DIP`] that glides back.
+    pub fn fling(&mut self, v_dip_s: f32) {
+        if !v_dip_s.is_finite() || v_dip_s.abs() < FLING_MIN_V {
+            return;
+        }
+        if !self.animate {
+            let at = self.offset() + v_dip_s / FLING_DECAY;
+            return self.jump_to(at);
+        }
+        let at = self.offset();
+        self.spring.snap(at);
+        self.inertia = v_dip_s;
+    }
+
+    /// Rubber-band displacement in DIPs (negative past the top, positive past `max`); content
+    /// moves by it visually only, layout never changes.
+    pub fn overscroll(&self) -> f32 {
+        self.over.value().clamp(-OVERSCROLL_MAX_DIP, OVERSCROLL_MAX_DIP)
     }
 
     /// `WM_MOUSEWHEEL` delta (`+120` = one notch up). Whole notches glide `notch_px` each;
@@ -773,7 +840,36 @@ impl SmoothScroll {
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        self.spring.advance(dt, self.animate)
+        if !self.animate {
+            self.inertia = 0.0;
+            self.over.snap(0.0);
+            return self.spring.advance(dt, false);
+        }
+        let dt = if dt.is_finite() { dt.clamp(0.0, MAX_DT) } else { 0.0 };
+        if self.inertia != 0.0 && dt > 0.0 {
+            // Exact integral of v·e^(-k·t) over the step.
+            let decay = (-FLING_DECAY * dt).exp();
+            let next = self.spring.x + self.inertia * (1.0 - decay) / FLING_DECAY;
+            let v = self.inertia * decay;
+            let clamped = next.clamp(0.0, self.max);
+            self.spring.snap(clamped);
+            if next != clamped {
+                // Hit an edge: the remaining speed stretches the band, which glides back.
+                self.over.impulse(v);
+                self.inertia = 0.0;
+            } else {
+                self.inertia = if v.abs() < FLING_MIN_V { 0.0 } else { v };
+            }
+        }
+        let over = self.over.step(dt);
+        // The band never stretches past its limit: stop outward motion there.
+        if self.over.x > OVERSCROLL_MAX_DIP {
+            (self.over.x, self.over.v) = (OVERSCROLL_MAX_DIP, self.over.v.min(0.0));
+        } else if self.over.x < -OVERSCROLL_MAX_DIP {
+            (self.over.x, self.over.v) = (-OVERSCROLL_MAX_DIP, self.over.v.max(0.0));
+        }
+        let glide = self.spring.advance(dt, true);
+        glide | over | (self.inertia != 0.0)
     }
 
     pub fn offset(&self) -> f32 {
@@ -785,7 +881,7 @@ impl SmoothScroll {
     }
 
     pub fn is_moving(&self) -> bool {
-        !self.spring.settled()
+        !self.spring.settled() || self.inertia != 0.0 || !self.over.settled()
     }
 }
 
@@ -924,7 +1020,7 @@ impl<K: Copy + Eq + Hash> SlotSprings<K> {
         let animate = self.animate;
         match self.slots.iter_mut().find(|(key, _)| *key == k) {
             Some((_, s)) => s.go(pos, animate),
-            None => self.slots.push((k, preset::GLIDE.spring(pos))),
+            None => self.slots.push((k, preset::GLIDE.spring(pos).px())),
         }
     }
 
@@ -932,7 +1028,7 @@ impl<K: Copy + Eq + Hash> SlotSprings<K> {
     pub fn snap(&mut self, k: K, pos: f32) {
         match self.slots.iter_mut().find(|(key, _)| *key == k) {
             Some((_, s)) => s.snap(pos),
-            None => self.slots.push((k, preset::GLIDE.spring(pos))),
+            None => self.slots.push((k, preset::GLIDE.spring(pos).px())),
         }
     }
 
@@ -966,6 +1062,438 @@ impl<K: Copy + Eq + Hash> SlotSprings<K> {
 
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+}
+
+// ---- v5.1 motion primitives -----------------------------------------------------------------
+
+/// Pointer-tracking curve of [`ValueSpring`]: critically damped and quick (ω≈40).
+pub const VALUE_TRACK: Preset = Preset::new(40.0, 1.0);
+/// Smallest press scale [`PressFeedback`] applies (fills and icons only, never text).
+pub const PRESS_MIN_SCALE: f32 = 0.96;
+/// Per-index delay of a [`Stagger`] and the index after which it stops growing.
+pub const STAGGER_STEP_SECS: f32 = 0.018;
+pub const STAGGER_MAX_INDEX: usize = 6;
+/// Reveal time of one staggered item, and its rise in DIPs.
+pub const STAGGER_ITEM_SECS: f32 = 0.18;
+pub const STAGGER_RISE_DIP: f32 = 4.0;
+
+/// One shared hover backdrop gliding between hit rects (`GLIDE`) with its own alpha (`HOVER`):
+/// fades in where hover starts, glides from item to item, fades out in place on leave. Retarget
+/// only on a hit-key change ([`Self::retarget`] ignores repeats), so `WM_MOUSEMOVE` floods never
+/// restart motion. While [`Self::live`], draw it with `Canvas::fill_live`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoverBackdrop<K: Copy + Eq = u32> {
+    pill: SelectionPill,
+    alpha: Spring,
+    key: Option<K>,
+    animate: bool,
+}
+
+impl<K: Copy + Eq> Default for HoverBackdrop<K> {
+    fn default() -> Self {
+        Self { pill: SelectionPill::default(), alpha: preset::HOVER.spring(0.0), key: None, animate: true }
+    }
+}
+
+impl<K: Copy + Eq> HoverBackdrop<K> {
+    /// Hover moved to `key` at `rect` (`None` = left). Returns whether anything was retargeted.
+    pub fn retarget(&mut self, key: Option<K>, rect: Option<crate::scene::Rect>) -> bool {
+        if key == self.key {
+            return false;
+        }
+        self.key = key;
+        match (key, rect) {
+            (Some(_), Some(r)) => {
+                if self.alpha.value() <= 0.01 && self.alpha.target <= 0.0 {
+                    // Appearing: start where the pointer is instead of gliding in from the last spot.
+                    self.pill.snap(r);
+                } else {
+                    self.pill.to(r);
+                }
+                self.alpha.go(1.0, self.animate);
+            }
+            _ => {
+                self.key = None;
+                self.alpha.go(0.0, self.animate);
+            }
+        }
+        true
+    }
+
+    /// The hovered item moved (layout change) without a key change: follow it.
+    pub fn follow(&mut self, rect: crate::scene::Rect) {
+        if self.key.is_some() {
+            self.pill.to(rect);
+        }
+    }
+
+    pub fn set_animate(&mut self, on: bool) {
+        self.animate = on;
+        self.pill.set_animate(on);
+        if !on {
+            self.alpha.advance(0.0, false);
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let a = self.pill.step(dt);
+        self.alpha.advance(dt, self.animate) | a
+    }
+
+    /// Current rect, `None` while fully faded out.
+    pub fn rect(&self) -> Option<crate::scene::Rect> {
+        self.pill.rect().filter(|_| self.alpha() > 0.0)
+    }
+
+    pub fn alpha(&self) -> f32 {
+        self.alpha.value().clamp(0.0, 1.0)
+    }
+
+    pub fn key(&self) -> Option<K> {
+        self.key
+    }
+
+    /// The rect's size is animating (draw with live geometry).
+    pub fn live(&self) -> bool {
+        self.pill.is_moving()
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.pill.is_moving() || !self.alpha.settled()
+    }
+}
+
+/// Per-key press feedback: a `PRESS` spring per pressed key driving a fill tint `0..=1` and a
+/// scale of at least [`PRESS_MIN_SCALE`] for fills and icons (never text). Released keys are
+/// dropped once they settle, so the set never grows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PressFeedback<K: Copy + Eq> {
+    tracks: Vec<(K, Spring)>,
+    animate: bool,
+}
+
+impl<K: Copy + Eq> Default for PressFeedback<K> {
+    fn default() -> Self {
+        Self { tracks: Vec::new(), animate: true }
+    }
+}
+
+impl<K: Copy + Eq> PressFeedback<K> {
+    fn find(&mut self, k: K) -> Option<&mut Spring> {
+        self.tracks.iter_mut().find(|(key, _)| *key == k).map(|(_, s)| s)
+    }
+
+    pub fn press(&mut self, k: K) {
+        let animate = self.animate;
+        match self.find(k) {
+            Some(s) => s.go(1.0, animate),
+            None => {
+                let mut s = preset::PRESS.spring(0.0);
+                s.go(1.0, animate);
+                self.tracks.push((k, s));
+            }
+        }
+    }
+
+    pub fn release(&mut self, k: K) {
+        let animate = self.animate;
+        if let Some(s) = self.find(k) {
+            s.go(0.0, animate);
+        }
+    }
+
+    pub fn release_all(&mut self) {
+        let animate = self.animate;
+        for (_, s) in &mut self.tracks {
+            s.go(0.0, animate);
+        }
+    }
+
+    pub fn set_animate(&mut self, on: bool) {
+        self.animate = on;
+        if !on {
+            self.step(0.0);
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let animate = self.animate;
+        let moving = self.tracks.iter_mut().fold(false, |m, (_, s)| s.advance(dt, animate) | m);
+        self.tracks.retain(|(_, s)| !(s.target == 0.0 && s.settled()));
+        moving
+    }
+
+    /// Fill tint `0..=1` of `k`.
+    pub fn tint(&self, k: K) -> f32 {
+        self.tracks.iter().find(|(key, _)| *key == k).map_or(0.0, |(_, s)| s.value().clamp(0.0, 1.0))
+    }
+
+    /// Scale of `k`'s fill / icon, in `[PRESS_MIN_SCALE, 1]`.
+    pub fn scale(&self, k: K) -> f32 {
+        1.0 - (1.0 - PRESS_MIN_SCALE) * self.tint(k)
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.tracks.iter().any(|(_, s)| !s.settled())
+    }
+
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+}
+
+/// Drawn value of a slider: follows the pointer quickly ([`VALUE_TRACK`]) while dragged and
+/// glides (`GLIDE`) to external changes (worker updates, wheel). The value written to the system
+/// stays immediate; only the drawn fill springs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ValueSpring {
+    spring: Spring,
+    tracking: bool,
+    animate: bool,
+}
+
+impl ValueSpring {
+    pub fn new(value: f32) -> Self {
+        Self { spring: preset::GLIDE.spring(value), tracking: false, animate: true }
+    }
+
+    /// Custom settle tolerances (e.g. [`PX_EPS`] for DIP values).
+    pub fn with_eps(mut self, eps: f32, v_eps: f32) -> Self {
+        self.spring = self.spring.with_eps(eps, v_eps);
+        self
+    }
+
+    /// A change from outside (ignored while the pointer drags, so they never fight).
+    pub fn set_external(&mut self, v: f32) {
+        if self.tracking || !v.is_finite() {
+            return;
+        }
+        self.spring.retune(preset::GLIDE);
+        self.spring.go(v, self.animate);
+    }
+
+    /// Pointer drag at `v`.
+    pub fn track(&mut self, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
+        self.tracking = true;
+        self.spring.retune(VALUE_TRACK);
+        self.spring.go(v, self.animate);
+    }
+
+    /// Pointer released.
+    pub fn end_track(&mut self) {
+        self.tracking = false;
+    }
+
+    pub fn snap(&mut self, v: f32) {
+        if v.is_finite() {
+            self.spring.snap(v);
+        }
+    }
+
+    pub fn set_animate(&mut self, on: bool) {
+        self.animate = on;
+        if !on {
+            self.step(0.0);
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.spring.advance(dt, self.animate)
+    }
+
+    /// Value to draw.
+    pub fn drawn(&self) -> f32 {
+        self.spring.value()
+    }
+
+    pub fn target(&self) -> f32 {
+        self.spring.target
+    }
+
+    pub fn is_tracking(&self) -> bool {
+        self.tracking
+    }
+
+    pub fn is_moving(&self) -> bool {
+        !self.spring.settled()
+    }
+}
+
+/// Reusable content replacement: a snapshot of the outgoing commands fades out, then the new
+/// content fades in rising [`FADE_THROUGH_RISE_DIP`] ([`FadeThrough`] timing). Heights snap at the
+/// midpoint ([`Self::past_midpoint`]); nothing scales.
+#[derive(Debug, Clone, Default)]
+pub struct ContentSwap {
+    fade: FadeThrough,
+    old: Vec<crate::scene::Cmd>,
+}
+
+impl ContentSwap {
+    /// Starts a swap away from `old` (the previous frame's content commands).
+    pub fn begin(&mut self, old: Vec<crate::scene::Cmd>) {
+        self.fade.start();
+        self.old = if self.fade.is_moving() { old } else { Vec::new() };
+    }
+
+    pub fn set_animate(&mut self, on: bool) {
+        self.fade.set_animate(on);
+        if !on {
+            self.old = Vec::new();
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let moving = self.fade.step(dt);
+        if !moving {
+            self.old = Vec::new();
+        }
+        moving
+    }
+
+    pub fn alpha_old(&self) -> f32 {
+        self.fade.out_alpha()
+    }
+
+    pub fn alpha_new(&self) -> f32 {
+        self.fade.in_alpha()
+    }
+
+    /// Downward offset of the new content in DIPs (`6 -> 0`).
+    pub fn rise(&self) -> f32 {
+        self.fade.in_offset()
+    }
+
+    /// The old content is gone: container heights may snap to the new content now.
+    pub fn past_midpoint(&self) -> bool {
+        self.alpha_old() <= 0.0
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.fade.is_moving()
+    }
+
+    /// Draws the swap into `c`: the faded snapshot, then `new` faded and risen inside `area`.
+    pub fn draw<A, R>(&self, c: &mut crate::scene::Canvas<A>, area: crate::scene::Rect, new: impl FnOnce(&mut crate::scene::Canvas<A>) -> R) -> R {
+        if !self.is_moving() {
+            return new(c);
+        }
+        let a = self.alpha_old();
+        if a > 0.0 && !self.old.is_empty() {
+            let mut old = self.old.clone();
+            crate::scene::fade(&mut old, a);
+            c.cmds.extend(old);
+        }
+        let (alpha, rise) = (self.alpha_new(), self.rise());
+        c.with_opacity(alpha, |c| c.with_transform(area, 1.0, (0.0, rise), new))
+    }
+}
+
+/// Open stagger: item `i` starts `min(i, 6) × 18 ms` late and fades in rising 4 DIP. Alpha and
+/// position only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stagger {
+    elapsed: f32,
+    animate: bool,
+}
+
+impl Default for Stagger {
+    fn default() -> Self {
+        Self { elapsed: Self::total(), animate: true }
+    }
+}
+
+impl Stagger {
+    fn total() -> f32 {
+        STAGGER_MAX_INDEX as f32 * STAGGER_STEP_SECS + STAGGER_ITEM_SECS
+    }
+
+    /// Start delay of item `i`, in seconds.
+    pub fn delay(i: usize) -> f32 {
+        i.min(STAGGER_MAX_INDEX) as f32 * STAGGER_STEP_SECS
+    }
+
+    pub fn start(&mut self) {
+        self.elapsed = if self.animate { 0.0 } else { Self::total() };
+    }
+
+    pub fn set_animate(&mut self, on: bool) {
+        self.animate = on;
+        if !on {
+            self.elapsed = Self::total();
+        }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        if !self.animate || !self.is_moving() {
+            self.elapsed = Self::total();
+            return false;
+        }
+        let dt = if dt.is_finite() { dt.clamp(0.0, MAX_DT) } else { MAX_DT };
+        self.elapsed = (self.elapsed + dt).min(Self::total());
+        self.is_moving()
+    }
+
+    fn progress(&self, i: usize) -> f32 {
+        ease_out_cubic((self.elapsed - Self::delay(i)) / STAGGER_ITEM_SECS)
+    }
+
+    /// Opacity of item `i`.
+    pub fn alpha(&self, i: usize) -> f32 {
+        self.progress(i)
+    }
+
+    /// Downward offset of item `i` in DIPs (`4 -> 0`).
+    pub fn rise(&self, i: usize) -> f32 {
+        (1.0 - self.progress(i)) * STAGGER_RISE_DIP
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.elapsed < Self::total()
+    }
+}
+
+/// Fling velocity from the last precision-touchpad deltas (DIP/s; positive = towards `max`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FlingTracker {
+    /// `(seconds since the previous sample, delta in DIPs)`, newest last.
+    samples: [(f32, f32); 3],
+    len: usize,
+}
+
+impl FlingTracker {
+    /// Samples older than this break the gesture.
+    const GAP_SECS: f32 = 0.1;
+
+    /// A precision delta of `delta_dip` arriving `dt` seconds after the previous one.
+    pub fn push(&mut self, dt: f32, delta_dip: f32) {
+        if !(dt.is_finite() && delta_dip.is_finite()) || dt > Self::GAP_SECS {
+            self.len = 0;
+        }
+        self.samples.rotate_left(1);
+        self.samples[2] = (dt.clamp(0.001, Self::GAP_SECS), delta_dip);
+        self.len = (self.len + 1).min(3);
+    }
+
+    pub fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    /// Mean velocity of the gesture's last samples (0 without at least two).
+    pub fn velocity(&self) -> f32 {
+        if self.len < 2 {
+            return 0.0;
+        }
+        let tail = &self.samples[3 - self.len..];
+        let (t, d) = tail.iter().fold((0.0, 0.0), |(t, d), (dt, dd)| (t + dt, d + dd));
+        if t > 0.0 { d / t } else { 0.0 }
     }
 }
 
@@ -1371,5 +1899,198 @@ mod tests {
         assert_eq!(s.value(), 0.0);
         s.impulse(f32::INFINITY);
         assert!(s.settled());
+    }
+}
+
+#[cfg(test)]
+mod v51_tests {
+    use super::*;
+    use crate::scene::Rect;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn px_springs_settle_a_300_dip_glide_within_20_frames_without_a_visible_snap() {
+        // At 200% one DIP is two device pixels: the last jump must stay <= 0.25 px.
+        // `frames` counts animated frames (steps that still report motion); the next step lands.
+        let mut s = preset::GLIDE.spring(0.0).px();
+        s.set(300.0);
+        let mut frames = 0;
+        let snap;
+        loop {
+            let mut probe = s;
+            probe.eps = 0.0;
+            probe.v_eps = 0.0;
+            probe.step(DT);
+            if !s.step(DT) {
+                snap = (s.x - probe.x).abs();
+                break;
+            }
+            frames += 1;
+            assert!(frames < 120);
+        }
+        let mut unit = preset::GLIDE.spring(0.0);
+        unit.set(300.0);
+        let unit_frames = (0..240).take_while(|_| unit.step(DT)).count();
+        eprintln!("300 DIP GLIDE: {frames} animated frames (unit eps: {unit_frames}), final snap {:.3} device px @200%", snap * 2.0);
+        assert!(frames <= 20, "300 DIP glide took {frames} frames");
+        assert!(frames * 4 <= unit_frames * 3, "at least 25 % fewer tail frames than unit tolerances");
+        assert!(snap * 2.0 <= 0.25, "final snap {} device px at 200%", snap * 2.0);
+        // Unit springs keep their tight defaults.
+        let u = Spring::default();
+        assert_eq!((u.eps, u.v_eps), (0.002, 0.02));
+        assert_eq!(Spring::default().with_eps(f32::NAN, -1.0), Spring::default());
+        // The DIP primitives use the DIP tolerances.
+        let mut p = SelectionPill::default();
+        p.to(Rect::new(0.0, 0.0, 100.0, 40.0));
+        p.to(Rect::new(300.0, 0.0, 100.0, 40.0));
+        let n = (0..120).take_while(|_| p.step(DT)).count();
+        assert!(n <= 20, "pill glide {n} frames");
+        let mut sc = SmoothScroll::default();
+        sc.set_max(1000.0);
+        sc.scroll_to(300.0);
+        let n = (0..120).take_while(|_| sc.step(DT)).count();
+        let mut unit = preset_v5::SCROLL.spring(0.0);
+        unit.set(300.0);
+        let unit_n = (0..240).take_while(|_| unit.step(DT)).count();
+        assert!(n * 4 <= unit_n * 3, "scroll glide {n} frames vs {unit_n} with unit tolerances");
+    }
+
+    #[test]
+    fn hover_backdrop_fades_in_in_place_glides_and_fades_out() {
+        let mut h: HoverBackdrop<u8> = HoverBackdrop::default();
+        let (a, b) = (Rect::new(10.0, 4.0, 80.0, 28.0), Rect::new(120.0, 4.0, 60.0, 28.0));
+        assert!(h.rect().is_none() && !h.is_moving());
+        assert!(h.retarget(Some(1), Some(a)));
+        assert!(!h.retarget(Some(1), Some(a)), "repeats never retarget");
+        h.step(DT);
+        assert_eq!(h.rect(), Some(a), "appears where hover starts");
+        while h.step(DT) {}
+        assert_eq!(h.alpha(), 1.0);
+        h.retarget(Some(2), Some(b));
+        h.step(DT);
+        let mid = h.rect().unwrap();
+        assert!(mid.x > a.x && mid.x < b.x && h.live(), "glides between items");
+        while h.step(DT) {}
+        assert_eq!(h.rect(), Some(b));
+        h.retarget(None, None);
+        while h.step(DT) {}
+        assert!(h.rect().is_none() && h.key().is_none() && !h.is_moving());
+        h.set_animate(false);
+        h.retarget(Some(3), Some(a));
+        assert!(!h.step(DT) && h.alpha() == 1.0 && h.rect() == Some(a));
+    }
+
+    #[test]
+    fn press_feedback_tints_scales_at_least_096_and_forgets_released_keys() {
+        let mut p: PressFeedback<u8> = PressFeedback::default();
+        assert_eq!((p.tint(1), p.scale(1)), (0.0, 1.0));
+        p.press(1);
+        let mut min_scale = 1.0f32;
+        for _ in 0..60 {
+            p.step(DT);
+            min_scale = min_scale.min(p.scale(1));
+        }
+        assert!(min_scale >= PRESS_MIN_SCALE - 1e-6 && (p.scale(1) - PRESS_MIN_SCALE).abs() < 1e-4);
+        p.release(1);
+        while p.step(DT) {}
+        assert!(p.is_empty() && p.tint(1) == 0.0);
+        p.set_animate(false);
+        p.press(2);
+        assert_eq!((p.step(DT), p.tint(2)), (false, 1.0));
+        p.release_all();
+        p.step(DT);
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn value_spring_tracks_fast_glides_external_and_never_fights_the_pointer() {
+        let mut v = ValueSpring::new(0.2);
+        v.track(0.8);
+        let fast = (0..120).take_while(|_| v.step(DT)).count();
+        v.end_track();
+        v.set_external(0.2);
+        let glide = (0..120).take_while(|_| v.step(DT)).count();
+        assert!(fast < glide, "pointer tracking ({fast}) is quicker than an external glide ({glide})");
+        assert_eq!(v.drawn(), 0.2);
+        v.track(0.5);
+        v.set_external(0.9);
+        assert_eq!(v.target(), 0.5, "drag owns the value");
+        v.set_animate(false);
+        v.track(0.7);
+        assert_eq!((v.step(DT), v.drawn()), (false, 0.7));
+    }
+
+    #[test]
+    fn content_swap_cross_fades_a_snapshot_and_frees_it() {
+        let tokens = aether_types::DesignTokens::from_config(&aether_types::Config::default());
+        let mut c: crate::scene::Canvas<u8> = crate::scene::Canvas::new(tokens.clone(), None);
+        c.fill(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0, 0xFFFF_FFFF);
+        let mut swap = ContentSwap::default();
+        swap.begin(c.cmds.clone());
+        assert!(swap.is_moving() && !swap.past_midpoint());
+        swap.step(DT);
+        let mut out: crate::scene::Canvas<u8> = crate::scene::Canvas::new(tokens, None);
+        swap.draw(&mut out, Rect::new(0.0, 0.0, 100.0, 100.0), |c| c.fill(Rect::new(0.0, 0.0, 5.0, 5.0), 0.0, 0x0000_00FF));
+        assert!(matches!(out.cmds[0], crate::scene::Cmd::FillRect { color, .. } if color & 0xFF < 0xFF));
+        crate::scene::assert_transforms_balanced(&out.cmds);
+        while swap.step(DT) {}
+        assert!(swap.past_midpoint() && swap.alpha_new() == 1.0 && swap.rise() == 0.0 && swap.old.is_empty());
+    }
+
+    #[test]
+    fn stagger_delays_are_capped_and_settle() {
+        assert_eq!(Stagger::delay(0), 0.0);
+        assert!((Stagger::delay(3) - 0.054).abs() < 1e-6);
+        assert_eq!(Stagger::delay(40), Stagger::delay(6));
+        let mut st = Stagger::default();
+        assert!(!st.is_moving() && st.alpha(9) == 1.0);
+        st.start();
+        st.step(DT);
+        assert!(st.alpha(0) > st.alpha(3) && st.rise(6) == STAGGER_RISE_DIP);
+        let n = (0..120).take_while(|_| st.step(DT)).count();
+        assert!(n < 20 && st.alpha(6) == 1.0 && st.rise(6) == 0.0);
+    }
+
+    #[test]
+    fn fling_decays_and_rubber_bands_at_most_24_dip() {
+        let mut sc = SmoothScroll::default();
+        sc.set_max(500.0);
+        sc.fling(600.0);
+        let mut last = sc.offset();
+        let mut frames = 0;
+        while sc.step(DT) {
+            assert!(sc.offset() >= last);
+            last = sc.offset();
+            frames += 1;
+            assert!(frames < 200);
+        }
+        // Distance of v·e^(-6t) is v/6.
+        assert!((sc.offset() - 100.0).abs() < 2.0, "{}", sc.offset());
+        // Into the end: the band stretches <= 24 DIP and glides back to 0.
+        sc.fling(20_000.0);
+        let mut peak = 0.0f32;
+        while sc.step(DT) {
+            peak = peak.max(sc.overscroll());
+            assert!(sc.overscroll().abs() <= OVERSCROLL_MAX_DIP);
+        }
+        assert!(peak > 1.0 && sc.offset() == 500.0 && sc.overscroll() == 0.0 && !sc.is_moving());
+        // Any explicit scroll cancels inertia; a disabled scroller jumps.
+        sc.fling(-800.0);
+        sc.scroll_to(100.0);
+        while sc.step(DT) {}
+        assert_eq!(sc.offset(), 100.0);
+        sc.set_animate(false);
+        sc.fling(-60.0);
+        assert_eq!((sc.offset(), sc.step(DT)), (90.0, false));
+
+        let mut t = FlingTracker::default();
+        assert_eq!(t.velocity(), 0.0);
+        for _ in 0..4 {
+            t.push(0.01, 5.0);
+        }
+        assert!((t.velocity() - 500.0).abs() < 1e-3);
+        t.push(0.5, 5.0);
+        assert_eq!(t.velocity(), 0.0, "a pause starts a new gesture");
     }
 }

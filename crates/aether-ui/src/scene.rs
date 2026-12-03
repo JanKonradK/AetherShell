@@ -124,6 +124,29 @@ pub enum Cmd {
         c1: u32,
         vertical: bool,
     },
+    /// A [`Cmd::FillRect`] whose size is animating. Drawn as a plain rounded rectangle with the
+    /// clamped radius, so no squircle path is built (or evicts the cache) on every frame; emit the
+    /// regular variant once the size settles to get the exact G2 squircle back.
+    FillRectLive {
+        rect: Rect,
+        radius: f32,
+        color: u32,
+    },
+    /// Size-animating [`Cmd::StrokeRect`] (see [`Cmd::FillRectLive`]).
+    StrokeRectLive {
+        rect: Rect,
+        radius: f32,
+        color: u32,
+        width: f32,
+    },
+    /// Size-animating [`Cmd::GradRect`] (see [`Cmd::FillRectLive`]).
+    GradRectLive {
+        rect: Rect,
+        radius: f32,
+        c0: u32,
+        c1: u32,
+        vertical: bool,
+    },
     Line {
         a: (f32, f32),
         b: (f32, f32),
@@ -197,9 +220,11 @@ pub fn fade(cmds: &mut Vec<Cmd>, t: f32) {
         match c {
             Cmd::FillRect { color, .. }
             | Cmd::StrokeRect { color, .. }
+            | Cmd::FillRectLive { color, .. }
+            | Cmd::StrokeRectLive { color, .. }
             | Cmd::Line { color, .. }
             | Cmd::Text { color, .. } => a(color),
-            Cmd::GradRect { c0, c1, .. } => {
+            Cmd::GradRect { c0, c1, .. } | Cmd::GradRectLive { c0, c1, .. } => {
                 a(c0);
                 a(c1);
             }
@@ -213,11 +238,28 @@ pub fn fade(cmds: &mut Vec<Cmd>, t: f32) {
 }
 
 impl Cmd {
+    /// `(rect, radius)` of every rounded primitive (the shapes the zero-circles cap applies to).
+    pub fn rounded_shape(&self) -> Option<(Rect, f32)> {
+        match self {
+            Cmd::FillRect { rect, radius, .. }
+            | Cmd::StrokeRect { rect, radius, .. }
+            | Cmd::GradRect { rect, radius, .. }
+            | Cmd::FillRectLive { rect, radius, .. }
+            | Cmd::StrokeRectLive { rect, radius, .. }
+            | Cmd::GradRectLive { rect, radius, .. }
+            | Cmd::BitmapRounded { rect, radius, .. } => Some((*rect, *radius)),
+            _ => None,
+        }
+    }
+
     fn bounds(&self) -> Option<Rect> {
         match self {
             Cmd::FillRect { rect, .. }
             | Cmd::StrokeRect { rect, .. }
             | Cmd::GradRect { rect, .. }
+            | Cmd::FillRectLive { rect, .. }
+            | Cmd::StrokeRectLive { rect, .. }
+            | Cmd::GradRectLive { rect, .. }
             | Cmd::Text { rect, .. }
             | Cmd::Bitmap { rect, .. }
             | Cmd::BitmapRounded { rect, .. } => Some(*rect),
@@ -350,6 +392,34 @@ impl<A> Canvas<A> {
             c1,
             vertical,
         });
+    }
+
+    /// [`Self::fill`] for a rect whose size is animating: while `live`, a clamped rounded rectangle
+    /// ([`Cmd::FillRectLive`]); once settled, the exact squircle.
+    pub fn fill_live(&mut self, rect: Rect, radius: f32, color: u32, live: bool) {
+        if !live {
+            return self.fill(rect, radius, color);
+        }
+        self.push(Cmd::FillRectLive { rect, radius: rect.clamped_radius(radius), color });
+    }
+
+    /// [`Self::stroke`] for a size-animating rect (see [`Self::fill_live`]).
+    pub fn stroke_live(&mut self, rect: Rect, radius: f32, color: u32, width: f32, live: bool) {
+        if !live {
+            return self.stroke(rect, radius, color, width);
+        }
+        if width > 0.0 {
+            self.push(Cmd::StrokeRectLive { rect, radius: rect.clamped_radius(radius), color, width });
+        }
+    }
+
+    /// [`Self::grad`] for a size-animating rect (see [`Self::fill_live`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grad_live(&mut self, rect: Rect, radius: f32, c0: u32, c1: u32, vertical: bool, live: bool) {
+        if !live {
+            return self.grad(rect, radius, c0, c1, vertical);
+        }
+        self.push(Cmd::GradRectLive { rect, radius: rect.clamped_radius(radius), c0, c1, vertical });
     }
 
     pub fn line(&mut self, a: (f32, f32), b: (f32, f32), color: u32, width: f32) {
@@ -603,6 +673,26 @@ mod tests {
         assert_eq!(c.cmds.len(), 2);
         assert!(c.cmds.iter().all(|k| matches!(k, Cmd::FillRect { .. })));
         assert!(matches!(c.cmds[1], Cmd::FillRect { color, .. } if color == c.pal.pill_hover));
+    }
+
+    #[test]
+    fn live_shapes_are_clamped_and_settle_to_squircles() {
+        let tokens = DesignTokens::from_config(&Config::default());
+        let mut c: Canvas<u32> = Canvas::new(tokens, None);
+        let r = Rect::new(0.0, 0.0, 30.0, 10.0);
+        c.fill_live(r, 99.0, 0x1122_33FF, true);
+        c.stroke_live(r, 99.0, 1, 1.0, true);
+        c.stroke_live(r, 99.0, 1, 0.0, true);
+        c.grad_live(r, 99.0, 1, 2, true, true);
+        c.fill_live(r, 99.0, 1, false);
+        assert_eq!(c.cmds.len(), 4);
+        assert!(matches!(c.cmds[0], Cmd::FillRectLive { radius, .. } if radius == 4.0));
+        assert!(matches!(c.cmds[1], Cmd::StrokeRectLive { .. }));
+        assert!(matches!(c.cmds[2], Cmd::GradRectLive { .. }));
+        assert!(matches!(c.cmds[3], Cmd::FillRect { radius, .. } if radius == 4.0), "settled: exact squircle");
+        assert!(c.cmds.iter().all(|k| k.rounded_shape().is_some_and(|(r, rad)| rad <= 0.4 * r.w.min(r.h))));
+        fade(&mut c.cmds, 0.5);
+        assert!(matches!(c.cmds[0], Cmd::FillRectLive { color: 0x1122_3380, .. }));
     }
 
     #[test]

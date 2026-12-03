@@ -7,6 +7,11 @@
 //! [`PopoverHost::present`]; input arrives through [`PopoverHost::pump`] in card-local pixels.
 //! Blur (deactivation), Esc and a click on the shadow padding dismiss it; the lock keeps it open
 //! on blur and padding clicks, never on Esc.
+//!
+//! Content motion: [`PopoverHost::request_content_frames`] makes [`PopoverHost::pump`] forward
+//! [`OverlayEvent::Frame`] (step with [`PopoverHost::frame_dt`]) until released, and
+//! [`PopoverHost::present_dirty`] re-renders only the changed card rect (the shadow and card are
+//! static). Hosts on one UI thread share [`super::thread_gfx`].
 
 use aether_types::DesignTokens;
 use windows::core::Result;
@@ -19,7 +24,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use super::{popup_card, scale_of, OverlayEvent, OverlayKind, OverlayWindow};
 use crate::gfx::Gfx;
 use crate::motion::{self, SurfaceReveal};
-use crate::present::{translate_cmds, Frame, LayeredSurface};
+use crate::present::{translate_cmds, Frame, LayeredSurface, Presented, RectPx};
 use crate::scene::{Canvas, Rect};
 use crate::shadow::BakedShadow;
 
@@ -131,6 +136,8 @@ pub struct PopoverHost {
     placed: Option<Placed>,
     /// Exit animation running; the window hides when it lands.
     closing: bool,
+    /// The owner animates content: forward paced frames from [`Self::pump`].
+    content_frames: bool,
 }
 
 impl Default for PopoverHost {
@@ -145,6 +152,7 @@ impl Default for PopoverHost {
             shadow: None,
             placed: None,
             closing: false,
+            content_frames: false,
         }
     }
 }
@@ -198,6 +206,7 @@ impl PopoverHost {
 
     fn finish_hide(&mut self) {
         self.closing = false;
+        self.content_frames = false;
         self.window.hide();
     }
 
@@ -259,7 +268,54 @@ impl PopoverHost {
     /// Draws `content` (card-local DIPs, `size_dip` large) on a level-2 card with a baked shadow
     /// and commits it, opening the window on the first frame. No-op while hidden.
     pub fn present<A>(&mut self, gfx: &Gfx, tokens: &DesignTokens, content: &Canvas<A>, size_dip: (f32, f32)) -> Result<()> {
-        let Some(anchor) = self.anchor else { return Ok(()) };
+        self.present_inner(gfx, tokens, content, size_dip, None).map(drop)
+    }
+
+    /// Like [`Self::present`], but re-renders only `dirty_card` (card-local DIPs; `None` = whole
+    /// card) when the placement is unchanged. A full frame is committed on the first frame, a
+    /// placement / DPI change and whenever the surface requires one.
+    pub fn present_dirty<A>(
+        &mut self,
+        gfx: &Gfx,
+        tokens: &DesignTokens,
+        content: &Canvas<A>,
+        size_dip: (f32, f32),
+        dirty_card: Option<Rect>,
+    ) -> Result<()> {
+        self.present_inner(gfx, tokens, content, size_dip, Some(dirty_card)).map(drop)
+    }
+
+    /// Forwards [`OverlayEvent::Frame`] from [`Self::pump`] on every paced frame while `on`
+    /// (content springs running); release it as soon as they settle (0 Hz at rest).
+    pub fn request_content_frames(&mut self, on: bool) {
+        self.content_frames = on;
+        if on {
+            if self.window.hwnd().is_some() && self.is_visible() {
+                self.window.start_frames();
+            }
+        } else if !self.reveal.is_moving() {
+            self.window.stop_frames();
+        }
+    }
+
+    pub fn content_frames(&self) -> bool {
+        self.content_frames
+    }
+
+    /// Seconds covered by the latest paced frame (step content motion by this on `Frame`).
+    pub fn frame_dt(&self) -> f32 {
+        self.window.frame_dt()
+    }
+
+    fn present_inner<A>(
+        &mut self,
+        gfx: &Gfx,
+        tokens: &DesignTokens,
+        content: &Canvas<A>,
+        size_dip: (f32, f32),
+        dirty_card: Option<Option<Rect>>,
+    ) -> Result<Presented> {
+        let Some(anchor) = self.anchor else { return Ok(Presented::Full) };
         let hwnd = self.window.ensure_created()?;
         let (work, dpi) = monitor_of(anchor);
         let s = scale_of(dpi);
@@ -281,24 +337,38 @@ impl PopoverHost {
         canvas.cmds.extend(translate_cmds(&content.cmds, m, m));
         canvas.end_clip();
         let first = !self.window.is_shown();
+        let same_place = self.placed == Some(placed);
         self.placed = Some(placed);
         let (pos, alpha) = self.pose();
+        // Card-local DIPs to window pixels; the whole card when no rect was given.
+        let dirty = match dirty_card {
+            Some(d) if same_place && !first => {
+                let r = d.unwrap_or(Rect::new(0.0, 0.0, card.w, card.h));
+                let r = r.intersect(&Rect::new(0.0, 0.0, card.w, card.h)).map(|r| Rect::new(r.x + m, r.y + m, r.w, r.h));
+                Some(r.map_or(RectPx::default(), |r| RectPx::from_dip(r, dpi)))
+            }
+            _ => None,
+        };
         let frame = Frame {
             pos: Some(pos),
             alpha,
+            dirty,
             ..Frame::new(placed.window.right - placed.window.left, placed.window.bottom - placed.window.top, dpi, tokens, &canvas.cmds)
         };
-        if let Err(e) = self.surface.present(gfx, hwnd, &frame) {
-            self.surface.reset();
-            return Err(e);
-        }
+        let out = match self.surface.present(gfx, hwnd, &frame) {
+            Ok(p) => p,
+            Err(e) => {
+                self.surface.reset();
+                return Err(e);
+            }
+        };
         if first {
             self.window.show_activated();
         }
-        if self.reveal.is_moving() {
+        if self.reveal.is_moving() || self.content_frames {
             self.window.start_frames();
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Window position and alpha for the current reveal state.
@@ -316,9 +386,10 @@ impl PopoverHost {
             self.surface.transform(hwnd, Some(pos), alpha);
         }
         if !moving {
-            self.window.stop_frames();
             if self.closing {
                 self.finish_hide();
+            } else if !self.content_frames {
+                self.window.stop_frames();
             }
         }
     }
@@ -329,7 +400,12 @@ impl PopoverHost {
         let mut out = Vec::new();
         for ev in self.window.drain() {
             match ev {
-                OverlayEvent::Frame => self.step(),
+                OverlayEvent::Frame => {
+                    self.step();
+                    if self.content_frames && self.is_visible() && !self.closing {
+                        out.push(OverlayEvent::Frame);
+                    }
+                }
                 OverlayEvent::TransitDone => {}
                 _ if self.closing => {}
                 _ if self.handle(ev) => {
@@ -427,6 +503,48 @@ mod tests {
         p.set_locked(false);
         assert!(p.handle(OverlayEvent::LeftDown(2, 2)) && !p.is_visible());
         assert_eq!(p.to_card(OverlayEvent::MouseMove(30, 40)), OverlayEvent::MouseMove(18, 28));
+    }
+
+    #[test]
+    fn content_frames_are_forwarded_and_dirty_presents_touch_only_the_card_rect() {
+        let _g = crate::pacer::test_guard();
+        let gfx = super::super::thread_gfx().unwrap();
+        assert!(std::rc::Rc::ptr_eq(&gfx, &super::super::thread_gfx().unwrap()), "one Gfx per UI thread");
+        let tokens = DesignTokens::from_config(&aether_types::Config::default());
+        let mut content: Canvas<()> = Canvas::new(tokens.clone(), None);
+        content.text(Rect::new(16.0, 16.0, 200.0, 20.0), "Wi-Fi", FontRole::Body, tokens.palette.text, Align::Left);
+        let mut p = PopoverHost::default();
+        p.show(Anchor::Point(300, 300));
+        let first = p.present_inner(&gfx, &tokens, &content, (260.0, 180.0), Some(Some(Rect::new(0.0, 0.0, 10.0, 10.0)))).unwrap();
+        assert_eq!(first, Presented::Full, "first frame is full");
+        let d = p.present_inner(&gfx, &tokens, &content, (260.0, 180.0), Some(Some(Rect::new(16.0, 16.0, 40.0, 20.0)))).unwrap();
+        let s = scale_of(p.placed.unwrap().dpi);
+        assert!(matches!(d, Presented::Dirty(r) if r.width() <= (44.0 * s).ceil() as i32 + 2), "{d:?}");
+        let hwnd = p.hwnd().unwrap();
+        let frame = |p: &mut PopoverHost| {
+            let (wp, lp) = FrameInfo { dt: 1.0 / 60.0, hz: 60.0, frame: 1 }.pack();
+            // SAFETY: same-thread message to our own window.
+            unsafe {
+                SendMessageW(hwnd, WM_AETHER_FRAME, Some(WPARAM(wp)), Some(LPARAM(lp)));
+            }
+            p.pump()
+        };
+        for _ in 0..90 {
+            assert!(!frame(&mut p).contains(&OverlayEvent::Frame), "no content frames unless requested");
+        }
+        assert!(!p.window.subscribed(), "settled reveal: 0 Hz");
+        p.request_content_frames(true);
+        assert!(p.window.subscribed());
+        assert_eq!(frame(&mut p), [OverlayEvent::Frame]);
+        assert!(p.frame_dt() > 0.0);
+        p.request_content_frames(false);
+        assert!(!p.window.subscribed(), "released: 0 Hz");
+        p.request_content_frames(true);
+        p.hide();
+        for _ in 0..90 {
+            frame(&mut p);
+        }
+        assert!(!p.content_frames() && !p.window.subscribed() && !p.window.is_shown());
     }
 
     #[test]

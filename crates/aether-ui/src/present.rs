@@ -1,6 +1,9 @@
 //! Window surface presenters sharing one `ID2D1RenderTarget` draw core.
 //!
 //! - [`OpaqueSurface`]: `ID2D1HwndRenderTarget` (software) for the Bar and Settings windows.
+//! - [`RetainedSurface`]: opaque DIB section + `ID2D1DCRenderTarget` (`ALPHA_MODE_IGNORE`) that
+//!   keeps the last frame, re-renders only dirty rects and is committed with `BitBlt` inside
+//!   `WM_PAINT` (for `WS_EX_LAYERED + LWA_ALPHA` windows: never `UpdateLayeredWindow*`).
 //! - [`LayeredSurface`]: top-down PBGRA DIB section + `ID2D1DCRenderTarget` +
 //!   `UpdateLayeredWindowIndirect`, with single-rect dirty commits ([`Frame::dirty`]) and
 //!   `hdcSrc = NULL` zero-copy position/alpha reveal transforms ([`LayeredSurface::transform`]).
@@ -344,6 +347,7 @@ impl LayeredSurface {
             return Ok(Presented::Full);
         }
         self.commit_ok(w, h, dpi);
+        crate::diag::bump(if region.is_some() { &crate::diag::LAYERED_DIRTY } else { &crate::diag::LAYERED_FULL });
         Ok(region.map_or(Presented::Full, Presented::Dirty))
     }
 
@@ -377,6 +381,206 @@ impl LayeredSurface {
             self.force_full.set(true);
         }
         ok
+    }
+}
+
+/// Retained opaque presenter for `WS_EX_LAYERED + LWA_ALPHA` (SLWA) and plain windows.
+///
+/// Paint contract (inside `WM_PAINT`, so `rcPaint` is the dirty rect and `EndPaint` always runs):
+/// `hdc = BeginPaint` → [`Self::render`]`(.., Some(rcPaint))` → [`Self::blit`]`(hdc, rcPaint)` →
+/// `EndPaint`. The DIB keeps the last good frame, so a failed render never blits black; the first
+/// frame, a size / DPI change, a recreated target and a failed render force a full render.
+/// Software D2D, `B8G8R8A8` + `ALPHA_MODE_IGNORE` on an opaque `bg | 0xFF` clear, grayscale text:
+/// pixel-identical to [`OpaqueSurface`]. It never calls `UpdateLayeredWindow*` (SLWA and ULW are
+/// mutually exclusive on one window).
+#[derive(Default)]
+pub struct RetainedSurface {
+    dc_rt: Option<ID2D1DCRenderTarget>,
+    dib: Option<DibBuffer>,
+    res: TargetResources,
+    dpi: f32,
+    /// `(w, h, dpi)` of the frame held in the DIB.
+    last: Option<(i32, i32, u32)>,
+    force_full: bool,
+    failures: u8,
+    /// Retry budget of the latest failure (as [`OpaqueSurface`]: 10 for a lost target, else 3).
+    limit: u8,
+}
+
+impl RetainedSurface {
+    /// Drops the target and the retained frame (`WM_SIZE`, `WM_DPICHANGED`, theme change).
+    pub fn reset(&mut self) {
+        self.dc_rt = None;
+        self.dib = None;
+        self.res.reset();
+        self.last = None;
+        self.force_full = true;
+    }
+
+    /// Whether a complete frame is held (blits paint something).
+    pub fn has_frame(&self) -> bool {
+        self.last.is_some()
+    }
+
+    /// Consecutive failed renders.
+    pub fn failures(&self) -> u8 {
+        self.failures
+    }
+
+    /// After a failed [`Self::render`]: whether the window should invalidate itself and retry
+    /// (same budget as [`OpaqueSurface`]).
+    pub fn should_retry(&self) -> bool {
+        self.failures > 0 && self.failures < self.limit
+    }
+
+    /// Renders `cmds` (surface DIPs) into the retained DIB at `size_px` / `dpi`, redrawing only
+    /// `dirty` (physical pixels, padded by 1 px of AA) when that is safe. No window I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        gfx: &Gfx,
+        size_px: (i32, i32),
+        dpi: u32,
+        tokens: &DesignTokens,
+        bg: u32,
+        cmds: &[Cmd],
+        dirty: Option<RectPx>,
+    ) -> Result<Presented> {
+        match self.try_render(gfx, size_px, dpi, tokens, bg, cmds, dirty) {
+            Ok(p) => {
+                self.failures = 0;
+                crate::diag::bump(if matches!(p, Presented::Dirty(_)) { &crate::diag::RETAINED_DIRTY } else { &crate::diag::RETAINED_FULL });
+                Ok(p)
+            }
+            Err(e) => {
+                self.force_full = true;
+                self.failures = self.failures.saturating_add(1);
+                self.limit = if e.code() == D2DERR_RECREATE_TARGET { 10 } else { 3 };
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    self.dc_rt = None;
+                    self.res.reset();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render(
+        &mut self,
+        gfx: &Gfx,
+        (w, h): (i32, i32),
+        dpi: u32,
+        tokens: &DesignTokens,
+        bg: u32,
+        cmds: &[Cmd],
+        dirty: Option<RectPx>,
+    ) -> Result<Presented> {
+        let (w, h) = (w.max(1), h.max(1));
+        let dpi = dpi.max(96);
+        let dpi_f = dpi as f32;
+        let mut full = self.force_full || self.last != Some((w, h, dpi));
+        if self.dib.as_ref().is_none_or(|d| d.w != w || d.h != h) {
+            self.dib = None;
+            self.last = None;
+            self.dib = Some(DibBuffer::new(w, h)?);
+            full = true;
+        }
+        if self.dc_rt.is_none() {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                dpiX: dpi_f,
+                dpiY: dpi_f,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            // SAFETY: creating a CPU-backed DC render target.
+            self.dc_rt = Some(unsafe { gfx.factory.CreateDCRenderTarget(&props)? });
+            self.res.reset();
+            self.dpi = dpi_f;
+            full = true;
+        }
+        let region = if full { None } else { dirty.map(|d| dirty_region(d, w, h)) };
+        let region = region.filter(|r| i64::from(r.width()) * i64::from(r.height()) * 2 <= i64::from(w) * i64::from(h));
+        if let Some(r) = region.filter(RectPx::is_empty) {
+            return Ok(Presented::Dirty(r));
+        }
+        let (Some(rt), Some(dib)) = (self.dc_rt.as_ref(), self.dib.as_ref()) else {
+            return Ok(Presented::Full);
+        };
+        let bind = region.unwrap_or(RectPx::new(0, 0, w, h));
+        let bind_rc = RECT { left: bind.l, top: bind.t, right: bind.r, bottom: bind.b };
+        // SAFETY: `mem_dc` owns a valid top-down 32bpp DIB containing `bind_rc`.
+        unsafe {
+            if (self.dpi - dpi_f).abs() > 0.1 {
+                rt.SetDpi(dpi_f, dpi_f);
+                self.dpi = dpi_f;
+            }
+            rt.BindDC(dib.mem_dc, &bind_rc)?;
+            // Commands are shifted (not the target transform) to keep DirectWrite baseline snapping.
+            let shifted;
+            let cmds = match region {
+                Some(r) => {
+                    shifted = shift_cmds(cmds, r, dpi);
+                    &shifted[..]
+                }
+                None => cmds,
+            };
+            let base_rt: ID2D1RenderTarget = rt.cast()?;
+            render_cmds(gfx, &base_rt, &mut self.res, tokens, bg | 0xFF, cmds)?;
+        }
+        self.last = Some((w, h, dpi));
+        self.force_full = false;
+        Ok(region.map_or(Presented::Full, Presented::Dirty))
+    }
+
+    /// Copies `rc_paint` of the retained frame to `hdc` (`BitBlt SRCCOPY`); `false` (painting
+    /// nothing) before the first complete frame.
+    pub fn blit(&self, hdc: HDC, rc_paint: RECT) -> bool {
+        let (Some(dib), true) = (self.dib.as_ref(), self.has_frame()) else { return false };
+        let l = rc_paint.left.clamp(0, dib.w);
+        let t = rc_paint.top.clamp(0, dib.h);
+        let r = rc_paint.right.clamp(l, dib.w);
+        let b = rc_paint.bottom.clamp(t, dib.h);
+        if r <= l || b <= t {
+            return true;
+        }
+        crate::diag::bump(&crate::diag::RETAINED_BLITS);
+        // SAFETY: `mem_dc` holds the live DIB; `hdc` is the caller's paint DC.
+        unsafe { BitBlt(hdc, l, t, r - l, b - t, Some(dib.mem_dc), l, t, SRCCOPY).is_ok() }
+    }
+
+    /// One `WM_PAINT`: `BeginPaint` → render (`rcPaint` as the dirty rect) → blit → `EndPaint`.
+    /// `EndPaint` always runs. A failed render keeps the old pixels and invalidates for a retry
+    /// within the budget. Returns what was rendered, if anything.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint(
+        &mut self,
+        gfx: &Gfx,
+        hwnd: HWND,
+        size_px: (i32, i32),
+        dpi: u32,
+        tokens: &DesignTokens,
+        bg: u32,
+        cmds: &[Cmd],
+    ) -> Option<Presented> {
+        let mut ps = PAINTSTRUCT::default();
+        // SAFETY: paints our own window inside its WM_PAINT; BeginPaint / EndPaint are paired.
+        unsafe {
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let rc = ps.rcPaint;
+            let dirty = RectPx::new(rc.left, rc.top, rc.right, rc.bottom);
+            let out = self.render(gfx, size_px, dpi, tokens, bg, cmds, Some(dirty)).ok();
+            if !hdc.is_invalid() {
+                self.blit(hdc, rc);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            if out.is_none() && self.should_retry() {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            out
+        }
     }
 }
 
@@ -426,6 +630,9 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
                 Cmd::FillRect { rect, .. }
                 | Cmd::StrokeRect { rect, .. }
                 | Cmd::GradRect { rect, .. }
+                | Cmd::FillRectLive { rect, .. }
+                | Cmd::StrokeRectLive { rect, .. }
+                | Cmd::GradRectLive { rect, .. }
                 | Cmd::Bitmap { rect, .. }
                 | Cmd::BitmapRounded { rect, .. } => hits_rect(rect),
                 Cmd::Text { rect, .. } => hits(f32::NEG_INFINITY, rect.y, f32::INFINITY, rect.bottom()),
@@ -452,6 +659,15 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
             }
             Cmd::GradRect { rect, radius, c0, c1, vertical } => {
                 Cmd::GradRect { rect: mv(rect), radius: *radius, c0: *c0, c1: *c1, vertical: *vertical }
+            }
+            Cmd::FillRectLive { rect, radius, color } => {
+                Cmd::FillRectLive { rect: mv(rect), radius: *radius, color: *color }
+            }
+            Cmd::StrokeRectLive { rect, radius, color, width } => {
+                Cmd::StrokeRectLive { rect: mv(rect), radius: *radius, color: *color, width: *width }
+            }
+            Cmd::GradRectLive { rect, radius, c0, c1, vertical } => {
+                Cmd::GradRectLive { rect: mv(rect), radius: *radius, c0: *c0, c1: *c1, vertical: *vertical }
             }
             Cmd::Line { a, b, color, width } => Cmd::Line { a: pt(*a), b: pt(*b), color: *color, width: *width },
             Cmd::Text { rect, text, role, color, align } => {
@@ -1012,6 +1228,201 @@ mod tests {
                 .unwrap_or(0);
             assert!(worst <= 1, "{dpi} dpi: dirty frame differs from a full redraw by {worst}");
         }
+    }
+
+    /// Reads a retained surface's DIB back (RGB only: the target ignores alpha).
+    fn retained_pixels(surf: &RetainedSurface) -> Vec<u32> {
+        let dib = surf.dib.as_ref().unwrap();
+        let mut px = vec![0u32; (dib.w * dib.h) as usize];
+        // SAFETY: reads the live DIB of `surf` after flushing GDI.
+        unsafe {
+            let _ = GdiFlush();
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight) = (dib.w, -dib.h);
+            (bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount) = (1, 32);
+            let n = GetDIBits(dib.mem_dc, dib.hbmp, 0, dib.h as u32, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS);
+            assert_eq!(n, dib.h);
+        }
+        px.iter_mut().for_each(|p| *p &= 0x00FF_FFFF);
+        px
+    }
+
+    fn worst_channel_diff(a: &[u32], b: &[u32]) -> u32 {
+        a.iter()
+            .zip(b)
+            .map(|(g, w)| (0..3).map(|k| ((g >> (k * 8)) & 0xFF).abs_diff((w >> (k * 8)) & 0xFF)).max().unwrap_or(0))
+            .max()
+            .unwrap_or(0)
+    }
+
+    const BAR_PILLS: [(f32, f32, &str); 9] = [
+        (8.0, 36.0, "\u{E700}"),
+        (52.0, 220.0, "Visual Studio Code"),
+        (1100.0, 150.0, "Thu 3 Dec · 14:05"),
+        (1256.0, 34.0, "\u{E722}"),
+        (1296.0, 180.0, "Recording 00:12"),
+        (2140.0, 96.0, "\u{E7E8} Game"),
+        (2242.0, 34.0, "\u{E946}"),
+        (2282.0, 120.0, "Wi-Fi  72%"),
+        (2408.0, 144.0, "\u{E995}  42%  \u{E83F}"),
+    ];
+
+    /// Top bar at 2560 DIP wide with nine pills; pill `hover` carries the hover fill.
+    fn bar_scene(tokens: &DesignTokens, hover: usize) -> Canvas<u32> {
+        let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
+        let p = tokens.palette;
+        let h = 64.0 / 1.5;
+        c.fill(Rect::new(0.0, 0.0, 2560.0, h), 0.0, p.panel_bg);
+        for (i, (x, w, label)) in BAR_PILLS.iter().enumerate() {
+            let r = Rect::new(*x, 5.0, *w, h - 10.0);
+            c.pill(r, if i == hover { 1.0 } else { 0.0 }, p.accent);
+            let role = if label.chars().count() <= 2 { FontRole::Icon } else { FontRole::Bar };
+            c.text(r.inset(8.0, 0.0), *label, role, p.text, Align::Center);
+        }
+        c
+    }
+
+    fn bar_dirty(a: usize, b: usize, dpi: u32) -> RectPx {
+        let pill = |i: usize| RectPx::from_dip(Rect::new(BAR_PILLS[i].0 - 2.0, 5.0, BAR_PILLS[i].1 + 4.0, 64.0 / 1.5 - 10.0), dpi);
+        pill(a).union(&pill(b))
+    }
+
+    #[test]
+    fn retained_dirty_renders_match_a_full_render_without_seams() {
+        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let bg = tokens.palette.panel_bg;
+        for dpi in [96u32, 144, 192] {
+            let s = dpi as f32 / 96.0;
+            let (w, h) = ((780.0 * s).ceil() as i32, (620.0 * s).ceil() as i32);
+            let (a, b) = (hub_scene(&tokens, 3), hub_scene(&tokens, 4));
+            let mut surf = RetainedSurface::default();
+            assert!(!surf.blit(HDC::default(), RECT { left: 0, top: 0, right: 10, bottom: 10 }), "no frame yet");
+            let dirty = hub_dirty(3, 4, dpi);
+            assert_eq!(surf.render(&gfx, (w, h), dpi, &tokens, bg, &a.cmds, Some(dirty)).unwrap(), Presented::Full, "first frame");
+            let out = surf.render(&gfx, (w, h), dpi, &tokens, bg, &b.cmds, Some(dirty)).unwrap();
+            assert_eq!(out, Presented::Dirty(RectPx::new(dirty.l - 1, dirty.t - 1, dirty.r + 1, dirty.b + 1)));
+            let got = retained_pixels(&surf);
+            let mut reference = RetainedSurface::default();
+            reference.render(&gfx, (w, h), dpi, &tokens, bg, &b.cmds, None).unwrap();
+            let worst = worst_channel_diff(&got, &retained_pixels(&reference));
+            assert!(worst <= 1, "{dpi} dpi: dirty render differs from a full render by {worst}");
+            // Opaque: the background shows where nothing is drawn.
+            let (r, g, bl) = ((bg >> 24) & 0xFF, (bg >> 16) & 0xFF, (bg >> 8) & 0xFF);
+            assert_eq!(got[0], (r << 16) | (g << 8) | bl);
+        }
+        // The bar: the hover moving between two pills.
+        let (a, b) = (bar_scene(&tokens, 1), bar_scene(&tokens, 2));
+        let mut surf = RetainedSurface::default();
+        surf.render(&gfx, (3840, 64), 144, &tokens, bg, &a.cmds, None).unwrap();
+        surf.render(&gfx, (3840, 64), 144, &tokens, bg, &b.cmds, Some(bar_dirty(1, 2, 144))).unwrap();
+        let mut reference = RetainedSurface::default();
+        reference.render(&gfx, (3840, 64), 144, &tokens, bg, &b.cmds, None).unwrap();
+        let worst = worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference));
+        assert!(worst <= 1, "bar: dirty render differs by {worst}");
+    }
+
+    #[test]
+    fn retained_surface_forces_full_renders_when_dirty_is_unsafe_and_blits() {
+        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let c = squircle_scene(&tokens);
+        let mut surf = RetainedSurface::default();
+        let small = Some(RectPx::new(10, 10, 50, 50));
+        let mut at = |size: (i32, i32), dpi: u32, dirty: Option<RectPx>| surf.render(&gfx, size, dpi, &tokens, 0x1020_30FF, &c.cmds, dirty).unwrap();
+        assert_eq!(at((880, 640), 96, small), Presented::Full);
+        assert_eq!(at((880, 640), 96, small), Presented::Dirty(RectPx::new(9, 9, 51, 51)));
+        assert_eq!(at((880, 640), 96, None), Presented::Full);
+        assert_eq!(at((880, 640), 96, Some(RectPx::new(0, 0, 880, 400))), Presented::Full, "> 50%");
+        assert_eq!(at((880, 640), 120, small), Presented::Full, "dpi changed");
+        assert_eq!(at((900, 640), 120, small), Presented::Full, "size changed");
+        assert_eq!(at((900, 640), 120, Some(RectPx::new(5, 5, 5, 5))), Presented::Dirty(RectPx::default()));
+        assert!(surf.has_frame() && surf.failures() == 0 && !surf.should_retry());
+        surf.reset();
+        assert!(!surf.has_frame());
+        assert_eq!(surf.render(&gfx, (900, 640), 120, &tokens, 0, &c.cmds, small).unwrap(), Presented::Full, "after reset");
+        // BitBlt into another DIB copies exactly the painted rect.
+        let dst = DibBuffer::new(900, 640).unwrap();
+        assert!(surf.blit(dst.mem_dc, RECT { left: 100, top: 100, right: 300, bottom: 200 }));
+        assert!(surf.blit(dst.mem_dc, RECT { left: -50, top: 600, right: 2000, bottom: 9000 }), "clamped");
+    }
+
+    /// `(p50, p99)` of rendering `cmds[i % 2]` dirty at `dirty` plus a blit of it.
+    fn retained_round(gfx: &Gfx, tokens: &DesignTokens, size: (i32, i32), dpi: u32, scenes: &[Vec<Cmd>; 2], dirty: RectPx) -> Vec<f64> {
+        let mut surf = RetainedSurface::default();
+        let dst = DibBuffer::new(size.0, size.1).unwrap();
+        let bg = tokens.palette.panel_bg;
+        surf.render(gfx, size, dpi, tokens, bg, &scenes[0], None).unwrap();
+        let rc = RECT { left: dirty.l - 1, top: dirty.t - 1, right: dirty.r + 1, bottom: dirty.b + 1 };
+        (0..300)
+            .map(|i| {
+                let t0 = Instant::now();
+                let out = surf.render(gfx, size, dpi, tokens, bg, &scenes[i % 2], Some(dirty)).unwrap();
+                assert!(surf.blit(dst.mem_dc, rc));
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
+                ms
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "1.0 ms gate is a release-build gate")]
+    fn retained_bar_pill_dirty_p99() {
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let scenes = [bar_scene(&tokens, 1).cmds, bar_scene(&tokens, 2).cmds];
+        let dirty = bar_dirty(1, 2, 144);
+        let p99 = best_of_three("Retained bar 3840x64 @150% pill dirty", 1.0, || retained_round(&gfx, &tokens, (3840, 64), 144, &scenes, dirty));
+        let dlls = gpu_driver_dlls();
+        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
+        assert!(p99 <= 1.0, "retained bar pill dirty p99={p99:.3}ms exceeded 1.0ms gate");
+    }
+
+    /// Settings at 960x680 DIP: rail, two cards and 11 toggle rows; row `hover` is lifted.
+    fn settings_scene(tokens: &DesignTokens, hover: usize) -> Canvas<u32> {
+        use crate::widgets::Toggle;
+        let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
+        let p = tokens.palette;
+        c.fill(Rect::new(0.0, 0.0, 960.0, 680.0), 0.0, p.panel_bg);
+        for i in 0..9 {
+            let r = Rect::new(12.0, 16.0 + i as f32 * 40.0, 200.0, 36.0);
+            if i == 2 {
+                c.fill(r, 8.0, p.pill_bg);
+            }
+            c.text(r.inset(12.0, 0.0), format!("Section {i}"), FontRole::Body, p.text, Align::Left);
+        }
+        c.fill(Rect::new(236.0, 16.0, 680.0, 300.0), 12.0, p.pill_bg);
+        c.fill(Rect::new(236.0, 336.0, 680.0, 330.0), 12.0, p.pill_bg);
+        for row in 0..11 {
+            let y = 24.0 + row as f32 * 56.0 + if row > 4 { 40.0 } else { 0.0 };
+            let r = Rect::new(244.0, y, 664.0, 52.0);
+            if row == hover {
+                c.fill(r, 8.0, p.pill_hover);
+            }
+            c.text(Rect::new(260.0, y + 6.0, 400.0, 22.0), format!("Setting {row}"), FontRole::Body, p.text, Align::Left);
+            c.text(Rect::new(260.0, y + 28.0, 400.0, 18.0), "What this changes", FontRole::Small, p.muted, Align::Left);
+            let _ = Toggle::new(row % 2 == 0).draw(&mut c, Rect::new(852.0, y + 14.0, 40.0, 24.0), Some(row as u32));
+        }
+        c
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "4.0 ms gate is a release-build gate")]
+    fn settings_200_dirty_p99() {
+        const DPI: u32 = 192;
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let scenes = [settings_scene(&tokens, 3).cmds, settings_scene(&tokens, 4).cmds];
+        let row = |i: usize| RectPx::from_dip(Rect::new(242.0, 24.0 + i as f32 * 56.0, 668.0, 52.0), DPI);
+        let dirty = row(3).union(&row(4));
+        let p99 = best_of_three("Retained settings 1920x1360 @200% row dirty", 4.0, || retained_round(&gfx, &tokens, (1920, 1360), DPI, &scenes, dirty));
+        let dlls = gpu_driver_dlls();
+        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
+        assert!(p99 <= 4.0, "settings dirty p99={p99:.3}ms exceeded 4.0ms gate");
     }
 
     #[test]

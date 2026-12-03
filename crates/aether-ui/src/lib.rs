@@ -1,6 +1,8 @@
 //! Shared Direct2D / DirectWrite / ULW UI core, widgets, shadows, icons, motion & layout solver.
 
 pub mod bar_layout;
+pub mod diag;
+pub mod dirty;
 pub mod gfx;
 pub mod icons;
 pub mod motion;
@@ -15,3 +17,5 @@ pub use aether_types::{ActionId, DesignTokens};
 pub use icons::draw_aether_mark;
 pub use overlay::popover::{Anchor, PopoverHost};
 pub use overlay::OverlayEvent;
+pub use dirty::{Dirty, DirtyTracker};
+pub use present::RetainedSurface;

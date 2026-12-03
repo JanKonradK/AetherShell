@@ -4,7 +4,7 @@
 //! ideal placement, center nudge, icon-only demotion, dropping, then proportional clamping.
 //! It is a pure function of its inputs, so equal inputs always give equal geometry.
 
-use aether_types::{BarDisplayMode, BarLayoutConfig, BarModuleConfig, BarModuleId, BarZone};
+use aether_types::{BarDisplayMode, BarLayoutConfig, BarModuleConfig, BarModuleId, BarZone, QuickActionPref};
 
 /// A single solved bar slot with pixel-clean geometry ready to paint.
 #[derive(Debug, Clone, PartialEq)]
@@ -380,6 +380,124 @@ impl BarContext {
             m.visible = m.visible && self.shows(&m.id);
         }
         out
+    }
+}
+
+/// Live v5.1 context: [`BarContext`] plus the QuickAction and contextual Schedule inputs.
+///
+/// Kept beside [`BarContext`] (whose v5.0 struct literal callers keep compiling) until the bar
+/// owner switches over; [`Self::apply`] is a superset of [`BarContext::apply`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BarContextV51 {
+    pub base: BarContext,
+    /// The QuickAction pill currently shows captures, so the Captures pill would duplicate it.
+    pub quick_owns_captures: bool,
+    /// An event starts within 12 h or is in progress.
+    pub schedule_soon: bool,
+}
+
+impl From<BarContext> for BarContextV51 {
+    fn from(base: BarContext) -> Self {
+        Self { base, ..Default::default() }
+    }
+}
+
+impl BarContextV51 {
+    /// Whether module `id` may show with QuickAction preference `quick`.
+    pub fn shows(&self, id: &BarModuleId, quick: &QuickActionPref) -> bool {
+        match id {
+            // Always present unless switched off; it adapts its content instead of disappearing.
+            BarModuleId::QuickAction => *quick != QuickActionPref::None,
+            BarModuleId::Schedule => self.schedule_soon,
+            BarModuleId::Captures => {
+                self.base.shows(id) && !(self.quick_owns_captures && *quick != QuickActionPref::None)
+            }
+            _ => self.base.shows(id),
+        }
+    }
+
+    /// `layout` with idle contextual modules hidden; user-hidden modules stay hidden.
+    pub fn apply(&self, layout: &BarLayoutConfig) -> BarLayoutConfig {
+        let mut out = layout.clone();
+        for m in &mut out.modules {
+            m.visible = m.visible && self.shows(&m.id, &layout.quick_action);
+        }
+        out
+    }
+}
+
+/// QuickAction pill width (icon only, never demoted further) for a bar `height`: a rounded
+/// square-ish control between 28 and 40 DIPs, scaled with the bar.
+pub fn quick_action_width(height: f32) -> f32 {
+    let h = non_negative(height);
+    (h - 4.0).clamp(28.0, 40.0)
+}
+
+/// Measurement of the QuickAction module (icon only; its content changes, its size does not).
+pub fn quick_action_measure(config: &BarModuleConfig, height: f32) -> ModuleMeasure {
+    let w = quick_action_width(height);
+    ModuleMeasure { config: config.clone(), full_width: w, icon_width: w, label: String::new() }
+}
+
+#[cfg(test)]
+mod v51_context_tests {
+    use super::*;
+    use BarModuleId::*;
+
+    fn visible(layout: &BarLayoutConfig) -> Vec<BarModuleId> {
+        layout.modules.iter().filter(|m| m.visible).map(|m| m.id.clone()).collect()
+    }
+
+    #[test]
+    fn quick_action_shows_unless_none_and_dedupes_captures() {
+        let mut layout = BarLayoutConfig::v51_default();
+        let rest = BarContextV51::default().apply(&layout);
+        assert_eq!(visible(&rest), vec![Launcher, AppTitle, Clock, QuickAction, Island, StatusCluster]);
+        // Captures enabled by the user and unseen captures waiting...
+        layout.modules.iter_mut().filter(|m| m.id == Captures).for_each(|m| m.visible = true);
+        let base = BarContext { unseen_captures: 3, ..Default::default() };
+        let ctx = BarContextV51 { base, ..Default::default() };
+        assert!(visible(&ctx.apply(&layout)).contains(&Captures));
+        // ...unless QuickAction already shows them.
+        let owned = BarContextV51 { quick_owns_captures: true, ..ctx };
+        assert!(!visible(&owned.apply(&layout)).contains(&Captures));
+        layout.quick_action = QuickActionPref::None;
+        let off = owned.apply(&layout);
+        assert!(!visible(&off).contains(&QuickAction));
+        assert!(visible(&off).contains(&Captures), "no QuickAction: Captures is back");
+        assert_eq!(BarContextV51::from(base).base, base);
+    }
+
+    #[test]
+    fn schedule_is_contextual_and_user_hidden_stays_hidden() {
+        let mut layout = BarLayoutConfig::v51_default();
+        let soon = BarContextV51 { schedule_soon: true, ..Default::default() };
+        assert!(!visible(&soon.apply(&layout)).contains(&Schedule), "hidden by the layout");
+        layout.modules.iter_mut().filter(|m| m.id == Schedule).for_each(|m| m.visible = true);
+        assert!(visible(&soon.apply(&layout)).contains(&Schedule));
+        assert!(!visible(&BarContextV51::default().apply(&layout)).contains(&Schedule));
+    }
+
+    #[test]
+    fn quick_action_sits_between_clock_and_island_and_survives_narrow_bars() {
+        let layout = BarContextV51::default().apply(&BarLayoutConfig::v51_default());
+        for (width, h) in [(2560.0, 32.0), (1280.0, 40.0), (800.0, 28.0)] {
+            let measures: Vec<ModuleMeasure> = layout
+                .modules
+                .iter()
+                .map(|c| match c.id {
+                    QuickAction => quick_action_measure(c, h),
+                    _ => ModuleMeasure { config: c.clone(), full_width: 120.0, icon_width: 28.0, label: "Label".into() },
+                })
+                .collect();
+            let bar = solve(&layout, &measures, width, h, 8.0, 6.0);
+            let ids: Vec<_> = bar.pills.iter().filter(|p| p.zone == BarZone::Center).map(|p| p.id.clone()).collect();
+            assert_eq!(ids, vec![Clock, QuickAction, Island], "{width}");
+            let qa = bar.pills.iter().find(|p| p.id == QuickAction).unwrap();
+            assert_eq!(qa.w, quick_action_width(h));
+            assert!(qa.w >= 28.0 && qa.w <= 40.0 && qa.mode == BarDisplayMode::IconOnly);
+        }
+        assert_eq!(quick_action_width(f32::NAN), 28.0);
     }
 }
 

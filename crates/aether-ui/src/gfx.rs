@@ -4,6 +4,8 @@
 //! are ever loaded into the process, ensuring predictable memory and zero game contention.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use aether_types::{DesignTokens, ThemePalette};
 use windows::core::{w, Interface, Result, BOOL, PCWSTR};
@@ -34,9 +36,10 @@ const SQUIRCLE_QUANT: f32 = 16.0;
 /// Flattening tolerance of cached stroke outlines, in DIPs (fine enough for 4x device scales).
 const OUTLINE_TOLERANCE: f32 = 0.02;
 
+/// Interned family names in the set; equal keys share one `Arc<str>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FormatKey {
-    family: String,
+    family: Arc<str>,
     size_tenths: u32,
     weight: u16,
     role: FontRole,
@@ -58,6 +61,8 @@ pub struct Gfx {
     outlines: parking_lot::Mutex<GenCache<OutlineKey>>,
     /// Shaped text, so repeated frames skip DirectWrite shaping.
     layouts: parking_lot::Mutex<LayoutCache>,
+    /// Interned font family names, so format keys never allocate on a cache hit.
+    families: parking_lot::Mutex<HashSet<Arc<str>>>,
 }
 
 impl Gfx {
@@ -92,30 +97,46 @@ impl Gfx {
                 squircles: parking_lot::Mutex::new(SquircleCache::default()),
                 outlines: parking_lot::Mutex::new(GenCache::default()),
                 layouts: parking_lot::Mutex::new(LayoutCache::default()),
+                families: parking_lot::Mutex::new(HashSet::new()),
             })
         }
     }
 
-    fn resolve_spec(&self, tokens: &DesignTokens, role: FontRole, text_hint: &str) -> (String, f32, u16) {
+    /// Shared `Arc<str>` for `name`; allocates only the first time a family is seen.
+    fn intern(&self, name: &str) -> Arc<str> {
+        let mut set = self.families.lock();
+        if let Some(a) = set.get(name) {
+            return a.clone();
+        }
+        if set.len() >= MAX_FORMATS {
+            set.clear();
+        }
+        let a: Arc<str> = Arc::from(name);
+        set.insert(a.clone());
+        a
+    }
+
+    fn resolve_spec(&self, tokens: &DesignTokens, role: FontRole, text_hint: &str) -> (Arc<str>, f32, u16) {
         let has_pua = text_hint
             .chars()
             .any(|c| matches!(c as u32, 0xE000..=0xF8FF));
-        if role == FontRole::Icon || (has_pua && text_hint.chars().count() <= 3) {
-            return (self.icon_fallback.to_string(), tokens.body_size, 400);
+        if role == FontRole::Icon || (has_pua && text_hint.chars().nth(3).is_none()) {
+            return (self.intern(self.icon_fallback), tokens.body_size, 400);
         }
         let base_w = tokens.weight;
         let bold_w = DesignTokens::snap_weight(base_w.saturating_add(200));
+        let ui = || self.intern(&tokens.font_family);
         match role {
-            FontRole::Title => (tokens.font_family.clone(), tokens.title_size, bold_w),
-            FontRole::Body => (tokens.font_family.clone(), tokens.body_size, base_w),
-            FontRole::BodyBold => (tokens.font_family.clone(), tokens.body_size, bold_w),
-            FontRole::Small => (tokens.font_family.clone(), tokens.small_size, base_w),
-            FontRole::Tiny => (tokens.font_family.clone(), tokens.tiny_size, bold_w),
-            FontRole::Bar => (tokens.font_family.clone(), tokens.bar_size, base_w),
-            FontRole::Input => (tokens.font_family.clone(), (tokens.body_size * 1.45).round(), base_w),
-            FontRole::Mono => (tokens.mono_font.clone(), tokens.small_size, base_w),
-            FontRole::MonoBig => (tokens.mono_font.clone(), (tokens.body_size * 1.5).round(), bold_w),
-            FontRole::Icon => (self.icon_fallback.to_string(), tokens.body_size, 400),
+            FontRole::Title => (ui(), tokens.title_size, bold_w),
+            FontRole::Body => (ui(), tokens.body_size, base_w),
+            FontRole::BodyBold => (ui(), tokens.body_size, bold_w),
+            FontRole::Small => (ui(), tokens.small_size, base_w),
+            FontRole::Tiny => (ui(), tokens.tiny_size, bold_w),
+            FontRole::Bar => (ui(), tokens.bar_size, base_w),
+            FontRole::Input => (ui(), (tokens.body_size * 1.45).round(), base_w),
+            FontRole::Mono => (self.intern(&tokens.mono_font), tokens.small_size, base_w),
+            FontRole::MonoBig => (self.intern(&tokens.mono_font), (tokens.body_size * 1.5).round(), bold_w),
+            FontRole::Icon => (self.intern(self.icon_fallback), tokens.body_size, 400),
         }
     }
 
@@ -193,25 +214,46 @@ impl Gfx {
         if !(w.is_finite() && h.is_finite()) {
             return None;
         }
-        let q = |v: f32| (v.max(0.0) * SQUIRCLE_QUANT).round() as u32;
-        let key = LayoutKey { format: self.format_key(tokens, role, text).0, text: text.into(), align, w: q(w), h: q(h) };
-        if let Some(l) = self.layouts.lock().get(&key) {
-            return Some(l);
+        let q = |v: f32| (v.max(0.0) * SQUIRCLE_QUANT).round().min((MEASURE_BOX - 1) as f32) as u32;
+        self.layout_entry(tokens, role, text, align, (q(w), q(h))).map(|(l, _)| l)
+    }
+
+    /// Cached layout (and, for measure boxes, its width). A hit hashes and compares in place:
+    /// no allocation, no DirectWrite call.
+    fn layout_entry(
+        &self,
+        tokens: &DesignTokens,
+        role: FontRole,
+        text: &str,
+        align: Align,
+        (w, h): (u32, u32),
+    ) -> Option<(IDWriteTextLayout, f32)> {
+        let format = self.format_key(tokens, role, text).0;
+        let hash = LayoutCache::hash(&format, text, align, w, h);
+        if let Some(hit) = self.layouts.lock().get(hash, &format, text, align, (w, h)) {
+            crate::diag::bump(&crate::diag::LAYOUT_HITS);
+            return Some(hit);
         }
-        let format = self.text_format(tokens, role, text)?;
+        crate::diag::bump(&crate::diag::LAYOUT_MISSES);
+        let fmt = self.text_format(tokens, role, text)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: `dwrite` and `format` are live; `wide` outlives the call.
-        let layout = unsafe {
-            let l = self.dwrite.CreateTextLayout(&wide, &format, key.w as f32 / SQUIRCLE_QUANT, key.h as f32 / SQUIRCLE_QUANT).ok()?;
+        let measure = w == MEASURE_BOX;
+        let (bw, bh) = if measure { (10_000.0, 100.0) } else { (w as f32 / SQUIRCLE_QUANT, h as f32 / SQUIRCLE_QUANT) };
+        // SAFETY: `dwrite` and `fmt` are live; `wide` outlives the call; `m` is a sized local.
+        let (layout, width) = unsafe {
+            let l = self.dwrite.CreateTextLayout(&wide, &fmt, bw, bh).ok()?;
             let _ = l.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
-            l
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let width = if measure && l.GetMetrics(&mut m).is_ok() { m.widthIncludingTrailingWhitespace } else { 0.0 };
+            (l, width)
         };
-        self.layouts.lock().insert(key, layout.clone());
-        Some(layout)
+        let entry = LayoutEntry { format, text: text.into(), align, w, h, layout: layout.clone(), width };
+        self.layouts.lock().insert(hash, entry);
+        Some((layout, width))
     }
 
     /// Cached fillable outline of a `width`-wide stroke centred on the squircle at the origin.
@@ -236,22 +278,10 @@ impl Gfx {
         })
     }
 
+    /// Single-line advance width of `text` in DIPs (trailing whitespace included). Backed by the
+    /// layout cache: a repeated measure is a hash lookup with zero heap allocations.
     pub fn measure(&self, tokens: &DesignTokens, text: &str, role: FontRole) -> f32 {
-        let Some(format) = self.text_format(tokens, role, text) else {
-            return 0.0;
-        };
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        // SAFETY: `format` is valid and `m` points to stack storage.
-        unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &format, 10_000.0, 100.0) else {
-                return 0.0;
-            };
-            let mut m = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&mut m).is_err() {
-                return 0.0;
-            }
-            m.widthIncludingTrailingWhitespace
-        }
+        self.layout_entry(tokens, role, text, Align::Left, (MEASURE_BOX, MEASURE_BOX)).map_or(0.0, |(_, w)| w)
     }
 
     pub fn measure_prefix(&self, tokens: &DesignTokens, text: &str, char_idx: usize, role: FontRole) -> f32 {
@@ -469,6 +499,23 @@ pub fn render_cmds(
                     stroke_shape(gfx, rt, rect, *radius, smoothing, *width, &brush);
                 }
                 Cmd::StrokeRect { .. } => {}
+                // Size-animating shapes: smoothing 0 resolves to a clamped rounded rectangle, so no
+                // squircle path is built or cached for a size that only exists for one frame.
+                Cmd::FillRectLive { rect, radius, color: col } => {
+                    brush.SetColor(&color(*col));
+                    fill_shape(gfx, rt, rect, *radius, 0.0, &brush);
+                }
+                Cmd::StrokeRectLive { rect, radius, color: col, width } if *width > 0.0 => {
+                    brush.SetColor(&color(*col));
+                    stroke_shape(gfx, rt, rect, *radius, 0.0, *width, &brush);
+                }
+                Cmd::StrokeRectLive { .. } => {}
+                Cmd::GradRectLive { rect, radius, c0, c1, vertical } => {
+                    let end = if *vertical { (0.0, rect.h) } else { (rect.w, 0.0) };
+                    if let Some(gb) = res.gradient(rt, &[*c0, *c1], (0.0, 0.0), end) {
+                        fill_local(gfx, rt, rect, *radius, 0.0, &gb.into());
+                    }
+                }
                 Cmd::GradRect { rect, radius, c0, c1, vertical } => {
                     // The shape is drawn under a translation, so the brush lives in local space.
                     let end = if *vertical { (0.0, rect.h) } else { (rect.w, 0.0) };
@@ -779,39 +826,60 @@ type SquircleCache = GenCache<SquircleKey>;
 
 /// Entries per text layout cache generation (two generations are kept).
 const LAYOUT_GENERATION: usize = 256;
+/// Box size marking a measure entry (unbounded single line).
+const MEASURE_BOX: u32 = u32::MAX;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct LayoutKey {
+/// One shaped layout; the key fields are kept to reject hash collisions.
+struct LayoutEntry {
     format: FormatKey,
     text: Box<str>,
     align: Align,
-    /// Box size in `1 / SQUIRCLE_QUANT` DIPs.
+    /// Box size in `1 / SQUIRCLE_QUANT` DIPs ([`MEASURE_BOX`] for measure entries).
     w: u32,
     h: u32,
+    layout: IDWriteTextLayout,
+    /// Advance width of measure entries.
+    width: f32,
 }
 
-/// Two-generation text layout cache (same scheme as [`GenCache`]).
+/// Two-generation text layout cache (same scheme as [`GenCache`]), keyed by a `u64` hash of
+/// `(format, text, align, w, h)` so lookups never build an owned key.
 #[derive(Default)]
 struct LayoutCache {
-    hot: HashMap<LayoutKey, IDWriteTextLayout>,
-    cold: HashMap<LayoutKey, IDWriteTextLayout>,
+    hot: HashMap<u64, LayoutEntry>,
+    cold: HashMap<u64, LayoutEntry>,
 }
 
 impl LayoutCache {
-    fn get(&mut self, key: &LayoutKey) -> Option<IDWriteTextLayout> {
-        if let Some(l) = self.hot.get(key) {
-            return Some(l.clone());
-        }
-        let (k, l) = self.cold.remove_entry(key)?;
-        self.insert(k, l.clone());
-        Some(l)
+    fn hash(format: &FormatKey, text: &str, align: Align, w: u32, h: u32) -> u64 {
+        let mut st = DefaultHasher::new();
+        format.hash(&mut st);
+        text.hash(&mut st);
+        align.hash(&mut st);
+        w.hash(&mut st);
+        h.hash(&mut st);
+        st.finish()
     }
 
-    fn insert(&mut self, key: LayoutKey, layout: IDWriteTextLayout) {
-        if self.hot.len() >= LAYOUT_GENERATION {
+    fn get(&mut self, hash: u64, format: &FormatKey, text: &str, align: Align, (w, h): (u32, u32)) -> Option<(IDWriteTextLayout, f32)> {
+        let same = |e: &LayoutEntry| e.w == w && e.h == h && e.align == align && *e.text == *text && e.format == *format;
+        if let Some(e) = self.hot.get(&hash).filter(|e| same(e)) {
+            return Some((e.layout.clone(), e.width));
+        }
+        if !self.cold.get(&hash).is_some_and(same) {
+            return None;
+        }
+        let e = self.cold.remove(&hash)?;
+        let hit = (e.layout.clone(), e.width);
+        self.insert(hash, e);
+        Some(hit)
+    }
+
+    fn insert(&mut self, hash: u64, entry: LayoutEntry) {
+        if self.hot.len() >= LAYOUT_GENERATION && !self.hot.contains_key(&hash) {
             self.cold = std::mem::take(&mut self.hot);
         }
-        self.hot.insert(key, layout);
+        self.hot.insert(hash, entry);
     }
 }
 
@@ -1103,6 +1171,30 @@ mod tests {
             near(r, 12.0 - wd * 0.5, 1e-4);
         }
         assert_eq!(stroke_layout(&rect, 0.0, 2.0, 96.0).2, 0.0);
+    }
+
+    #[test]
+    fn measure_is_cached_interned_and_matches_a_fresh_layout() {
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&aether_types::Config::default());
+        let w = gfx.measure(&tokens, "Wi-Fi 42%", FontRole::Body);
+        assert!(w > 10.0);
+        assert_eq!(gfx.measure(&tokens, "Wi-Fi 42%", FontRole::Body), w);
+        assert!(gfx.measure(&tokens, "Wi-Fi 42% ", FontRole::Body) > w, "trailing whitespace counts");
+        assert!(gfx.measure(&tokens, "Wi-Fi 42%", FontRole::Title) > w);
+        assert_eq!(gfx.measure(&tokens, "", FontRole::Body), 0.0);
+        // Equal families share one interned string across roles.
+        let (a, b) = (gfx.format_key(&tokens, FontRole::Body, "x").0, gfx.format_key(&tokens, FontRole::Small, "x").0);
+        assert!(Arc::ptr_eq(&a.family, &b.family));
+        // Draw layouts and measures of the same text are separate entries.
+        assert!(gfx.text_layout(&tokens, FontRole::Body, "Wi-Fi 42%", Align::Left, (100.0, 20.0)).is_some());
+        assert_eq!(gfx.layouts.lock().hot.len(), 5);
+        // Bounded like the other caches.
+        for i in 0..(3 * LAYOUT_GENERATION) {
+            gfx.measure(&tokens, &format!("{i}"), FontRole::Body);
+        }
+        let c = gfx.layouts.lock();
+        assert!(c.hot.len() + c.cold.len() <= 2 * LAYOUT_GENERATION);
     }
 
     #[test]
