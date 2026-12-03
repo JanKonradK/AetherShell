@@ -6,7 +6,12 @@
 //!   BEFORE mutating Explorer and refuses to mutate if the out-of-process `--guard` watchdog fails to start.
 //! - Clean exit and crash recovery restore the recorded state via `ShowWindowAsync` and retain the
 //!   journal whenever Explorer is unavailable or rejects restoration.
-//! - `trigger_notification_center()` uses `HOOK_TAG`-tagged `Win+N` (Probe C verified).
+//! - `trigger_notification_center()` uses `HOOK_TAG`-tagged `Win+N` (Probe C verified), or
+//!   `ms-actioncenter:` while the read-only `NoWinKeys` policy makes Explorer ignore Win chords.
+//! - v5.1 Full Shell desktop icons: the journal records `desktop_icons_hidden` BEFORE the icons are
+//!   hidden; every restore path (exit, `WM_ENDSESSION`, guard EOF, startup recovery) shows them again.
+//!   The journal keeps its v5.0 file name and only gains `#[serde(default)]` fields, so a v5.0
+//!   build still parses it after a downgrade (trap T5).
 //! - `Replace` = verified `ABS_AUTOHIDE` + `SW_HIDE`: auto-hide releases the 48 px work-area strip
 //!   Explorer would otherwise keep reserved for a hidden taskbar.
 //! - Every auto-hide write is read back through `ABM_GETSTATE`; a mismatch is an error, never `true`.
@@ -50,6 +55,23 @@ pub struct TaskbarJournal {
     pub prev_autohide: bool,
     pub owner_pid: u32,
     pub written_epoch: u64,
+    /// v5.1: AetherShell hid the Explorer desktop icons (restored with the taskbar). Additive
+    /// field: v5.0 ignores it, and v5.0 journals read as `false`.
+    #[serde(default)]
+    pub desktop_icons_hidden: bool,
+}
+
+impl TaskbarJournal {
+    fn new(mode: TaskbarMode, prev_autohide: bool, desktop_icons_hidden: bool) -> Self {
+        Self {
+            schema_version: 1,
+            mode,
+            prev_autohide,
+            owner_pid: std::process::id(),
+            written_epoch: chrono::Utc::now().timestamp().max(0) as u64,
+            desktop_icons_hidden,
+        }
+    }
 }
 
 /// 10-second Keep/Revert guard for opt-in taskbar mode transitions.
@@ -99,6 +121,8 @@ impl TaskbarConfirmGuard {
 #[derive(Default)]
 pub struct TaskbarController {
     current_mode: TaskbarMode,
+    /// AetherShell hid the desktop icons (journaled).
+    icons_hidden: bool,
     guard: Option<GuardHandle>,
     pub confirm_guard: TaskbarConfirmGuard,
 }
@@ -117,8 +141,13 @@ impl TaskbarController {
             return Ok(());
         }
         if mode == TaskbarMode::Untouched {
-            restore_from_journal()?;
-            self.guard = None;
+            if self.icons_hidden {
+                // Icons stay hidden: put the taskbar back but keep the journal for the icons.
+                restore_taskbar_keep_icons(&default_journal_path())?;
+            } else {
+                restore_from_journal()?;
+                self.guard = None;
+            }
             self.current_mode = TaskbarMode::Untouched;
             set_active(TaskbarMode::Untouched, false);
             return Ok(());
@@ -135,23 +164,14 @@ impl TaskbarController {
             return Err("Explorer taskbar window unavailable".into());
         }
 
-        let journal = TaskbarJournal {
-            schema_version: 1,
-            mode,
-            prev_autohide,
-            owner_pid: std::process::id(),
-            written_epoch: chrono::Utc::now().timestamp().max(0) as u64,
-        };
+        let journal = TaskbarJournal::new(mode, prev_autohide, self.icons_hidden);
         write_journal_at(&journal_path, &journal)?;
 
-        if self.guard.is_none() {
-            let Some(guard) = spawn_guard() else {
-                if !had_journal {
-                    let _ = fs::remove_file(&journal_path);
-                }
-                return Err("Taskbar watchdog could not start; taskbar left untouched".into());
-            };
-            self.guard = Some(guard);
+        if let Err(e) = self.ensure_guard() {
+            if !had_journal {
+                let _ = fs::remove_file(&journal_path);
+            }
+            return Err(format!("{e}; taskbar left untouched"));
         }
 
         let applied = match mode {
@@ -175,14 +195,124 @@ impl TaskbarController {
         Ok(())
     }
 
+    fn ensure_guard(&mut self) -> Result<(), String> {
+        if self.guard.is_none() {
+            self.guard = Some(spawn_guard().ok_or("Taskbar watchdog could not start")?);
+        }
+        Ok(())
+    }
+
+    /// Whether AetherShell currently hides the desktop icons.
+    #[allow(dead_code)] // TODO(seam): W2A wires this up.
+    pub fn desktop_icons_hidden(&self) -> bool {
+        self.icons_hidden
+    }
+
+    /// Full Shell desktop icons. Hiding journals `desktop_icons_hidden` and starts the watchdog
+    /// BEFORE touching Explorer, so a crash always shows them again; a user who already hides icons
+    /// in Explorer is left alone (nothing to hide, nothing to restore later).
+    pub fn set_desktop_icons_hidden(&mut self, hide: bool) -> Result<(), String> {
+        if hide == self.icons_hidden {
+            if hide {
+                // Explorer may have recreated the desktop: assert again, journal untouched.
+                aether_system::desktop_icons::set_hidden(true)?;
+            }
+            return Ok(());
+        }
+        let path = default_journal_path();
+        if !hide {
+            restore_icons()?;
+            self.icons_hidden = false;
+            ICONS_HIDDEN.with(|c| c.set(false));
+            return match read_journal_at(&path) {
+                // The taskbar still needs its journal: keep it, without the icons flag.
+                Some(mut j) if self.current_mode != TaskbarMode::Untouched => {
+                    j.desktop_icons_hidden = false;
+                    write_journal_at(&path, &j)
+                }
+                Some(_) => {
+                    self.guard = None;
+                    remove_journal(&path)
+                }
+                None => Ok(()),
+            };
+        }
+        if aether_system::desktop_icons::user_hides_icons() {
+            return Ok(());
+        }
+        let had_journal = path.exists();
+        let journal = match read_journal_at(&path) {
+            Some(j) => TaskbarJournal { desktop_icons_hidden: true, ..j },
+            // Taskbar untouched: record its live auto-hide so a v5.0 restore of this journal is a no-op.
+            None => TaskbarJournal::new(self.current_mode, query_autohide_state().unwrap_or(false), true),
+        };
+        write_journal_at(&path, &journal)?;
+        let undo = |path: &Path| {
+            if had_journal {
+                let _ = write_journal_at(path, &TaskbarJournal { desktop_icons_hidden: false, ..journal.clone() });
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        };
+        if let Err(e) = self.ensure_guard() {
+            undo(&path);
+            return Err(format!("{e}; desktop icons left visible"));
+        }
+        if let Err(e) = aether_system::desktop_icons::set_hidden(true) {
+            undo(&path);
+            if self.current_mode == TaskbarMode::Untouched {
+                self.guard = None;
+            }
+            return Err(format!("Desktop icons: {e}"));
+        }
+        self.icons_hidden = true;
+        ICONS_HIDDEN.with(|c| c.set(true));
+        Ok(())
+    }
+
+    /// Clean exit / `WM_ENDSESSION`: taskbar and desktop icons back exactly as journaled.
     pub fn restore_on_exit(&mut self) {
-        if self.current_mode != TaskbarMode::Untouched {
+        if self.current_mode != TaskbarMode::Untouched || self.icons_hidden {
             let _ = restore_from_journal();
             self.current_mode = TaskbarMode::Untouched;
+            self.icons_hidden = false;
         }
+        ICONS_HIDDEN.with(|c| c.set(false));
         set_active(TaskbarMode::Untouched, false);
         self.guard = None;
     }
+}
+
+/// Shows the desktop icons again unless the user hides them in Explorer anyway.
+fn restore_icons() -> Result<(), String> {
+    if aether_system::desktop_icons::user_hides_icons() {
+        return Ok(());
+    }
+    aether_system::desktop_icons::set_hidden(false).map(|_| ())
+}
+
+fn remove_journal(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("journal remove: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// `apply_mode(Untouched)` while the icons stay hidden: shows the trays, restores auto-hide, and
+/// rewrites the journal as `Untouched` with the live auto-hide state (a later restore, also by
+/// v5.0, then only shows the icons / changes nothing).
+fn restore_taskbar_keep_icons(path: &Path) -> Result<(), String> {
+    let Some(j) = read_journal_at(path) else { return Ok(()) };
+    if j.mode != TaskbarMode::Untouched {
+        let trays = collect_tray_hwnds();
+        if trays.is_empty() {
+            return Err("Explorer taskbar unavailable; retaining journal".into());
+        }
+        show_tray_hwnds(&trays);
+        set_autohide_state(j.prev_autohide)
+            .map_err(|e| format!("Could not restore taskbar auto-hide ({e}); retaining journal"))?;
+    }
+    write_journal_at(path, &TaskbarJournal { mode: TaskbarMode::Untouched, ..j })
 }
 
 thread_local! {
@@ -198,11 +328,14 @@ thread_local! {
     /// Watcher rate limit: window start and hides performed in it.
     static HIDE_BUDGET: Cell<Option<(Instant, u32)>> = const { Cell::new(None) };
     /// Pending reassert retry timers (thread timers, `hwnd = NULL`).
-    static RETRY_TIMERS: Cell<[usize; 2]> = const { Cell::new([0, 0]) };
+    static RETRY_TIMERS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    /// The controller hides the desktop icons (mirrors `TaskbarController::icons_hidden`).
+    static ICONS_HIDDEN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Retry schedule after `TaskbarCreated` / `WM_DISPLAYCHANGE`.
-const RETRY_MS: [u32; 2] = [500, 2_000];
+/// Retry schedule after `TaskbarCreated` / `WM_DISPLAYCHANGE`; the 5 s pass catches 24H2
+/// secondary trays and desktop windows that Explorer recreates late.
+const RETRY_MS: [u32; 3] = [500, 2_000, 5_000];
 /// Immediate re-hides allowed per window before the watcher defers to [`reassert`].
 const HIDE_BURST: u32 = 4;
 const HIDE_WINDOW: Duration = Duration::from_secs(1);
@@ -222,11 +355,11 @@ pub fn active_mode() -> TaskbarMode {
     ACTIVE.with(Cell::get)
 }
 
-/// `TaskbarCreated` / `WM_DISPLAYCHANGE`: re-applies the active mode now, then again at 0.5 s and
-/// 2 s (Explorer recreates secondary trays late). Calls within the window are debounced: the retry
-/// schedule restarts instead of stacking.
+/// `TaskbarCreated` / `WM_DISPLAYCHANGE`: re-applies the active mode (and hidden desktop icons)
+/// now, then again at 0.5 s, 2 s and 5 s (Explorer recreates secondary trays and the desktop
+/// late). Calls within the window are debounced: the retry schedule restarts instead of stacking.
 pub fn reassert() {
-    if ACTIVE.with(Cell::get) == TaskbarMode::Untouched {
+    if ACTIVE.with(Cell::get) == TaskbarMode::Untouched && !ICONS_HIDDEN.with(Cell::get) {
         return;
     }
     let _ = reassert_now();
@@ -243,8 +376,9 @@ fn schedule_retries() {
                 *id = 0;
             }
         }
-        ids[0] = SetTimer(None, 0, RETRY_MS[0], Some(on_retry_timer));
-        ids[1] = SetTimer(None, 0, RETRY_MS[1], Some(on_retry_timer));
+        for (id, ms) in ids.iter_mut().zip(RETRY_MS) {
+            *id = SetTimer(None, 0, ms, Some(on_retry_timer));
+        }
     }
     RETRY_TIMERS.with(|t| t.set(ids));
 }
@@ -252,7 +386,7 @@ fn schedule_retries() {
 unsafe extern "system" fn on_retry_timer(_: HWND, _: u32, id: usize, _: u32) {
     let _ = KillTimer(None, id);
     let mut ids = RETRY_TIMERS.with(Cell::get);
-    let last = ids[1] == id;
+    let last = ids[ids.len() - 1] == id;
     for slot in ids.iter_mut() {
         if *slot == id {
             *slot = 0;
@@ -270,32 +404,34 @@ unsafe extern "system" fn on_retry_timer(_: HWND, _: u32, id: usize, _: u32) {
 /// the cached previous state if it vanished), verified auto-hide, trays hidden for `Replace`.
 fn reassert_now() -> Result<(), String> {
     let mode = ACTIVE.with(Cell::get);
-    if mode == TaskbarMode::Untouched || PEEKING.with(Cell::get) {
+    let icons = ICONS_HIDDEN.with(Cell::get);
+    if (mode == TaskbarMode::Untouched && !icons) || PEEKING.with(Cell::get) {
         return Ok(());
+    }
+    let path = default_journal_path();
+    if read_journal_at(&path).is_none() {
+        let prev = if mode == TaskbarMode::Untouched {
+            query_autohide_state().unwrap_or(false)
+        } else {
+            PREV_AUTOHIDE.with(Cell::get)
+        };
+        write_journal_at(&path, &TaskbarJournal::new(mode, prev, icons))?;
+    }
+    // Explorer restarts with its icons visible: hide them again (journal already says so).
+    let icons_result = if icons { aether_system::desktop_icons::set_hidden(true).map(|_| ()) } else { Ok(()) };
+    if mode == TaskbarMode::Untouched {
+        return icons_result;
     }
     let trays = collect_tray_hwnds();
     if trays.is_empty() {
         return Err("Explorer taskbar unavailable".into());
-    }
-    let path = default_journal_path();
-    if read_journal_at(&path).is_none() {
-        write_journal_at(
-            &path,
-            &TaskbarJournal {
-                schema_version: 1,
-                mode,
-                prev_autohide: PREV_AUTOHIDE.with(Cell::get),
-                owner_pid: std::process::id(),
-                written_epoch: chrono::Utc::now().timestamp().max(0) as u64,
-            },
-        )?;
     }
     set_autohide_state(true)?;
     if mode == TaskbarMode::Replace {
         hide_tray_hwnds(&trays);
     }
     sync_show_hook(mode == TaskbarMode::Replace);
-    Ok(())
+    icons_result
 }
 
 /// Whether the hidden tray is currently peeking.
@@ -461,21 +597,40 @@ pub fn restore_from_journal_at(path: &Path, expected_owner: Option<u32>) -> Resu
             return Ok(false);
         }
     }
-    let tray_hwnds = collect_tray_hwnds();
-    if tray_hwnds.is_empty() {
-        return Err("Explorer taskbar unavailable; retaining journal".into());
+    if j.mode != TaskbarMode::Untouched {
+        let tray_hwnds = collect_tray_hwnds();
+        if tray_hwnds.is_empty() {
+            return Err("Explorer taskbar unavailable; retaining journal".into());
+        }
+        show_tray_hwnds(&tray_hwnds);
+        set_autohide_state(j.prev_autohide)
+            .map_err(|e| format!("Could not restore taskbar auto-hide ({e}); retaining journal"))?;
     }
-    show_tray_hwnds(&tray_hwnds);
-    set_autohide_state(j.prev_autohide)
-        .map_err(|e| format!("Could not restore taskbar auto-hide ({e}); retaining journal"))?;
+    if j.desktop_icons_hidden {
+        restore_icons().map_err(|e| format!("Could not show desktop icons ({e}); retaining journal"))?;
+    }
     let _ = fs::remove_file(path);
     Ok(true)
+}
+
+/// Whether the journal at `path` (if readable) records hidden desktop icons for `owner_pid`.
+pub fn journal_hides_icons(path: &Path, owner_pid: Option<u32>) -> bool {
+    read_journal_at(path).is_some_and(|j| j.desktop_icons_hidden && owner_pid.is_none_or(|o| o == j.owner_pid))
+}
+
+/// Last resort when a journal can't be replayed: shows the desktop icons (the safe direction).
+pub fn show_desktop_icons() -> bool {
+    restore_icons().is_ok()
 }
 
 /// Emergency CLI recovery (`--restore-taskbar`): replays the journal if present, and always makes
 /// sure every tray window is visible (even when the journal is corrupt).
 pub fn restore_taskbar_emergency() -> Result<(), String> {
+    let icons = journal_hides_icons(&default_journal_path(), None);
     let journal = restore_from_journal();
+    if icons && journal.is_err() {
+        let _ = show_desktop_icons();
+    }
     let shown = show_hidden_trays();
     match journal {
         Ok(_) => Ok(()),
@@ -509,8 +664,34 @@ pub fn probe_os_state() -> Option<(bool, bool)> {
     Some((autohide, visible))
 }
 
-/// Sends `HOOK_TAG`-tagged `Win+N` (`SendInput`) to open Windows 11 Notification Center (Probe C verified).
+/// How Windows' Notification Center is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationRoute {
+    /// `HOOK_TAG`-tagged synthetic `Win+N` (Probe C verified).
+    WinN,
+    /// `ms-actioncenter:`: Explorer ignores synthetic Win chords under the `NoWinKeys` policy.
+    ActionCenterUri,
+}
+
+/// Route for the current (read-only) Explorer key policy.
+pub fn notification_route(policy: &aether_types::WinKeysPolicy) -> NotificationRoute {
+    if policy.no_win_keys() {
+        NotificationRoute::ActionCenterUri
+    } else {
+        NotificationRoute::WinN
+    }
+}
+
+/// Opens the Windows 11 Notification Center: `ms-actioncenter:` while `NoWinKeys` is set (read
+/// through `aether_system::policy`, never written), else a `HOOK_TAG`-tagged `Win+N`.
 pub fn trigger_notification_center() -> Result<(), String> {
+    match notification_route(&aether_system::policy::win_keys_policy()) {
+        NotificationRoute::ActionCenterUri => aether_system::open_file("ms-actioncenter:"),
+        NotificationRoute::WinN => send_win_n(),
+    }
+}
+
+fn send_win_n() -> Result<(), String> {
     let kb = |vk: u16, flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -670,6 +851,7 @@ mod tests {
             prev_autohide: false,
             owner_pid: 42,
             written_epoch: 1_700_000_000,
+            desktop_icons_hidden: false,
         };
         write_journal_at(&path, &j).unwrap();
         assert_eq!(read_journal_at(&path), Some(j.clone()));
@@ -685,6 +867,69 @@ mod tests {
         assert!(path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The v5.0 journal struct, verbatim: a downgraded build must still parse what v5.1 writes.
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct V50Journal {
+        schema_version: u32,
+        mode: TaskbarMode,
+        prev_autohide: bool,
+        owner_pid: u32,
+        written_epoch: u64,
+    }
+
+    #[test]
+    fn v51_journal_stays_readable_by_v50_and_reads_v50_journals() {
+        let (dir, path) = temp_journal("compat");
+        assert_eq!(path.file_name().unwrap(), "taskbar-journal.json");
+        assert!(default_journal_path().ends_with(Path::new("AetherShell").join("taskbar-journal.json")));
+        let v51 = TaskbarJournal {
+            schema_version: 1,
+            mode: TaskbarMode::Replace,
+            prev_autohide: true,
+            owner_pid: 7,
+            written_epoch: 1_800_000_000,
+            desktop_icons_hidden: true,
+        };
+        write_journal_at(&path, &v51).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"desktop_icons_hidden\": true"));
+        let old: V50Journal = serde_json::from_str(&raw).expect("v5.0 parses the v5.1 journal");
+        assert_eq!((old.mode, old.prev_autohide, old.owner_pid), (TaskbarMode::Replace, true, 7));
+
+        let v50_raw = r#"{"schema_version":1,"mode":"auto_hide","prev_autohide":false,"owner_pid":9,"written_epoch":1}"#;
+        let new: TaskbarJournal = serde_json::from_str(v50_raw).expect("v5.1 parses a v5.0 journal");
+        assert_eq!((new.mode, new.desktop_icons_hidden), (TaskbarMode::AutoHide, false));
+
+        assert!(journal_hides_icons(&path, Some(7)) && journal_hides_icons(&path, None));
+        assert!(!journal_hides_icons(&path, Some(8)), "another owner's journal");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn untouched_journal_without_icons_restores_without_explorer() {
+        let (dir, path) = temp_journal("untouched");
+        write_journal_at(&path, &TaskbarJournal::new(TaskbarMode::Untouched, false, false)).unwrap();
+        assert_eq!(restore_from_journal_at(&path, Some(std::process::id())), Ok(true));
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_win_keys_policy_opens_the_action_center_uri() {
+        let mut p = aether_types::WinKeysPolicy::default();
+        assert_eq!(notification_route(&p), NotificationRoute::WinN);
+        p.hklm_no_win_keys = true;
+        assert_eq!(notification_route(&p), NotificationRoute::ActionCenterUri);
+        p = aether_types::WinKeysPolicy { hkcu_no_win_keys: true, ..Default::default() };
+        assert_eq!(notification_route(&p), NotificationRoute::ActionCenterUri);
+    }
+
+    #[test]
+    fn retries_cover_late_secondary_trays() {
+        assert_eq!(RETRY_MS, [500, 2_000, 5_000]);
     }
 
     #[test]
@@ -711,7 +956,7 @@ mod tests {
         // No-ops while untouched: no timers, no hook, no journal writes.
         reassert();
         peek_tray(true);
-        assert!(RETRY_TIMERS.with(Cell::get) == [0, 0] && SHOW_HOOK.with(Cell::get).is_none());
+        assert!(RETRY_TIMERS.with(Cell::get) == [0; 3] && SHOW_HOOK.with(Cell::get).is_none());
         assert!(!PEEKING.with(Cell::get));
     }
 

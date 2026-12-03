@@ -376,6 +376,31 @@ pub fn copy_files_to_clipboard(hwnd: Option<HWND>, paths: &[String]) -> std::res
     write_clipboard(hwnd, &ClipPayload::files(paths.to_vec(), true))
 }
 
+/// The Quick Captures "Copy" payload for one capture: `CF_HDROP` (+ drop effect) so chat apps and
+/// Explorer paste the file, plus `"PNG"` and `CF_DIBV5` so image editors paste pixels. Errors when
+/// the file is gone or the image can't be decoded (a capture always is one).
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+pub fn capture_payload(path: &Path) -> std::result::Result<ClipPayload, String> {
+    let meta = std::fs::metadata(path).map_err(|_| "Screenshot not found".to_string())?;
+    if !meta.is_file() {
+        return Err("Screenshot not found".into());
+    }
+    let text = path.to_str().ok_or("Screenshot path isn't valid Unicode")?;
+    let payload = build_image_clip_payload(text);
+    if payload.dibv5.is_none() || payload.png.is_none() {
+        return Err("Couldn't read that screenshot".into());
+    }
+    Ok(payload)
+}
+
+/// Copies a capture so it pastes everywhere: `CF_HDROP` + `PNG` + `CF_DIBV5` written in a single
+/// `OpenClipboard` session ([`write_clipboard`]). Not self-tagged: the copy lands in clipboard
+/// history like any other. Decodes the image: call off the UI thread for large captures.
+#[allow(dead_code)] // TODO(seam): W2A wires this up.
+pub fn copy_capture(path: &Path) -> std::result::Result<(), String> {
+    write_clipboard(None, &capture_payload(path)?)
+}
+
 /// Outcome of a modal OLE drag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragResult {
@@ -703,6 +728,34 @@ impl IDropSource_Impl for HdropDropSource_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_payload_carries_files_png_and_dibv5_in_one_session() {
+        let dir = std::env::temp_dir().join(format!("aether-copy-capture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255])).save(&png).unwrap();
+        let p = capture_payload(&png).unwrap();
+        assert_eq!(p.formats(), [ClipFormat::Hdrop, ClipFormat::PreferredDropEffect, ClipFormat::DibV5, ClipFormat::Png]);
+        assert_eq!(p.paths, [png.to_string_lossy().into_owned()]);
+        assert!(!p.self_tag, "captures enter clipboard history");
+        assert_eq!(p.png.as_deref(), Some(std::fs::read(&png).unwrap().as_slice()), "PNG bytes verbatim");
+        let dib = p.dibv5.unwrap();
+        assert_eq!(dib.len(), BITMAPV5HEADER_LEN + 3 * 2 * 4);
+        assert_eq!(&dib[BITMAPV5HEADER_LEN..BITMAPV5HEADER_LEN + 4], &[30, 20, 10, 255], "BGRA");
+
+        let jpg = dir.join("shot.jpg");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&jpg).unwrap();
+        let p = capture_payload(&jpg).unwrap();
+        assert!(p.png.as_deref().is_some_and(|b| b.starts_with(b"\x89PNG")), "JPEG re-encoded as PNG");
+
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, b"not an image").unwrap();
+        assert!(capture_payload(&txt).is_err());
+        assert_eq!(capture_payload(&dir.join("missing.png")).unwrap_err(), "Screenshot not found");
+        assert!(copy_capture(&dir.join("missing.png")).is_err(), "never touches the clipboard on error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn drag_out_flag_is_scoped() {
