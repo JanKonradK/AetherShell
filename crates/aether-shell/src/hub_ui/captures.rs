@@ -132,7 +132,7 @@ pub struct EmptyState {
 }
 
 pub fn empty_copy(filter: MediaFilter, cfg: &Config) -> EmptyState {
-    let snip = || Some(("Take a screenshot", HubAction::OpenPath("ms-screenclip:".into())));
+    let snip = || Some(("Take a screenshot", HubAction::Lens));
     match filter {
         MediaFilter::All => EmptyState {
             glyph: GLYPH_IMAGE,
@@ -766,7 +766,7 @@ mod tests {
         }
         assert_eq!(
             empty_copy(MediaFilter::Screenshots, &cfg).action.unwrap().1,
-            HubAction::OpenPath("ms-screenclip:".into())
+            HubAction::Lens
         );
         let mut custom = cfg.clone();
         custom.media.downloads_dir = Some(r"D:\Dl".into());

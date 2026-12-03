@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use aether_ui::motion::{self as anim, ease_out_cubic, preset, Anim, Spring};
-use aether_ui::motion::{FadeThrough, SmoothScroll};
+use aether_ui::motion::{FadeThrough, FlingTracker, PressFeedback, SmoothScroll};
 use aether_ui::pacer::{self, FrameToken, RateCap, WM_AETHER_FRAME};
 use aether_ui::present::RectPx;
 use crate::app::{self, with_app, App, Toast};
@@ -32,6 +32,11 @@ use crate::worker::{self, VolTarget, WM_APP_DISMISS, WM_APP_HUB_MENU, WM_APP_RED
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TICK: usize = 1;
+/// One-shot: a precision-touchpad gesture ended (no delta for [`FLING_IDLE_MS`]) → fling.
+const TIMER_FLING: usize = 4;
+const FLING_IDLE_MS: u32 = 60;
+/// Smallest hit region that counts as a card for press feedback (DIPs).
+const CARD_MIN: (f32, f32) = (96.0, 40.0);
 /// Header tooltip delay.
 const TIMER_TIP: usize = 3;
 /// Context menu action ids start here; `id - base` indexes `Hub.menu_actions`.
@@ -117,6 +122,12 @@ pub struct Hub {
     /// Header button under the pointer (tooltip target).
     tip_hover: Option<HubAction>,
     tip_warm_until: Option<Instant>,
+    /// Precision-touchpad deltas of the current gesture (fling on release).
+    fling: FlingTracker,
+    wheel_at: Option<Instant>,
+    /// Press tint on the card under the pointer (tint only: cards never scale).
+    press: PressFeedback<u64>,
+    pressed: Option<Rect>,
 }
 
 /// Selection change applied on button-up (so a press can still start a drag).
@@ -255,6 +266,10 @@ impl Default for Hub {
             file_drag: None,
             ole_dragging: false,
             did_ole_drag: false,
+            fling: FlingTracker::default(),
+            wheel_at: None,
+            press: PressFeedback::default(),
+            pressed: None,
             pending_click: None,
             policy: AutoHide::new(autohide::Kind::Hub),
             menu_actions: Vec::new(),
@@ -362,8 +377,16 @@ impl App {
         };
         // Pixel scroll: whole device pixels, so text never shimmers while gliding.
         let scale = self.hub_scale();
-        let scroll = (hub.scroll.offset() * scale).round() / scale;
-        let (c, content) = hub_ui::build_with(&view, self.hub_height(), scroll, hub.mouse, &fx);
+        // Rubber band past an edge moves the content visually only (hits follow the drawn rows).
+        let scroll = ((hub.scroll.offset() + hub.scroll.overscroll()) * scale).round() / scale;
+        let (mut c, content) = hub_ui::build_with(&view, self.hub_height(), scroll, hub.mouse, &fx);
+        if let Some(r) = hub.pressed {
+            let t = hub.press.tint(card_key(r));
+            if t > 0.004 {
+                let ink = aether_types::ThemePalette::with_alpha(c.pal.text, (t * 20.0).round().clamp(0.0, 255.0) as u8);
+                c.fill(r, 12.0f32.min(0.4 * r.w.min(r.h)), ink);
+            }
+        }
         Scene { cmds: c.cmds, hits: c.hits, content }
     }
 
@@ -914,11 +937,12 @@ pub fn show(tab: HubTab) {
     }
     publish_tab(Some(tab));
     install_fg_hook();
+    // 1 Hz clock / meters: a pausable timer (stops while the session is locked).
+    crate::frame::arm_timer(hwnd, TIMER_TICK, 1000, None);
     // SAFETY: own window, nothing borrowed.
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
-        SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
         if !passive {
             let _ = SetForegroundWindow(hwnd);
         }
@@ -971,7 +995,13 @@ pub fn hide() {
         a.hub.move_drag = None;
     });
     publish_tab(None);
-    app::stop_timer(hwnd, TIMER_TICK);
+    crate::frame::disarm_timer(hwnd, TIMER_TICK);
+    crate::frame::disarm_timer(hwnd, TIMER_FLING);
+    with_app(|a| {
+        a.hub.fling.reset();
+        a.hub.press.release_all();
+        a.hub.pressed = None;
+    });
     if animate {
         start_frames(hwnd);
     } else {
@@ -1023,8 +1053,16 @@ fn frame(hwnd: HWND, dt: f32) {
         let h = &mut a.hub;
         let fading = !h.motion.settled();
         let scrolling = h.scroll.is_moving();
-        let other = !h.rail.settled() || !h.hero.settled() || h.fade.is_moving();
-        let moving = h.motion.step(dt) | h.scroll.step(dt) | h.rail.step(dt) | h.hero.step(dt, RATE_HERO) | h.fade.step(dt);
+        let other = !h.rail.settled() || !h.hero.settled() || h.fade.is_moving() || h.press.is_moving();
+        let moving = h.motion.step(dt)
+            | h.scroll.step(dt)
+            | h.rail.step(dt)
+            | h.hero.step(dt, RATE_HERO)
+            | h.fade.step(dt)
+            | h.press.step(dt);
+        if !h.press.is_moving() && h.press.tint(h.pressed.map_or(0, card_key)) <= 0.0 {
+            h.pressed = None;
+        }
         let gone = !h.visible && h.motion.gone();
         let work = frame_work(fading, scrolling, other);
         match work {
@@ -1253,6 +1291,10 @@ fn act(action: HubAction) {
             elevated(move || worker::request_use_global_cap(exe, cap));
         }
         HubAction::OpenPath(path) => app::open_target(path),
+        HubAction::Lens => {
+            hide();
+            app::launch_lens("--lens");
+        }
         HubAction::Reveal(path) => app::open_in_manager(None, path, true),
         HubAction::Filter(f) => {
             with_app(|a| {
@@ -1491,7 +1533,7 @@ fn kill(pid: u32, name: String) {
     }
 }
 
-fn shot(op: ShotOp, path: String) {
+pub(crate) fn shot(op: ShotOp, path: String) {
     let shared = app::shared();
     match op {
         ShotOp::Copy => shared.run(move || sys::copy_image_to_clipboard(&path).map(|_| "Image copied".into())),
@@ -1950,11 +1992,65 @@ fn end_drag(hwnd: HWND) -> bool {
     true
 }
 
+/// Press-feedback key of a card rect.
+fn card_key(r: Rect) -> u64 {
+    (u64::from(r.x.to_bits()) << 32) ^ u64::from(r.y.to_bits()) ^ (u64::from(r.w.to_bits()) << 16)
+}
+
+/// Starts the press tint on the card under `p` (rows and buttons keep their own feedback).
+fn press_card(hwnd: HWND, p: (f32, f32)) {
+    let pressed = with_app(|a| {
+        let r = hit_region(&a.hub.hits, p).map(|(r, _)| *r).filter(|r| r.w >= CARD_MIN.0 && r.h >= CARD_MIN.1)?;
+        a.hub.press.set_animate(app::animations());
+        a.hub.press.press(card_key(r));
+        a.hub.pressed = Some(r);
+        Some(())
+    })
+    .flatten();
+    if pressed.is_some() {
+        start_frames(hwnd);
+    }
+}
+
+fn release_card(hwnd: HWND) {
+    let any = with_app(|a| {
+        a.hub.press.release_all();
+        a.hub.pressed.is_some()
+    });
+    if any == Some(true) {
+        start_frames(hwnd);
+    }
+}
+
+/// End of a precision-touchpad gesture: the list keeps going with the finger's speed.
+fn fling_end(hwnd: HWND) {
+    crate::frame::disarm_timer(hwnd, TIMER_FLING);
+    let moving = with_app(|a| {
+        let v = a.hub.fling.velocity();
+        a.hub.fling.reset();
+        a.hub.wheel_at = None;
+        a.hub.scroll.fling(v);
+        a.hub.scroll.is_moving()
+    });
+    if moving == Some(true) {
+        start_frames(hwnd);
+    }
+}
+
 fn wheel(hwnd: HWND, delta: i16) {
+    let precise = i32::from(delta).abs() < 120;
     let moved = with_app(|a| {
         let max = hub_ui::max_scroll(a.hub.content, a.hub_height());
         a.hub.scroll.set_max(max);
         a.hub.scroll.set_animate(app::animations());
+        if precise {
+            let now = Instant::now();
+            let dt = a.hub.wheel_at.map_or(1.0, |t| now.duration_since(t).as_secs_f32());
+            a.hub.wheel_at = Some(now);
+            a.hub.fling.push(dt, -(f32::from(delta) / 120.0) * WHEEL_STEP);
+        } else {
+            a.hub.fling.reset();
+        }
         let (before, offset) = (a.hub.scroll.target(), a.hub.scroll.offset());
         a.hub.scroll.wheel(delta as i32, WHEEL_STEP);
         let moved = a.hub.scroll.target() != before || a.hub.scroll.offset() != offset;
@@ -1965,6 +2061,9 @@ fn wheel(hwnd: HWND, delta: i16) {
         moved.then_some(a.hub.scroll.is_moving())
     })
     .flatten();
+    if precise {
+        crate::frame::arm_timer(hwnd, TIMER_FLING, FLING_IDLE_MS, None);
+    }
     if moved == Some(true) {
         start_frames(hwnd);
     }
@@ -2240,6 +2339,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         sync_tooltip(hwnd);
                     }
                     TIMER_TICK if with_app(tick) == Some(true) => app::invalidate(hwnd),
+                    TIMER_FLING => fling_end(hwnd),
                     _ => {}
                 }
                 return LRESULT(0);
@@ -2289,6 +2389,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 hide_tip(hwnd);
                 if let Some(p) = with_app(|a| app::mouse_dip(lp, a.hub_scale())) {
                     begin_drag(hwnd, p);
+                    press_card(hwnd, p);
                 }
                 return LRESULT(0);
             }
@@ -2329,6 +2430,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                release_card(hwnd);
                 if end_move(hwnd) == Some(true) {
                     // The press moved the window; it is not a click.
                     return LRESULT(0);
