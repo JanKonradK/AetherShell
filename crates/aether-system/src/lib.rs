@@ -20,6 +20,7 @@ pub mod recycle;
 pub mod rtss_shm;
 pub mod screenshots;
 pub mod shell_hook;
+pub mod tray_icons;
 pub mod windows_ctl;
 
 pub use aether_types::SystemSnapshot;

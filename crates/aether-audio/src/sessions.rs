@@ -126,7 +126,7 @@ fn targets(dev: &IMMDevice, session_id: &str) -> Result<Vec<ISimpleAudioVolume>,
 pub(crate) fn set_volume(dev: &IMMDevice, session_id: &str, pct: u8) -> Result<(), String> {
     for vol in targets(dev, session_id)? {
         // SAFETY: live interface; a null event context is allowed.
-        unsafe { vol.SetMasterVolume(pct_to_scalar(pct), std::ptr::null()) }
+        unsafe { vol.SetMasterVolume(pct_to_scalar(pct), &crate::AETHER_AUDIO_CONTEXT) }
             .map_err(|e| format!("SetMasterVolume: {e}"))?;
     }
     Ok(())
@@ -139,7 +139,7 @@ pub(crate) fn toggle_mute(dev: &IMMDevice, session_id: &str) -> Result<bool, Str
         // With several matches, follow the first so they all end up in one state.
         let muted = !vols[0].GetMute().map_err(|e| format!("GetMute: {e}"))?.as_bool();
         for vol in &vols {
-            vol.SetMute(muted, std::ptr::null()).map_err(|e| format!("SetMute: {e}"))?;
+            vol.SetMute(muted, &crate::AETHER_AUDIO_CONTEXT).map_err(|e| format!("SetMute: {e}"))?;
         }
         Ok(muted)
     }

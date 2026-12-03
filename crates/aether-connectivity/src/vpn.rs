@@ -464,17 +464,82 @@ fn control_service(name: &str, start: bool) -> Result<(), String> {
     }
 }
 
+/// Slow facts (services, RAS phonebook, Proton install, Tailscale CLI) are reused this long while
+/// the set of up adapters is unchanged.
+const SLOW_FACTS_TTL: Duration = Duration::from_secs(30);
+
+/// Slow facts from the last full scan.
+struct SlowFacts {
+    at: Instant,
+    adapters: u64,
+    services: Vec<Service>,
+    ras_profiles: Vec<String>,
+    proton_installed: bool,
+    tailscale: Option<TailscaleInfo>,
+}
+
+static SLOW: Mutex<Option<SlowFacts>> = Mutex::new(None);
+
+/// Order-independent signature of the up adapters (names + addresses).
+fn adapter_signature(adapters: &[Adapter]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut keys: Vec<String> = adapters
+        .iter()
+        .map(|a| format!("{}
+{}
+{:?}", a.friendly, a.description, a.ipv4))
+        .collect();
+    keys.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    keys.hash(&mut h);
+    h.finish()
+}
+
+/// The Tailscale CLI is only worth spawning while its adapter is up.
+fn tailscale_adapter_up(adapters: &[Adapter]) -> bool {
+    adapters
+        .iter()
+        .any(|a| matches!(classify_adapter(&a.friendly, &a.description), Some((VpnKind::Tailscale, _))))
+}
+
 /// Scan every known VPN source. Missing tools simply contribute no entries.
 ///
-/// May block for up to ~2s when the Tailscale CLI is unresponsive; call off the UI thread.
+/// Same as [`scan_vpns_with`]`(cfg, false)`.
 pub fn scan_vpns(cfg: &VpnConfig) -> VpnSnapshot {
+    scan_vpns_with(cfg, false)
+}
+
+/// Scan VPN sources. Adapters and active RAS connections are always read; services, the RAS
+/// phonebook and the Tailscale CLI are reused for up to 30 s unless `force` is set or the up
+/// adapters changed (pair with [`crate::net_watch::IpChangeWatcher`] for event-driven refresh).
+/// `tailscale.exe` is only queried while a Tailscale adapter is up.
+///
+/// May block for up to ~2s when the Tailscale CLI is unresponsive; call off the UI thread.
+pub fn scan_vpns_with(cfg: &VpnConfig, force: bool) -> VpnSnapshot {
+    let adapters = win::up_adapters();
+    let sig = adapter_signature(&adapters);
+    let ts_up = tailscale_adapter_up(&adapters);
+    let mut slow = SLOW.lock();
+    let fresh = !force && slow.as_ref().is_some_and(|c| c.adapters == sig && c.at.elapsed() < SLOW_FACTS_TTL);
+    if !fresh {
+        *slow = Some(SlowFacts {
+            at: Instant::now(),
+            adapters: sig,
+            services: enum_services(),
+            ras_profiles: ras_entries(),
+            proton_installed: proton_exe(cfg).is_some(),
+            tailscale: if ts_up { query_tailscale() } else { None },
+        });
+    }
+    let c = slow.as_ref().expect("slow facts were just filled");
     let facts = Facts {
-        adapters: win::up_adapters(),
-        services: enum_services(),
-        proton_installed: proton_exe(cfg).is_some(),
-        ras: merge_ras(ras_entries(), &ras_active()),
-        tailscale: query_tailscale(),
+        ras: merge_ras(c.ras_profiles.clone(), &ras_active()),
+        services: c.services.clone(),
+        proton_installed: c.proton_installed,
+        tailscale: if ts_up { c.tailscale.clone() } else { None },
+        adapters,
     };
+    drop(slow);
     build_snapshot(&facts, cfg)
 }
 
@@ -723,7 +788,21 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_cli_only_with_adapter_and_signature_is_order_free() {
+        let ts = adapter("Tailscale", "Tailscale Tunnel");
+        let eth = adapter("Ethernet", "Intel(R) Ethernet");
+        assert!(tailscale_adapter_up(&[eth.clone(), ts.clone()]));
+        assert!(!tailscale_adapter_up(std::slice::from_ref(&eth)));
+        assert_eq!(adapter_signature(&[eth.clone(), ts.clone()]), adapter_signature(&[ts.clone(), eth.clone()]));
+        assert_ne!(adapter_signature(&[eth.clone()]), adapter_signature(&[eth, ts]));
+    }
+
+    #[test]
     fn live_scan_does_not_panic() {
+        let cfg = VpnConfig::default();
+        let a = scan_vpns_with(&cfg, true);
+        let b = scan_vpns_with(&cfg, false);
+        assert_eq!(a.entries.len(), b.entries.len());
         let snap = scan_vpns(&VpnConfig::default());
         eprintln!("{snap:#?}");
         assert_eq!(snap.any_connected, snap.active_name.is_some());

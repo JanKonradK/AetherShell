@@ -58,6 +58,17 @@ fn unknown_ids_are_clean_errors() {
     assert!(m.toggle_device_mute("bogus", AudioFlow::Capture).is_err());
     assert!(m.set_default_device("bogus").is_err());
     assert!(m.set_default_device("").is_err());
+    assert!(m.set_default_device_for("", AudioFlow::Capture).is_err());
+    assert!(m.set_default_input("bogus").is_err());
+    assert!(m.set_device_volume("bogus", AudioFlow::Capture, 10).is_err());
+    // Flow mismatch is refused before anything is written.
+    let snap = m.snapshot();
+    if let Some(out) = snap.outputs.first() {
+        assert!(m.set_default_input(&out.id).unwrap_err().contains("Capture"));
+    }
+    if let Some(inp) = snap.inputs.first() {
+        assert!(m.set_default_device_for(&inp.id, AudioFlow::Render).is_err());
+    }
     assert!(m.set_session_volume("bogus", 50).is_err());
     assert!(m.toggle_session_mute("").is_err());
 }

@@ -84,7 +84,7 @@ fn is_protocol_noise(name: &str) -> bool {
 }
 
 /// Bluetooth MAC embedded in an instance id (GUID groups excluded).
-fn bluetooth_address(instance_id: &str) -> Option<String> {
+pub(crate) fn bluetooth_address(instance_id: &str) -> Option<String> {
     let mut in_guid = false;
     let stripped: String = instance_id
         .chars()
@@ -454,6 +454,22 @@ pub fn scan_devices(audio_outputs: &[AudioDeviceItem]) -> DevicesSnapshot {
     let mut seen = HashSet::new();
     nodes.retain(|n| seen.insert(n.instance_id.to_ascii_uppercase()));
     build_devices(&nodes, audio_outputs)
+}
+
+/// Battery levels of paired Bluetooth devices, by 12-hex-digit upper-case address
+/// (`DEVPKEY_BLUETOOTH_BATTERY` on the device or one of its service nodes).
+pub(crate) fn bluetooth_batteries() -> HashMap<String, u8> {
+    let mut nodes = Vec::new();
+    enumerate(Some(&GUID_DEVCLASS_BLUETOOTH), None, Source::Bluetooth, &mut nodes);
+    enumerate(None, Some("BTHENUM"), Source::Bluetooth, &mut nodes);
+    enumerate(None, Some("BTHLE"), Source::Bluetooth, &mut nodes);
+    let mut out = HashMap::new();
+    for n in &nodes {
+        if let (Some(addr), Some(b)) = (bluetooth_address(&n.instance_id), n.battery) {
+            out.entry(addr).or_insert(b);
+        }
+    }
+    out
 }
 
 /// Open the Windows Bluetooth settings page.

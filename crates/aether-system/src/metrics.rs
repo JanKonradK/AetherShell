@@ -191,17 +191,17 @@ impl MetricsCollector {
             }
         }
 
-        // Processes (census only; no handles).
+        // Processes (census only; no handles). The top N are picked by reference first, so only
+        // those N names are copied; with the gate closed nothing per-process is built at all.
         let top_processes = if opts.top_processes {
-            let entries = census
-                .procs()
-                .iter()
+            let mut top: Vec<ProcessEntry> = top_census_by_memory(census.procs(), TOP_PROCESSES)
+                .into_iter()
                 .map(|p| ProcessEntry { pid: p.pid, name: p.name.to_string(), memory_bytes: p.working_set, cpu_pct: 0.0 })
                 .collect();
-            let mut top = top_by_memory(entries, TOP_PROCESSES);
             self.proc_cpu.fill(&mut top, census, cpus.len());
             top
         } else {
+            self.proc_cpu.reset();
             Vec::new()
         };
         let gpu = self.gpu.collect_with(census, opts.active_game, opts.presentmon_fallback);
@@ -239,6 +239,24 @@ pub(crate) fn push_history(h: &mut VecDeque<f32>, v: f32) {
     h.push_back(v);
 }
 
+/// The `n` largest census entries by working set (ties by pid), without copying any name.
+pub(crate) fn top_census_by_memory(procs: &[crate::census::ProcLite], n: usize) -> Vec<&crate::census::ProcLite> {
+    let order = |a: &&crate::census::ProcLite, b: &&crate::census::ProcLite| {
+        b.working_set.cmp(&a.working_set).then(a.pid.cmp(&b.pid))
+    };
+    let mut v: Vec<&crate::census::ProcLite> = procs.iter().collect();
+    if n == 0 {
+        return Vec::new();
+    }
+    if v.len() > n {
+        v.select_nth_unstable_by(n - 1, order);
+        v.truncate(n);
+    }
+    v.sort_by(order);
+    v
+}
+
+#[cfg(test)]
 pub(crate) fn top_by_memory(mut v: Vec<ProcessEntry>, n: usize) -> Vec<ProcessEntry> {
     v.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes).then(a.pid.cmp(&b.pid)));
     v.truncate(n);
@@ -372,6 +390,13 @@ struct CpuTimes {
 
 impl ProcCpuTracker {
     /// Sets `cpu_pct` (share of all logical cores); a process seen for the first time reads 0.
+    /// Forgets previous samples (the gate closed), so a reopened view never averages over the gap.
+    fn reset(&mut self) {
+        if !self.prev.is_empty() {
+            self.prev = HashMap::new();
+        }
+    }
+
     fn fill(&mut self, procs: &mut [ProcessEntry], census: &Census, logical_cores: usize) {
         let at = census.taken_at();
         let mut next = HashMap::with_capacity(procs.len());
@@ -407,6 +432,30 @@ mod tests {
         assert_eq!(h.len(), HISTORY_LEN);
         assert_eq!(h.front().copied(), Some(40.0));
         assert_eq!(h.back().copied(), Some(99.0));
+    }
+
+    #[test]
+    fn census_top_matches_owned_top_without_copies() {
+        use crate::census::ProcLite;
+        let procs: Vec<ProcLite> = (0..40u32)
+            .map(|i| ProcLite {
+                pid: i,
+                ppid: 0,
+                name: format!("p{i}.exe").into(),
+                working_set: u64::from((i * 7919) % 13),
+                cpu_100ns: 0,
+                create_time: 0,
+            })
+            .collect();
+        let refs: Vec<u32> = top_census_by_memory(&procs, TOP_PROCESSES).iter().map(|p| p.pid).collect();
+        let owned = procs
+            .iter()
+            .map(|p| ProcessEntry { pid: p.pid, name: p.name.to_string(), memory_bytes: p.working_set, cpu_pct: 0.0 })
+            .collect();
+        let owned: Vec<u32> = top_by_memory(owned, TOP_PROCESSES).iter().map(|p| p.pid).collect();
+        assert_eq!(refs, owned);
+        assert!(top_census_by_memory(&procs, 0).is_empty());
+        assert_eq!(top_census_by_memory(&procs[..3], TOP_PROCESSES).len(), 3);
     }
 
     #[test]
