@@ -6,13 +6,14 @@
 use aether_types::{InputOverlayState, ThemeName, ThemePalette};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, with_app, App};
 use crate::appbar::{self, scale_px};
-use crate::d2d::Surface;
+use crate::d2d::Retained;
 use crate::scene::{Align, Canvas, Cmd, Font, Rect};
 use crate::worker::WM_APP_REDRAW;
 
@@ -26,7 +27,12 @@ pub const HEIGHT: f32 = 186.0;
 #[derive(Default)]
 pub struct Overlay {
     pub visible: bool,
-    surface: Surface,
+    /// Retained DIB blitted in `WM_PAINT` (the window uses `LWA_ALPHA`, never ULW).
+    surface: Retained,
+    /// The state changed since the last render.
+    stale: bool,
+    /// Theme of the retained frame.
+    drawn: Option<ThemeName>,
     state: InputOverlayState,
     prev_pos: Option<(i32, i32)>,
     stamps: Vec<u64>,
@@ -132,14 +138,46 @@ fn ease_velocity(v: (f32, f32), dx: i32, dy: i32) -> (f32, f32) {
 // ---- Window --------------------------------------------------------------------------------
 
 impl App {
-    fn paint_overlay(&mut self) {
+    /// `WM_PAINT` body: re-renders only after a state change, then blits `rc`. Returns whether a
+    /// retry is due (failed render within its budget).
+    fn paint_overlay(&mut self, hwnd: HWND, hdc: HDC, rc: RECT) -> bool {
         let o = &mut self.overlay;
         if !o.visible {
-            return;
+            return false;
         }
+        let mut retry = false;
         let theme = app::shared().config.lock().theme;
-        let c = build(&o.state, o.velocity, theme);
-        o.surface.paint(&self.gfx, app::windows().overlay, o.dpi.max(96), theme.palette().panel_bg, &c.cmds, &[]);
+        if o.stale || o.drawn != Some(theme) || !o.surface.has_frame() {
+            let c = build(&o.state, o.velocity, theme);
+            let mut client = RECT::default();
+            // SAFETY: own window; out-pointer to a local.
+            let _ = unsafe { GetClientRect(hwnd, &mut client) };
+            let size = (client.right - client.left, client.bottom - client.top);
+            let tokens = app::tokens();
+            match o.surface.render(&self.gfx, size, o.dpi.max(96), &tokens, theme.palette().panel_bg, &c.cmds, None) {
+                Ok(_) => (o.stale, o.drawn) = (false, Some(theme)),
+                Err(_) => retry = o.surface.should_retry(),
+            }
+        }
+        let _ = o.surface.blit(hdc, rc);
+        retry
+    }
+}
+
+/// `BeginPaint` → render (when stale) → blit `rcPaint` → `EndPaint`.
+fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: own window inside its `WM_PAINT`; `EndPaint` always runs.
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let retry = with_app(|a| a.paint_overlay(hwnd, hdc, ps.rcPaint));
+    // SAFETY: pairs the `BeginPaint` above.
+    unsafe {
+        let _ = EndPaint(hwnd, &ps);
+    }
+    match retry {
+        None => app::post(hwnd, WM_APP_REDRAW),
+        Some(true) => app::invalidate(hwnd),
+        Some(false) => {}
     }
 }
 
@@ -212,11 +250,13 @@ fn show() {
             a.overlay.prev_pos = None;
             a.overlay.stamps.clear();
             a.overlay.velocity = (0.0, 0.0);
+            a.overlay.stale = true;
         });
         let (w, h) = (scale_px(WIDTH, dpi), scale_px(HEIGHT, dpi));
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(Some(hwnd), TIMER_POLL, POLL_MS, None);
     }
+    // Pausable: no polling while the session is locked or the display is off.
+    crate::frame::arm_timer(hwnd, TIMER_POLL, POLL_MS, None);
     app::invalidate(hwnd);
 }
 
@@ -244,6 +284,7 @@ fn poll(hwnd: HWND) {
         let velocity = ease_velocity(o.velocity, state.mouse_dx, state.mouse_dy);
         let changed = state != o.state || velocity != o.velocity;
         (o.state, o.velocity) = (state, velocity);
+        o.stale |= changed;
         changed
     });
     if changed == Some(true) {
@@ -287,10 +328,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe {
         match msg {
             WM_PAINT => {
-                app::ack_paint(hwnd);
-                if with_app(|a| a.paint_overlay()).is_none() {
-                    app::post(hwnd, WM_APP_REDRAW);
-                }
+                paint(hwnd);
                 return LRESULT(0);
             }
             WM_APP_REDRAW => app::invalidate(hwnd),
@@ -319,7 +357,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_DPICHANGED => {
                 let dpi = (wp.0 & 0xFFFF) as u32;
-                with_app(|a| a.overlay.dpi = dpi);
+                with_app(|a| {
+                    a.overlay.dpi = dpi;
+                    a.overlay.stale = true;
+                });
                 let (w, h) = (scale_px(WIDTH, dpi), scale_px(HEIGHT, dpi));
                 let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
                 app::invalidate(hwnd);

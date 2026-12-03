@@ -407,6 +407,13 @@ impl HotCornerTracker {
         self.dock_edge_fired = false;
     }
 
+    /// Session lock / display off: stops polling (0 Hz). The next `sync_runtime*` re-arms it.
+    pub fn pause(&mut self, bar_hwnd: HWND, timer_id: usize) {
+        self.reset_visit();
+        self.reset_dock_edge();
+        self.stop_timer(bar_hwnd, timer_id);
+    }
+
     fn stop_timer(&mut self, bar_hwnd: HWND, timer_id: usize) {
         if self.timer_armed && !bar_hwnd.is_invalid() {
             // SAFETY: owns `bar_hwnd` timer ID.

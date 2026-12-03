@@ -102,7 +102,7 @@ pub fn build_menu_entries() -> Vec<MenuEntry> {
 
 pub fn build_menu_entries_for(cfg: &aether_types::Config) -> Vec<MenuEntry> {
     let mut entries = build_menu_entries_with(&cfg.launcher_hotkey, &cfg.lens_hotkey, &cfg.dock.hotkey);
-    with_extras(&mut entries, cfg.desktop.taskbar_mode);
+    with_extras(&mut entries, cfg);
     entries
 }
 
@@ -112,12 +112,15 @@ pub fn build_menu_entries_for(cfg: &aether_types::Config) -> Vec<MenuEntry> {
 pub enum TrayExtra {
     /// Opens the launcher on its Apps page.
     AppMenu,
-    /// Puts the Windows taskbar back (`taskbar_mode = Untouched`); listed only while it is managed.
+    /// Applies the Full Shell preset (10 s Keep window); listed while every OS replacement is off.
+    MakeDesktop,
+    /// "Restore Windows desktop": applies and keeps the Companion preset (every OS replacement
+    /// off); listed while any replacement is on.
     RestoreTaskbar,
 }
 
 const EXTRA_BASE: usize = 200;
-const EXTRAS: [TrayExtra; 2] = [TrayExtra::AppMenu, TrayExtra::RestoreTaskbar];
+const EXTRAS: [TrayExtra; 3] = [TrayExtra::AppMenu, TrayExtra::MakeDesktop, TrayExtra::RestoreTaskbar];
 
 pub fn extra_command(id: usize) -> Option<TrayExtra> {
     EXTRAS.get(id.checked_sub(EXTRA_BASE)?).copied()
@@ -126,7 +129,8 @@ pub fn extra_command(id: usize) -> Option<TrayExtra> {
 fn extra_entry(x: TrayExtra) -> MenuEntry {
     let (label, icon) = match x {
         TrayExtra::AppMenu => ("Open App Menu", '\u{E8FC}'),
-        TrayExtra::RestoreTaskbar => ("Restore Windows taskbar", '\u{E7C4}'),
+        TrayExtra::MakeDesktop => ("Make AetherShell your desktop", '\u{E7F4}'),
+        TrayExtra::RestoreTaskbar => ("Restore Windows desktop", '\u{E7C4}'),
     };
     let id = EXTRA_BASE + EXTRAS.iter().position(|e| *e == x).unwrap_or(0);
     MenuEntry::Action {
@@ -139,28 +143,36 @@ fn extra_entry(x: TrayExtra) -> MenuEntry {
     }
 }
 
-/// "Open App Menu" after "Open Launcher"; "Restore Windows taskbar" before the exit group when
-/// AetherShell manages the taskbar (a row with no effect is hidden).
-fn with_extras(entries: &mut Vec<MenuEntry>, taskbar: aether_types::TaskbarMode) {
+/// "Open App Menu" after "Open Launcher"; before the exit group, "Make AetherShell your desktop"
+/// while every OS replacement is off, else "Restore Windows desktop".
+fn with_extras(entries: &mut Vec<MenuEntry>, cfg: &aether_types::Config) {
     let launcher = entries.iter().position(|e| {
         matches!(e, MenuEntry::Action { id, .. } if command(id.0 as usize) == Some(TrayCommand::Launcher))
     });
     entries.insert(launcher.map_or(0, |i| i + 1), extra_entry(TrayExtra::AppMenu));
-    if taskbar != aether_types::TaskbarMode::Untouched {
-        let exit_group = entries.iter().rposition(|e| matches!(e, MenuEntry::Separator)).unwrap_or(entries.len());
-        entries.insert(exit_group, extra_entry(TrayExtra::RestoreTaskbar));
-    }
+    let row = if aether_types::OsSurfaceState::from_config(cfg).all_off() { TrayExtra::MakeDesktop } else { TrayExtra::RestoreTaskbar };
+    let exit_group = entries.iter().rposition(|e| matches!(e, MenuEntry::Separator)).unwrap_or(entries.len());
+    entries.insert(exit_group, extra_entry(row));
 }
 
 /// Runs a [`TrayExtra`] row.
 pub fn run_extra(x: TrayExtra) {
     match x {
         TrayExtra::AppMenu => crate::launcher_window::open_mode(aether_types::LauncherMode::Apps),
-        TrayExtra::RestoreTaskbar => {
-            crate::app::edit_config(|c| c.desktop.taskbar_mode = aether_types::TaskbarMode::Untouched);
-            crate::app::sync_taskbar();
-            crate::app::set_bar_toast("Windows taskbar restored".into(), true);
-        }
+        TrayExtra::MakeDesktop => match crate::desktop_preset::apply(aether_types::PresetId::FullShell) {
+            Ok(()) => {
+                crate::app::set_bar_toast("AetherShell is your desktop \u{2014} keep it in Settings within 10 s".into(), true);
+                crate::settings_window::open_section(crate::settings_window::SettingsSection::QuickSetup);
+            }
+            Err(e) => crate::app::set_bar_toast(e, false),
+        },
+        TrayExtra::RestoreTaskbar => match crate::desktop_preset::apply(aether_types::PresetId::Companion) {
+            Ok(()) => {
+                crate::desktop_preset::keep();
+                crate::app::set_bar_toast("Windows desktop restored".into(), true);
+            }
+            Err(e) => crate::app::set_bar_toast(e, false),
+        },
     }
 }
 
@@ -416,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn app_menu_is_offered_and_taskbar_restore_only_while_managed() {
+    fn app_menu_is_offered_and_the_desktop_row_follows_os_replacements() {
         let labels = |e: &[MenuEntry]| -> Vec<String> {
             e.iter()
                 .filter_map(|e| match e {
@@ -430,10 +442,12 @@ mod tests {
         let l = labels(&e);
         let launcher = l.iter().position(|s| s == "Open Launcher").unwrap();
         assert_eq!(l[launcher + 1], "Open App Menu");
-        assert!(!l.iter().any(|s| s.contains("taskbar")));
+        assert!(l.iter().any(|s| s == "Make AetherShell your desktop"), "defaults keep every OS replacement off");
+        assert!(!l.iter().any(|s| s == "Restore Windows desktop"));
         cfg.desktop.taskbar_mode = aether_types::TaskbarMode::AutoHide;
         let e = build_menu_entries_for(&cfg);
-        assert!(labels(&e).iter().any(|s| s == "Restore Windows taskbar"));
+        assert!(labels(&e).iter().any(|s| s == "Restore Windows desktop"));
+        assert!(!labels(&e).iter().any(|s| s == "Make AetherShell your desktop"));
         // Exit stays last; extra ids resolve and never collide with tray commands.
         assert!(matches!(e.last(), Some(MenuEntry::Action { danger: true, .. })));
         for entry in &e {
@@ -442,8 +456,9 @@ mod tests {
                 assert!(command(id).is_some() ^ extra_command(id).is_some(), "{id}");
             }
         }
-        assert_eq!(extra_command(EXTRA_BASE + 1), Some(TrayExtra::RestoreTaskbar));
-        assert_eq!(extra_command(EXTRA_BASE + 2), None);
+        assert_eq!(extra_command(EXTRA_BASE + 1), Some(TrayExtra::MakeDesktop));
+        assert_eq!(extra_command(EXTRA_BASE + 2), Some(TrayExtra::RestoreTaskbar));
+        assert_eq!(extra_command(EXTRA_BASE + 3), None);
     }
 
     #[test]

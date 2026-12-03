@@ -63,7 +63,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::app::{with_app, App, Bar, Windows};
 use crate::hotkeys::{Hotkey, REARM_TIMER_BASE};
 use crate::msg::*;
-use crate::scene::hit_test;
 use crate::worker::CaptureNotification;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -82,6 +81,8 @@ fn is_auxiliary_role(args: &[String]) -> bool {
                 | "--thumb-worker"
                 | "--guard"
                 | "--restore-taskbar"
+                | "--restore-windows"
+                | "--probe-tray"
                 | "--reset-appearance"
         )
     })
@@ -123,6 +124,10 @@ fn main() {
             }
         }
         if acquired.is_none() {
+            // Another instance runs: hand it the `--preset` request.
+            if let Some(Ok(req)) = roles::preset_arg(&args) {
+                let _ = roles::send_ipc(req);
+            }
             return;
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -187,7 +192,7 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
             replay_toast,
             capture_card,
             quiet_captures: Vec::new(),
-            bar: Bar::default(),
+            bar: Bar::new(bar),
             hub: Default::default(),
             launcher: Default::default(),
             overlay: Default::default(),
@@ -203,10 +208,13 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
             let _ = ChangeWindowMessageFilterEx(bar, tc, MSGFLT_ALLOW, None);
         }
         let _ = AddClipboardFormatListener(bar);
+        // `--preset` / `--restore-windows` requests from a second instance (strictly validated).
+        let _ = ChangeWindowMessageFilterEx(bar, WM_COPYDATA, MSGFLT_ALLOW, None);
     }
     shared.set_bar(bar);
     // Session lock / display-off pause the frame pacer from the very first frame.
     frame::install(bar);
+    frame::on_pause_change(app::on_bar_pause);
     // Window flashes (HSHELL_FLASH) for the Dock's attention indicator.
     SHELL_HOOK.set(sys::shell_hook::register(bar.0 as isize).unwrap_or(0));
     // Launcher power commands use the native backend.
@@ -233,6 +241,10 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     };
     // SAFETY: plain query.
     app::refresh_game_focus(unsafe { GetForegroundWindow() });
+    match roles::preset_arg(&std::env::args().collect::<Vec<_>>()) {
+        Some(Ok(req)) => roles::run_request(req),
+        _ => app::maybe_discovery_hint(),
+    }
 
     let mut msg = MSG::default();
     // SAFETY: standard message loop; GetMessageW returns -1 on error, which also ends it.
@@ -275,7 +287,10 @@ fn on_hotkey(hwnd: HWND, id: i32) {
     let Some(key) = key else { return };
     match key {
         Hotkey::Launcher => launcher_window::toggle(),
-        Hotkey::Clipboard => launcher_window::show(launcher_window::CLIP_PREFIX),
+        Hotkey::Clipboard => {
+            launcher_window::show(launcher_window::CLIP_PREFIX);
+            app::record_quick(aether_types::QuickActionKind::Clipboard);
+        }
         Hotkey::SnapLeft => report_window_op(sys::snap_active_left(), "snap"),
         Hotkey::SnapRight => report_window_op(sys::snap_active_right(), "snap"),
         Hotkey::SnapMax => report_window_op(sys::snap_active_max(), "maximize"),
@@ -311,7 +326,7 @@ fn on_timer(hwnd: HWND, id: usize) {
         let cfg = app::config();
         let dock_visible = dock::is_visible();
         let (action, reveal) = with_app(|a| {
-            let fs = a.bar.fullscreen || app::shared().game.lock().active_game.is_some();
+            let fs = a.bar.any_fullscreen() || app::shared().game.lock().active_game.is_some();
             let action = a.hot_corners.poll_trigger(&cfg.hot_corners, fs);
             (action, a.hot_corners.poll_dock_edge(&cfg.dock, dock_visible, fs))
         })
@@ -327,10 +342,7 @@ fn on_timer(hwnd: HWND, id: usize) {
     // Every other bar timer is one-shot.
     app::stop_timer(hwnd, id);
     match id {
-        app::TIMER_CLOCK => {
-            app::invalidate(hwnd);
-            app::arm_clock();
-        }
+        app::TIMER_CLOCK => app::clock_tick(),
         app::TIMER_LAYOUT => app::refresh_layout(),
         app::TIMER_REPOSITION => app::reposition_bar(),
         app::TIMER_TOAST => app::tick_replay_toast(),
@@ -338,7 +350,7 @@ fn on_timer(hwnd: HWND, id: usize) {
         app::TIMER_REC_PULSE => app::rec_pulse_tick(),
         app::TIMER_BAR_TIP => app::sync_bar_tip(),
         app::TIMER_CARD => app::tick_capture_card(),
-        app::TIMER_COALESCE => app::invalidate(hwnd),
+        app::TIMER_COALESCE => app::invalidate_bars(),
         id if id > REARM_TIMER_BASE => {
             with_app(|a| {
                 if let Some(b) = a.bindings.iter().find(|b| REARM_TIMER_BASE + b.id as usize == id) {
@@ -354,10 +366,11 @@ fn on_appbar(hwnd: HWND, event: u32, lp: LPARAM) {
     match event {
         ABN_POSCHANGED => app::schedule_reposition(),
         ABN_FULLSCREENAPP => {
-            // Step behind fullscreen apps on our monitor and come back afterwards. Only act on a
-            // change: our own z-order move makes the shell re-evaluate and notify again.
+            // Step behind fullscreen apps on this slot's monitor and come back afterwards. Only
+            // act on a change: our own z-order move makes the shell re-evaluate and notify again.
             let on = lp.0 != 0;
-            if with_app(|a| std::mem::replace(&mut a.bar.fullscreen, on) != on) != Some(true) {
+            let changed = with_app(|a| a.bar.slot_mut(hwnd).map(|s| std::mem::replace(&mut s.fullscreen, on) != on)).flatten();
+            if changed != Some(true) {
                 return;
             }
             // SAFETY: plain query.
@@ -376,71 +389,114 @@ fn on_appbar(hwnd: HWND, event: u32, lp: LPARAM) {
     }
 }
 
-fn unregister_bar(hwnd: HWND) {
-    if with_app(|a| std::mem::replace(&mut a.bar.registered, false)) == Some(true) {
-        appbar::remove(hwnd);
-    }
+/// `ABM_REMOVE` for every registered slot.
+fn unregister_bars() {
+    let registered = with_app(|a| {
+        a.bar.slots.iter_mut().filter_map(|s| std::mem::replace(&mut s.registered, false).then_some(s.hwnd)).collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    registered.into_iter().for_each(appbar::remove);
 }
 
-fn bar_hit(a: &App, lp: LPARAM) -> Option<bar_ui::HitAction> {
-    hit_test(&a.bar.hits, app::mouse_dip(lp, a.bar.monitor.scale()))
+fn is_controller(hwnd: HWND) -> bool {
+    hwnd == app::windows().bar
+}
+
+/// Messages every bar slot handles (paint, input, AppBar). `None` = not a slot message.
+unsafe fn slot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_PAINT => {
+            app::paint_bar(hwnd);
+            Some(LRESULT(0))
+        }
+        WM_APP_REDRAW => {
+            app::invalidate(hwnd);
+            if is_controller(hwnd) {
+                roles::run_pending();
+            }
+            Some(LRESULT(0))
+        }
+        WM_ERASEBKGND => Some(LRESULT(1)),
+        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
+        WM_MOUSEMOVE => {
+            if with_app(|a| a.bar_mouse_move(hwnd, lp)) == Some(true) {
+                hub_window::track_leave(hwnd);
+            }
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            with_app(|a| a.bar_leave(hwnd));
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN => {
+            with_app(|a| a.bar_press(hwnd, lp));
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            if let Some((action, anchor)) = with_app(|a| a.bar_click(hwnd, lp)).flatten() {
+                app::bar_action_at(action, &anchor);
+            }
+            Some(LRESULT(0))
+        }
+        WM_RBUTTONUP => {
+            app::bar_secondary(with_app(|a| a.bar_hit(hwnd, lp)).flatten());
+            Some(LRESULT(0))
+        }
+        WM_MBUTTONUP => {
+            app::bar_middle(with_app(|a| a.bar_hit(hwnd, lp)).flatten());
+            Some(LRESULT(0))
+        }
+        WM_MOUSEWHEEL => {
+            app::wheel_volume(hwnd, (wp.0 >> 16) as u16 as i16);
+            Some(LRESULT(0))
+        }
+        WM_APP_APPBAR => {
+            on_appbar(hwnd, wp.0 as u32, lp);
+            Some(LRESULT(0))
+        }
+        WM_DPICHANGED => {
+            app::schedule_reposition();
+            Some(LRESULT(0))
+        }
+        WM_WINDOWPOSCHANGED => {
+            // Pure z-order changes are not reported, see on_appbar.
+            let pos = lp.0 as *const WINDOWPOS;
+            let still = SWP_NOMOVE | SWP_NOSIZE;
+            let moved = !pos.is_null() && (*pos).flags & still != still;
+            if moved && with_app(|a| a.bar.slot_mut(hwnd).is_some_and(|s| s.registered)) == Some(true) {
+                appbar::notify_moved(hwnd);
+            }
+            None
+        }
+        WM_COPYDATA => Some(LRESULT(roles::on_copydata(lp) as isize)),
+        _ => None,
+    }
 }
 
 extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: standard window procedure; all handles are our own.
     unsafe {
-        match msg {
-            WM_PAINT => {
-                app::ack_paint(hwnd);
-                if with_app(|a| a.paint_bar()).is_none() {
-                    app::post(hwnd, WM_APP_REDRAW);
-                }
+        if let Some(r) = slot_proc(hwnd, msg, wp, lp) {
+            return r;
+        }
+        if !is_controller(hwnd) {
+            // Extra slots: Explorer restarts re-register them through the controller's reposition.
+            if msg != 0 && msg == TASKBAR_CREATED.get() {
+                appbar::remove(hwnd);
+                with_app(|a| {
+                    if let Some(s) = a.bar.slot_mut(hwnd) {
+                        s.registered = false;
+                    }
+                });
+            }
+            if msg == WM_CLOSE {
                 return LRESULT(0);
             }
-            WM_APP_REDRAW => app::invalidate(hwnd),
-            WM_ERASEBKGND => return LRESULT(1),
-            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        match msg {
             WM_HOTKEY => on_hotkey(hwnd, wp.0 as i32),
             WM_TIMER => on_timer(hwnd, wp.0),
-            WM_MOUSEMOVE => {
-                let first = with_app(|a| {
-                    a.set_bar_hover(bar_hit(a, lp));
-                    !std::mem::replace(&mut a.bar.tracking, true)
-                });
-                if first == Some(true) {
-                    hub_window::track_leave(hwnd);
-                }
-                return LRESULT(0);
-            }
-            WM_MOUSELEAVE => {
-                with_app(|a| {
-                    a.bar.tracking = false;
-                    a.set_bar_hover(None);
-                });
-                return LRESULT(0);
-            }
-            WM_LBUTTONUP => {
-                if let Some(action) = with_app(|a| bar_hit(a, lp)).flatten() {
-                    app::bar_action(action);
-                }
-                return LRESULT(0);
-            }
-            WM_RBUTTONUP => {
-                app::bar_secondary(with_app(|a| bar_hit(a, lp)).flatten());
-                return LRESULT(0);
-            }
-            WM_MBUTTONUP => {
-                app::bar_middle(with_app(|a| bar_hit(a, lp)).flatten());
-                return LRESULT(0);
-            }
-            WM_MOUSEWHEEL => {
-                let delta = (wp.0 >> 16) as u16 as i16;
-                let change = with_app(|a| bar_ui::wheel_volume_delta(&mut a.bar.wheel, delta)).unwrap_or(0);
-                if change != 0 {
-                    app::change_volume(change);
-                }
-                return LRESULT(0);
-            }
             WM_COMMAND => {
                 if let Some(cmd) = tray::command(wp.0 & 0xFFFF) {
                     app::tray_command(cmd);
@@ -456,32 +512,39 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 app::shared().wake_clipboard();
                 return LRESULT(0);
             }
-            WM_APP_APPBAR => on_appbar(hwnd, wp.0 as u32, lp),
+            WM_APP_CHORD => app::on_chord(wp.0),
+            WM_APP_OSD => osd::on_message(wp.0),
+            osd::WM_APP_OSD_PUMP => osd::pump(),
+            WM_APP_VOLUME_EXT => {
+                // Hardware keys or another app changed the volume.
+                app::invalidate_bars();
+                osd::on_message(wp.0);
+            }
             WM_APP_METRICS => {
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Metrics));
                 hub_window::refresh(Some(HubTab::Productivity));
             }
             WM_APP_AI => {
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::AiUsage));
             }
             WM_APP_SCHEDULE => {
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Schedule));
             }
             WM_APP_OBS => {
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Obs));
                 overlay_window::sync();
             }
             WM_APP_NET => {
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Network));
             }
             WM_APP_FILES => hub_window::refresh(Some(HubTab::Files)),
             WM_APP_AUDIO => {
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Audio));
                 hub_window::refresh(Some(HubTab::Network));
             }
@@ -490,7 +553,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_APP_SHOTS => hub_window::refresh(Some(HubTab::Captures)),
             WM_APP_MEDIA | WM_APP_CLIPBOARD => hub_window::refresh(Some(HubTab::Captures)),
             WM_APP_GAMES => {
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Gaming));
             }
             WM_APP_REPLAY_SAVED => {
@@ -547,7 +610,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 app::sync_win_key();
                 app::sync_hot_corners();
                 app::retarget_replay_toasts();
-                app::invalidate(hwnd);
+                app::invalidate_bars();
                 hub_window::refresh(Some(HubTab::Gaming));
                 hub_window::refresh(Some(HubTab::Obs));
             }
@@ -575,26 +638,17 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     a.capture_card.hide_now();
                     a.hub_tooltip.hide();
                 });
+                osd::hide();
                 app::stop_timer(hwnd, app::TIMER_CARD);
+                // One slot per display (`MonitorTarget::All`), re-homed / created / destroyed.
+                app::reposition_bar();
+                // Displays keep settling after the first notification: re-check once debounced.
+                app::schedule_reposition();
                 app::refresh_game_focus(GetForegroundWindow());
                 app::sync_hot_corners();
                 app::retarget_replay_toasts();
-                app::schedule_reposition();
                 taskbar_ctl::reassert();
                 dock::on_display_change();
-            }
-            WM_DPICHANGED => {
-                app::schedule_reposition();
-                return LRESULT(0);
-            }
-            WM_WINDOWPOSCHANGED => {
-                // Pure z-order changes are not reported, see on_appbar.
-                let pos = lp.0 as *const WINDOWPOS;
-                let still = SWP_NOMOVE | SWP_NOSIZE;
-                let moved = !pos.is_null() && (*pos).flags & still != still;
-                if moved && with_app(|a| a.bar.registered) == Some(true) {
-                    appbar::notify_moved(hwnd);
-                }
             }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
@@ -605,12 +659,25 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     a.taskbar.restore_on_exit();
                 });
                 app::shared().flush_config_now(false);
-                unregister_bar(hwnd);
+                with_app(|a| {
+                    let _ = a.bar.shared.quick.flush();
+                });
+                unregister_bars();
             }
             WM_DESTROY => {
                 let _ = RemoveClipboardFormatListener(hwnd);
                 app::shared().flush_config_now(false);
-                unregister_bar(hwnd);
+                unregister_bars();
+                osd::hide();
+                // Extra slot windows go with the controller.
+                let extra = with_app(|a| {
+                    let _ = a.bar.shared.quick.flush();
+                    a.bar.slots.drain(1..).map(|s| s.hwnd).collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+                for h in extra {
+                    let _ = DestroyWindow(h);
+                }
                 with_app(|a| {
                     a.taskbar.restore_on_exit();
                     a.tray_menu.dismiss();
@@ -641,10 +708,12 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
             m if m != 0 && m == SHELL_HOOK.get() => on_shell_hook(wp, lp),
             m if m != 0 && m == TASKBAR_CREATED.get() => {
-                // Explorer restarted (or tray mod rebroadcast): remove any prior AppBar registration before ABM_NEW.
-                appbar::remove(hwnd);
+                // Explorer restarted (or tray mod rebroadcast): remove every slot's prior AppBar
+                // registration before ABM_NEW.
+                let slots = app::bar_windows();
+                slots.iter().for_each(|h| appbar::remove(*h));
                 with_app(|a| {
-                    a.bar.registered = false;
+                    a.bar.slots.iter_mut().for_each(|s| s.registered = false);
                     a.tray.show(hwnd);
                 });
                 app::schedule_reposition();

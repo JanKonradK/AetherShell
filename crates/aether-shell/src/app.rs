@@ -15,7 +15,7 @@ use aether_launcher::LauncherEngine;
 use aether_system as sys;
 use aether_types::{
     ActionId, BarEdge, Config, DesignTokens, FramePacingStats, HubTab, ObsConfig, ObsSnapshot, PomodoroPhase,
-    ScreenshotItem, ThemeName, ThemePalette, VpnKind,
+    QuickActionKind, QuickActionPref, ScreenshotItem, ThemeName, VpnKind,
 };
 use aether_ui::overlay::capture_card::{Anchor, CaptureCard, CaptureCardHost, CaptureKind, CardAction};
 use aether_ui::overlay::menu::{MenuEntry, MenuOutcome, MenuState};
@@ -24,8 +24,8 @@ use parking_lot::MutexGuard;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromRect, MonitorFromWindow, HDC, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
@@ -34,15 +34,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use aether_ui::motion::Anim;
+use aether_ui::dirty::DirtyTracker;
+use aether_ui::motion::{Anim, HoverBackdrop, PressFeedback};
+use aether_ui::present::Presented;
+use crate::anchor::BarAnchor;
 use crate::appbar::{self, Monitor};
 use crate::bar_ui::{self, BarData, HitAction};
-use crate::d2d::{Gfx, Surface};
+use crate::d2d::{Gfx, Retained, Surface};
 use crate::hotkeys::{self, Binding};
 use crate::hub_window::{self, Hub};
 use crate::launcher_window::{self, Launcher};
 use crate::overlay_window::{self, Overlay};
 use crate::scene::{Font, Rect};
+use aether_ui::scene::Rect as UiRect;
 use crate::tray::{self, Tray, TrayCommand};
 use crate::worker::{self, Shared, VolTarget};
 
@@ -84,56 +88,64 @@ pub fn scripts_dir() -> PathBuf {
 
 const DEBLOAT_SCRIPT: &str = "Debloat-Windows11.ps1";
 
+/// Hitch bookkeeping of the Gaming pill (shared by every slot).
 #[derive(Default)]
-pub struct Bar {
-    pub surface: Surface,
-    pub hits: Vec<(Rect, HitAction)>,
-    pub hover: Option<HitAction>,
-    pub tracking: bool,
-    /// Animated hover/active intensity per pill.
-    glow: Vec<(HitAction, Anim)>,
+struct Hitch {
+    /// Last seen `hitch_count` (`None` until the first paint, so old hitches never show).
+    count: Option<u32>,
+    last: Option<(Instant, f32)>,
+}
+
+impl Hitch {
+    /// Longest recent hitch while it is still worth showing.
+    fn track(&mut self, p: &FramePacingStats, game_active: bool, now: Instant) -> Option<f32> {
+        let prev = self.count.replace(p.hitch_count);
+        if !game_active {
+            self.last = None;
+            return None;
+        }
+        if prev.is_some_and(|c| p.hitch_count > c) && p.max_frame_ms >= bar_ui::HITCH_MS {
+            self.last = Some((now, p.max_frame_ms));
+            HITCH_UNTIL.set(Some(now + HITCH_SHOW));
+        }
+        self.last.filter(|(t, _)| now.saturating_duration_since(*t) < HITCH_SHOW).map(|(_, ms)| ms)
+    }
+}
+
+/// Dirty-tracker keys of the two non-pill items (pill keys are signatures of their module id).
+const KEY_BACKGROUND: u64 = u64::MAX;
+const KEY_BACKDROP: u64 = u64::MAX - 1;
+
+/// State every bar slot shares: the island, toasts, the Shots pill, press feedback and the Quick
+/// Action engine.
+#[derive(Default)]
+pub struct BarShared {
     pub island: crate::island::IslandAnim,
     pub toast: Option<Toast>,
     /// Subscribed to paced frames ([`crate::frame::Client::Bar`]) while something moves.
     animating: bool,
     pub wheel: i32,
-    pub rect: RECT,
-    pub monitor: Monitor,
-    pub registered: bool,
-    pub fullscreen: bool,
-    /// A fullscreen game has the focus on this bar's monitor: no paints, no clock.
-    pub suspended: bool,
-    /// A paint was skipped and is owed.
-    pub dirty: bool,
-    last_paint: Option<Instant>,
     rec_pulse: bar_ui::RecPulse,
     rec_pulse_armed: bool,
-    /// Hover text per pill from the last paint.
-    pub tips: Vec<(HitAction, String)>,
     /// Latest screenshot shown by the Shots pill.
     pub shots_latest: Option<ScreenshotItem>,
     pub shots_unseen: u32,
     shots_pulse: Option<Instant>,
-    /// Last seen `hitch_count` (`None` until the first paint, so old hitches never show).
-    hitch_count: Option<u32>,
-    hitch: Option<(Instant, f32)>,
+    hitch: Hitch,
+    press: PressFeedback<HitAction>,
+    /// Slot that owns the current press.
+    press_slot: usize,
+    pub quick: crate::quick_action::Engine,
+    quick_seeded: bool,
+    /// Slot of the last click: popover anchors and external `bar.rect` readers use it.
+    pub anchor_slot: usize,
+    /// Slot on the foreground window's monitor: the only one drawing the island and toasts.
+    pub live_slot: usize,
+    uipi_hinted: bool,
+    discovery_hinted: bool,
 }
 
-impl Bar {
-    /// Longest recent hitch while it is still worth showing.
-    fn track_hitch(&mut self, p: &FramePacingStats, game_active: bool, now: Instant) -> Option<f32> {
-        let prev = self.hitch_count.replace(p.hitch_count);
-        if !game_active {
-            self.hitch = None;
-            return None;
-        }
-        if prev.is_some_and(|c| p.hitch_count > c) && p.max_frame_ms >= bar_ui::HITCH_MS {
-            self.hitch = Some((now, p.max_frame_ms));
-            HITCH_UNTIL.set(Some(now + HITCH_SHOW));
-        }
-        self.hitch.filter(|(t, _)| now.saturating_duration_since(*t) < HITCH_SHOW).map(|(_, ms)| ms)
-    }
-
+impl BarShared {
     fn shots_scale(&self) -> f32 {
         self.shots_pulse.map_or(1.0, |t| bar_ui::shots_pulse_scale(t.elapsed().as_secs_f32()))
     }
@@ -141,18 +153,174 @@ impl Bar {
     fn shots_pulsing(&self) -> bool {
         self.shots_pulse.is_some_and(|t| t.elapsed().as_secs_f32() < bar_ui::SHOTS_PULSE_SECS)
     }
+}
+
+/// One bar window on one monitor, painted through a retained DIB.
+#[derive(Default)]
+pub struct BarSlot {
+    pub hwnd: HWND,
+    surface: Retained,
+    /// `AETHER_OPAQUE_BAR=1` fallback.
+    opaque: Surface,
+    tracker: DirtyTracker<u64>,
+    /// `(w, h, dpi)` of the last render.
+    rendered: (i32, i32, u32),
+    pub hits: Vec<(Rect, HitAction)>,
+    pub hover: Option<HitAction>,
+    pub tracking: bool,
+    backdrop: HoverBackdrop<HitAction>,
+    /// Content entrance `0..=1` (6 DIP slide + alpha) of a new slot.
+    entrance: Anim,
+    pub rect: RECT,
+    pub monitor: Monitor,
+    key: appbar::SlotKey,
+    pub registered: bool,
+    pub fullscreen: bool,
+    /// A fullscreen game has the focus on this slot's monitor: no renders.
+    pub suspended: bool,
+    /// A render was skipped and is owed.
+    pub dirty: bool,
+    last_paint: Option<Instant>,
+    /// Hover the tooltip text was built for (`None` = stale).
+    tip_for: Option<Option<HitAction>>,
+    tip: Option<String>,
+    /// Clock pill bounds (DIPs) from the last render.
+    clock: Option<Rect>,
+}
+
+impl BarSlot {
+    fn new(hwnd: HWND, animate: bool) -> Self {
+        let mut s = Self { hwnd, ..Default::default() };
+        if animate {
+            s.entrance.set(1.0);
+        } else {
+            s.entrance.snap(1.0);
+        }
+        s
+    }
+
+    fn set_monitor(&mut self, m: &appbar::MonitorInfo) {
+        if self.monitor.dpi != m.dpi {
+            self.surface.release();
+            self.opaque.release();
+        }
+        self.monitor = m.monitor.clone();
+        self.key = appbar::SlotKey::of(m);
+        self.tracker.invalidate();
+        self.tip_for = None;
+    }
+
+    /// Bar size in DIPs.
+    fn size_dip(&self) -> (f32, f32) {
+        let s = self.monitor.scale();
+        ((self.rect.right - self.rect.left) as f32 / s, (self.rect.bottom - self.rect.top) as f32 / s)
+    }
+
+    /// DIP rect -> client pixels.
+    fn client_px(&self, r: Rect) -> RECT {
+        let s = self.monitor.scale();
+        RECT {
+            left: (r.x * s).floor() as i32,
+            top: (r.y * s).floor() as i32,
+            right: (r.right() * s).ceil() as i32,
+            bottom: (r.bottom() * s).ceil() as i32,
+        }
+    }
+
+    fn client_rect(&self) -> RECT {
+        RECT { left: 0, top: 0, right: self.rect.right - self.rect.left, bottom: self.rect.bottom - self.rect.top }
+    }
 
     /// Pill rect in screen pixels.
-    fn pill_screen_rect(&self, action: HitAction) -> Option<RECT> {
+    pub fn pill_screen_rect(&self, action: HitAction) -> Option<RECT> {
         let (r, _) = self.hits.iter().find(|(_, a)| *a == action)?;
-        let s = self.monitor.scale();
+        let c = self.client_px(*r);
         let b = self.rect;
-        Some(RECT {
-            left: b.left + (r.x * s).round() as i32,
-            top: b.top + (r.y * s).round() as i32,
-            right: b.left + (r.right() * s).round() as i32,
-            bottom: b.top + (r.bottom() * s).round() as i32,
-        })
+        Some(RECT { left: b.left + c.left, top: b.top + c.top, right: b.left + c.right, bottom: b.top + c.bottom })
+    }
+
+    /// An anchor on this slot at `pill` (screen pixels).
+    pub fn anchor_at(&self, pill: RECT, edge: BarEdge) -> BarAnchor {
+        BarAnchor {
+            hwnd: self.hwnd,
+            pill,
+            monitor_rect: self.monitor.rect,
+            work: self.monitor.work,
+            dpi: self.monitor.dpi.max(96),
+            edge,
+        }
+    }
+
+    /// The anchor of `action`'s pill, else the bar's right end.
+    pub fn anchor_for(&self, action: HitAction, edge: BarEdge) -> BarAnchor {
+        let b = self.rect;
+        let pill = self.pill_screen_rect(action).unwrap_or(RECT { left: b.right - 2, top: b.top, right: b.right, bottom: b.bottom });
+        self.anchor_at(pill, edge)
+    }
+
+    fn hit(&self, lp: LPARAM) -> Option<HitAction> {
+        crate::scene::hit_test(&self.hits, mouse_dip(lp, self.monitor.scale()))
+    }
+
+    fn motion(&self) -> bool {
+        self.backdrop.is_moving() || !self.entrance.settled()
+    }
+}
+
+/// The Top Bar: one [`BarSlot`] per targeted monitor. `slots[0]` is the controller window
+/// (`windows().bar`: tray, hotkeys, Win key guard, clipboard listener, shell hook, timers) and is
+/// never destroyed. Derefs to the anchor slot for code that predates multi-monitor bars.
+pub struct Bar {
+    pub shared: BarShared,
+    pub slots: Vec<BarSlot>,
+}
+
+impl Bar {
+    pub fn new(controller: HWND) -> Self {
+        let shared = BarShared { quick: crate::quick_action::Engine::load(), ..BarShared::default() };
+        Self { shared, slots: vec![BarSlot::new(controller, animations())] }
+    }
+
+    pub fn index_of(&self, hwnd: HWND) -> Option<usize> {
+        self.slots.iter().position(|s| s.hwnd == hwnd)
+    }
+
+    pub fn slot_mut(&mut self, hwnd: HWND) -> Option<&mut BarSlot> {
+        self.slots.iter_mut().find(|s| s.hwnd == hwnd)
+    }
+
+    pub fn any_fullscreen(&self) -> bool {
+        self.slots.iter().any(|s| s.fullscreen)
+    }
+
+    fn all_suspended(&self) -> bool {
+        self.slots.iter().all(|s| s.suspended)
+    }
+
+    fn live(&self) -> &BarSlot {
+        &self.slots[self.shared.live_slot.min(self.slots.len() - 1)]
+    }
+
+    fn motion(&self) -> bool {
+        self.shared.island.is_moving()
+            || self.shared.press.is_moving()
+            || self.shared.shots_pulsing()
+            || self.slots.iter().any(BarSlot::motion)
+    }
+}
+
+impl std::ops::Deref for Bar {
+    type Target = BarSlot;
+
+    fn deref(&self) -> &BarSlot {
+        &self.slots[self.shared.anchor_slot.min(self.slots.len() - 1)]
+    }
+}
+
+impl std::ops::DerefMut for Bar {
+    fn deref_mut(&mut self) -> &mut BarSlot {
+        let i = self.shared.anchor_slot.min(self.slots.len() - 1);
+        &mut self.slots[i]
     }
 }
 
@@ -223,6 +391,7 @@ pub fn windows() -> Windows {
 }
 
 pub fn init_shared(store: aether_config::ConfigStore, running_elevated: bool) -> Arc<Shared> {
+    RUNNING_ELEVATED.set(running_elevated);
     SHARED.get_or_init(|| Shared::from_store(store, running_elevated)).clone()
 }
 
@@ -235,10 +404,29 @@ pub fn config() -> Arc<Config> {
     shared().config.lock().clone()
 }
 
-/// v5.1 seam: design tokens of the current config.
-#[allow(dead_code)] // TODO(seam): W2A caches by `Arc::ptr_eq` of the config + DPI/theme and migrates callers.
-pub fn tokens() -> Arc<aether_types::DesignTokens> {
-    Arc::new(aether_types::DesignTokens::from_config(&config()))
+/// Tokens of the config `Arc` they were built from. Holding that `Arc` makes `edit_config`'s
+/// `make_mut` clone, so pointer equality means "unchanged".
+type TokenCache = Option<(Arc<Config>, ThemeName, Arc<DesignTokens>)>;
+
+thread_local! {
+    static TOKENS: RefCell<TokenCache> = const { RefCell::new(None) };
+    static RUNNING_ELEVATED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Design tokens of the live config, rebuilt only when the config `Arc` or theme changes.
+pub fn tokens() -> Arc<DesignTokens> {
+    let cfg = config();
+    TOKENS.with(|t| {
+        let mut t = t.borrow_mut();
+        if let Some((c, theme, tok)) = t.as_ref() {
+            if Arc::ptr_eq(c, &cfg) && *theme == cfg.theme {
+                return tok.clone();
+            }
+        }
+        let tok = Arc::new(DesignTokens::from_config(&cfg));
+        *t = Some((cfg.clone(), cfg.theme, tok.clone()));
+        tok
+    })
 }
 
 /// Edits the live config and persists it in the background.
@@ -257,10 +445,6 @@ pub fn sync_config_mirrors() {
 
 pub fn animations() -> bool {
     shared().config.lock().animations_enabled
-}
-
-pub fn palette(theme: ThemeName) -> ThemePalette {
-    theme.palette()
 }
 
 pub fn invalidate(hwnd: HWND) {
@@ -290,24 +474,19 @@ pub fn post(hwnd: HWND, msg: u32) {
     }
 }
 
-/// Pill glow exponential rate (1/s).
-const RATE_GLOW: f32 = 16.0;
-
-/// Subscribes the bar to paced frames (`WM_AETHER_FRAME` via [`crate::frame`]); [`App::bar_frame`]
-/// releases them once everything settles (0 Hz at rest).
-fn start_bar_frames() {
-    crate::frame::request(crate::frame::Client::Bar, aether_ui::pacer::RateCap::Monitor);
+/// Subscribes (or re-caps) the bar to paced frames (`WM_AETHER_FRAME` via [`crate::frame`]);
+/// [`App::bar_frame`] releases them once everything settles (0 Hz at rest).
+fn start_bar_frames(cap: aether_ui::pacer::RateCap) {
+    crate::frame::request(crate::frame::Client::Bar, cap);
 }
 
 fn stop_bar_frames() {
     crate::frame::release(crate::frame::Client::Bar);
 }
 
+/// Stops timer `id` of `hwnd`, also forgetting a pausable [`crate::frame::arm_timer`] one.
 pub fn stop_timer(hwnd: HWND, id: usize) {
-    // SAFETY: own window; unknown timers are ignored.
-    unsafe {
-        let _ = KillTimer(Some(hwnd), id);
-    }
+    crate::frame::disarm_timer(hwnd, id);
 }
 
 pub fn set_alpha(hwnd: HWND, alpha: u8) {
@@ -429,39 +608,179 @@ pub fn lparam_point(lp: LPARAM) -> (i32, i32) {
 
 // ---- Bar -----------------------------------------------------------------------------------
 
-/// Docks the bar on the configured monitor and reserves its edge.
-pub fn reposition_bar() {
-    let bar = windows().bar;
-    let cfg = config();
-    let monitors = appbar::enumerate();
-    let Some(mon) = appbar::select(&monitors, &cfg.monitor).map(|i| monitors[i].clone()) else { return };
-    let registered = with_app(|a| a.bar.registered).unwrap_or(false) || appbar::register(bar, worker::WM_APP_APPBAR);
-    let px = appbar::scale_px(cfg.bar_height as f32, mon.dpi);
-    let rect = if registered {
-        appbar::reserve(bar, &mon, cfg.edge, px)
-    } else {
-        appbar::edge_rect(mon.rect, cfg.edge, px)
-    };
-    with_app(|a| {
-        a.bar.registered = registered;
-        a.bar.rect = rect;
-        a.bar.monitor = mon;
-    });
-    let fullscreen = with_app(|a| a.bar.fullscreen).unwrap_or(false);
-    set_alpha(bar, (cfg.opacity.clamp(0.4, 1.0) * 255.0) as u8);
-    // SAFETY: own window.
-    unsafe {
-        let _ = SetWindowPos(
-            bar,
-            Some(if fullscreen { HWND_BOTTOM } else { HWND_TOPMOST }),
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+/// `AETHER_OPAQUE_BAR=1`: every slot paints full frames through `OpaqueSurface` in `WM_PAINT`.
+fn opaque_bar() -> bool {
+    static OPAQUE: OnceLock<bool> = OnceLock::new();
+    *OPAQUE.get_or_init(|| std::env::var("AETHER_OPAQUE_BAR").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Entrance (slide + alpha) rate of a new slot (1/s).
+const RATE_ENTRANCE: f32 = 12.0;
+
+/// [`appbar::plan_slots`] adjusted so the controller slot 0 is never destroyed: it takes over the
+/// first new monitor (or another kept slot's). Returns `(slot, monitor)` assignments with slot 0
+/// first, monitors that need a new slot, and slots to destroy.
+pub fn home_controller(plan: &appbar::SlotPlan) -> (Vec<(usize, usize)>, Vec<usize>, Vec<usize>) {
+    let mut assign: Vec<(usize, usize)> = plan.keep.iter().map(|k| (k.slot, k.monitor)).collect();
+    let mut create = plan.create.clone();
+    let mut remove = plan.remove.clone();
+    if !assign.iter().any(|(s, _)| *s == 0) {
+        remove.retain(|s| *s != 0);
+        if !create.is_empty() {
+            assign.push((0, create.remove(0)));
+        } else if let Some(pos) = assign.iter().position(|(s, _)| *s != 0) {
+            remove.push(assign[pos].0);
+            assign[pos].0 = 0;
+        }
     }
-    invalidate(bar);
+    assign.sort_by_key(|(s, _)| *s != 0);
+    (assign, create, remove)
+}
+
+/// Reconciles the bar slots with the displays (`MonitorTarget::All`: one per monitor), then docks
+/// every slot and reserves its edge.
+pub fn reposition_bar() {
+    reconcile_bars();
+    layout_bars();
+}
+
+/// Extra slot window of the already registered "AetherShellBar" class.
+fn create_slot_window() -> Option<HWND> {
+    // SAFETY: the class was registered by the controller's `create_window`; static strings.
+    let hwnd = unsafe {
+        let instance = GetModuleHandleW(None).ok()?;
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            w!("AetherShellBar"),
+            w!("AetherShell"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .ok()?
+    };
+    crate::d2d::apply_dwm_style(hwnd, false);
+    // SAFETY: own window; preset IPC may target any slot (payloads are strictly validated).
+    unsafe {
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+    }
+    Some(hwnd)
+}
+
+fn destroy_slot_window(hwnd: HWND, registered: bool) {
+    if registered {
+        appbar::remove(hwnd);
+    }
+    // SAFETY: an extra slot window we created; nothing borrowed.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// Creates, re-homes and destroys slots to match the displays and `cfg.monitor` (`WM_DISPLAYCHANGE`).
+pub fn reconcile_bars() {
+    let cfg = config();
+    let monitors = appbar::enumerate_info();
+    let Some(keys) = with_app(|a| a.bar.slots.iter().map(|s| s.key.clone()).collect::<Vec<_>>()) else {
+        schedule_reposition();
+        return;
+    };
+    let plan = appbar::plan_slots(&keys, &monitors, &cfg.monitor);
+    let (assign, create, _) = home_controller(&plan);
+    if !assign.iter().any(|(s, _)| *s == 0) {
+        // No display matched: keep the current layout.
+        return;
+    }
+    let fresh: Vec<(HWND, usize)> = create.iter().filter_map(|&m| create_slot_window().map(|h| (h, m))).collect();
+    let animate = cfg.animations_enabled;
+    let doomed = with_app(|a| {
+        let mut old: Vec<Option<BarSlot>> = std::mem::take(&mut a.bar.slots).into_iter().map(Some).collect();
+        let mut next = Vec::with_capacity(assign.len() + fresh.len());
+        for &(s, m) in &assign {
+            if let Some(mut slot) = old.get_mut(s).and_then(Option::take) {
+                slot.set_monitor(&monitors[m]);
+                next.push(slot);
+            }
+        }
+        for &(h, m) in &fresh {
+            let mut slot = BarSlot::new(h, animate);
+            slot.set_monitor(&monitors[m]);
+            next.push(slot);
+        }
+        a.bar.slots = next;
+        a.bar.shared.anchor_slot = 0;
+        a.bar.shared.live_slot = 0;
+        a.bar.shared.press_slot = 0;
+        old.into_iter().flatten().map(|s| (s.hwnd, s.registered)).collect::<Vec<_>>()
+    });
+    let Some(doomed) = doomed else {
+        fresh.iter().for_each(|&(h, _)| destroy_slot_window(h, false));
+        schedule_reposition();
+        return;
+    };
+    // `ABM_REMOVE` for every dropped slot.
+    doomed.into_iter().for_each(|(h, registered)| destroy_slot_window(h, registered));
+}
+
+/// Docks every slot on its monitor and reserves its edge.
+fn layout_bars() {
+    let cfg = config();
+    let Some(targets) = with_app(|a| a.bar.slots.iter().map(|s| (s.hwnd, s.monitor.clone(), s.registered)).collect::<Vec<_>>())
+    else {
+        return;
+    };
+    // AppBar messages may re-enter the window procedure: nothing is borrowed here.
+    let placed: Vec<(HWND, bool, RECT)> = targets
+        .into_iter()
+        .map(|(hwnd, mon, registered)| {
+            let registered = registered || appbar::register(hwnd, worker::WM_APP_APPBAR);
+            let px = appbar::scale_px(cfg.bar_height as f32, mon.dpi);
+            let rect = if registered { appbar::reserve(hwnd, &mon, cfg.edge, px) } else { appbar::edge_rect(mon.rect, cfg.edge, px) };
+            (hwnd, registered, rect)
+        })
+        .collect();
+    let fullscreen = with_app(|a| {
+        placed
+            .iter()
+            .map(|&(h, registered, rect)| {
+                let Some(s) = a.bar.slot_mut(h) else { return false };
+                s.registered = registered;
+                if s.rect != rect {
+                    s.rect = rect;
+                    s.tracker.invalidate();
+                    s.tip_for = None;
+                }
+                s.fullscreen
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    let alpha = (cfg.opacity.clamp(0.4, 1.0) * 255.0) as u8;
+    for (i, &(hwnd, _, rect)) in placed.iter().enumerate() {
+        let behind = fullscreen.get(i).copied().unwrap_or(false);
+        set_alpha(hwnd, alpha);
+        // SAFETY: own window.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(if behind { HWND_BOTTOM } else { HWND_TOPMOST }),
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        invalidate(hwnd);
+    }
+    // SAFETY: plain query.
+    refresh_live_slot(unsafe { GetForegroundWindow() });
 }
 
 /// Schedules a debounced [`reposition_bar`].
@@ -472,11 +791,83 @@ pub fn schedule_reposition() {
     }
 }
 
+/// Every bar slot window.
+pub fn bar_windows() -> Vec<HWND> {
+    with_app(|a| a.bar.slots.iter().map(|s| s.hwnd).collect()).unwrap_or_else(|| vec![windows().bar])
+}
+
+/// Invalidates every bar slot (the retained paint redraws only what changed).
+pub fn invalidate_bars() {
+    bar_windows().into_iter().for_each(invalidate);
+}
+
+fn invalidate_rect(hwnd: HWND, r: Option<RECT>) {
+    // SAFETY: own window; `r` outlives the call.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), r.as_ref().map(|r| r as *const RECT), false);
+    }
+}
+
+/// The slot on the foreground window's monitor draws the island and toasts.
+fn refresh_live_slot(fg: HWND) {
+    // SAFETY: stateless monitor lookups.
+    let mon = |h: HWND| unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
+    let fg_mon = if fg.is_invalid() { None } else { Some(mon(fg)) };
+    let changed = with_app(|a| {
+        let fg_mon = fg_mon?;
+        let idx = a.bar.slots.iter().position(|s| mon(s.hwnd) == fg_mon).unwrap_or(0);
+        let old = std::mem::replace(&mut a.bar.shared.live_slot, idx);
+        (old != idx).then(|| [a.bar.slots.get(old).map(|s| s.hwnd), a.bar.slots.get(idx).map(|s| s.hwnd)])
+    })
+    .flatten();
+    for h in changed.into_iter().flatten().flatten() {
+        invalidate(h);
+    }
+}
+
+/// The bar slot hosting monitor `monitor_rect`, if any (popover / OSD anchors).
+pub fn slot_hwnd_on(monitor_rect: RECT) -> Option<HWND> {
+    with_app(|a| a.bar.slots.iter().find(|s| s.monitor.rect == monitor_rect).map(|s| s.hwnd)).flatten()
+}
+
+/// A keyboard / chord invocation: a point at the cursor, owned by the slot on that monitor.
+pub fn cursor_anchor() -> BarAnchor {
+    BarAnchor::from_cursor()
+}
+
+/// The anchor of `action` on the slot of the last click.
+fn anchor_for(action: HitAction) -> BarAnchor {
+    let edge = bar_edge();
+    with_app(|a| a.bar.anchor_for(action, edge)).unwrap_or_else(cursor_anchor)
+}
+
+/// The island pill on the active monitor's slot.
+pub fn live_island_anchor() -> Option<BarAnchor> {
+    let edge = bar_edge();
+    with_app(|a| {
+        let s = a.bar.live();
+        s.pill_screen_rect(HitAction::IslandPrimary).map(|r| s.anchor_at(r, edge))
+    })
+    .flatten()
+}
+
+/// OSD anchor: the slot on the cursor's monitor (bar rect, work area, DPI); an empty bar rect
+/// when that monitor has no slot.
+pub fn osd_anchor() -> (RECT, RECT, u32) {
+    let mon = appbar::under_cursor();
+    let (work, dpi, rect) = mon.map_or((RECT::default(), 96, RECT::default()), |m| (m.work, m.dpi, m.rect));
+    let bar = with_app(|a| a.bar.slots.iter().find(|s| s.monitor.rect == rect && !s.suspended).map(|s| s.rect))
+        .flatten()
+        .unwrap_or_default();
+    (bar, work, dpi.max(96))
+}
+
 pub fn arm_clock() {
     use chrono::Timelike;
-    if with_app(|a| a.bar.suspended).unwrap_or(false) {
-        // A fullscreen game owns this monitor: the clock stays still until it leaves.
-        stop_timer(windows().bar, TIMER_CLOCK);
+    let bar = windows().bar;
+    if with_app(|a| a.bar.all_suspended()).unwrap_or(false) {
+        // Fullscreen games own every bar monitor: the clock stays still until one leaves.
+        stop_timer(bar, TIMER_CLOCK);
         return;
     }
     let now = chrono::Local::now();
@@ -488,33 +879,144 @@ pub fn arm_clock() {
         || obs.streaming
         || HITCH_UNTIL.get().is_some_and(|t| Instant::now() < t);
     drop(obs);
-    // SAFETY: own window.
+    crate::frame::arm_timer(bar, TIMER_CLOCK, bar_ui::next_clock_tick_ms(ms, seconds), None);
+}
+
+/// Clock timer: invalidates only each slot's clock pill (a paint that finds more changes widens
+/// its own invalidation), re-evaluates the Quick Action, and re-arms.
+pub fn clock_tick() {
+    let rects = with_app(|a| a.bar.slots.iter().map(|s| (s.hwnd, s.clock.map(|c| s.client_px(c)))).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for (h, r) in rects {
+        invalidate_rect(h, r);
+    }
+    quick_tick();
+    arm_clock();
+}
+
+/// Re-evaluates the Quick Action leader while nothing is open or hovered, and flushes usage.
+fn quick_tick() {
+    let busy = crate::control_center::is_open() || crate::today::is_open();
+    let now = chrono::Utc::now().timestamp();
+    let changed = with_app(|a| {
+        let idle = !busy && !a.hub.visible && !a.launcher.visible && a.bar.slots.iter().all(|s| s.hover.is_none());
+        let changed = idle && a.bar.shared.quick.reevaluate(now);
+        a.bar.shared.quick.flush_if_due();
+        changed
+    })
+    .unwrap_or(false);
+    if changed {
+        invalidate_bars();
+    }
+}
+
+/// Records a Quick Action use (opens, captures, Lens runs).
+pub fn record_quick(kind: QuickActionKind) {
+    let pref = config().bar_layout.quick_action.clone();
+    let now = chrono::Utc::now().timestamp();
+    with_app(|a| a.bar.shared.quick.record_for(&pref, kind, 1.0, now));
+}
+
+/// What a slot refresh rendered, in client pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Refresh {
+    Nothing,
+    Rect(RECT),
+    Full,
+}
+
+fn contains(outer: &RECT, inner: &RECT) -> bool {
+    inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
+}
+
+fn rect_area(r: &RECT) -> i64 {
+    i64::from((r.right - r.left).max(0)) * i64::from((r.bottom - r.top).max(0))
+}
+
+/// Bar slot `WM_PAINT`: `BeginPaint` → render the dirty region into the retained DIB → blit
+/// `rcPaint` → `EndPaint`. Never `UpdateLayeredWindow` (the bar uses `LWA_ALPHA`).
+pub fn paint_bar(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: own window inside its `WM_PAINT`; `EndPaint` always runs and validates the window.
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    let owed = with_app(|a| a.paint_slot(hwnd, hdc, ps.rcPaint));
+    // SAFETY: pairs the `BeginPaint` above.
     unsafe {
-        SetTimer(Some(windows().bar), TIMER_CLOCK, bar_ui::next_clock_tick_ms(ms, seconds), None);
+        let _ = EndPaint(hwnd, &ps);
+    }
+    match owed {
+        // App state is borrowed further up the stack: retry from the queue.
+        None => post(hwnd, crate::msg::WM_APP_REDRAW),
+        Some(Some(r)) => invalidate_rect(hwnd, Some(r)),
+        Some(None) => {}
+    }
+}
+
+/// Session lock / display off (`frame::on_pause_change`): 0 Hz while paused, a fresh frame and
+/// clock after.
+pub fn on_bar_pause(paused: bool) {
+    let bar = windows().bar;
+    if paused {
+        stop_bar_frames();
+        with_app(|a| {
+            a.bar.shared.animating = false;
+            a.hot_corners.pause(bar, TIMER_HOT_CORNERS);
+            a.hub_tooltip.hide();
+        });
+    } else {
+        arm_clock();
+        invalidate_bars();
+        sync_hot_corners();
     }
 }
 
 impl App {
-    pub fn paint_bar(&mut self) {
-        let now = Instant::now();
-        if self.bar.suspended {
-            self.bar.dirty = true;
-            return;
+    /// See [`paint_bar`]; returns a client rect still owed a blit (outside `rc`).
+    fn paint_slot(&mut self, hwnd: HWND, hdc: HDC, rc: RECT) -> Option<RECT> {
+        let i = self.bar.index_of(hwnd)?;
+        let owed = self.refresh_slot(i, true);
+        let slot = &self.bar.slots[i];
+        if !opaque_bar() {
+            let _ = slot.surface.blit(hdc, rc);
         }
-        // While a game has the focus, coalesce bar paints to 1 Hz unless the pointer is on it.
+        let full = slot.client_rect();
+        match owed {
+            Refresh::Rect(r) if !contains(&rc, &r) => Some(r),
+            Refresh::Full if !contains(&rc, &full) => Some(full),
+            _ => None,
+        }
+    }
+
+    /// Builds slot `i`'s frame and renders what changed into its retained DIB (in `WM_PAINT` for
+    /// the opaque fallback). Returns what the window must blit.
+    fn refresh_slot(&mut self, i: usize, in_paint: bool) -> Refresh {
+        let now = Instant::now();
+        let animating = self.bar.shared.animating;
+        let Some(slot) = self.bar.slots.get_mut(i) else { return Refresh::Nothing };
+        if slot.rect.right <= slot.rect.left || slot.rect.bottom <= slot.rect.top {
+            return Refresh::Nothing;
+        }
+        if slot.suspended {
+            slot.dirty = true;
+            return Refresh::Nothing;
+        }
+        // While a game has the focus, coalesce renders to 1 Hz unless the pointer is on the bar.
         let gaming = shared().game_focus() != worker::GAME_FOCUS_NONE;
-        if gaming && !self.bar.tracking && !self.bar.animating {
-            let wait = self.bar.last_paint.map_or(Duration::ZERO, |t| COALESCE.saturating_sub(now - t));
+        if gaming && !slot.tracking && !animating && slot.surface.has_frame() {
+            let wait = slot.last_paint.map_or(Duration::ZERO, |t| COALESCE.saturating_sub(now - t));
             if !wait.is_zero() {
-                self.bar.dirty = true;
+                slot.dirty = true;
                 arm_once(TIMER_COALESCE, wait);
-                return;
+                return Refresh::Nothing;
             }
         }
-        self.bar.last_paint = Some(now);
-        self.bar.dirty = false;
+        if opaque_bar() && !in_paint {
+            return Refresh::Full;
+        }
+
         let s = shared();
         let cfg = config();
+        let tokens = tokens();
         let now_epoch = chrono::Utc::now().timestamp();
         let (snapshot, game) = (s.snapshot.lock().clone(), s.game.lock().clone());
         let pacing = s.game_state.lock().pacing.clone();
@@ -522,13 +1024,21 @@ impl App {
         let (vpn, devices, localsend) = (s.vpn.lock().clone(), s.devices.lock().clone(), s.localsend.lock().clone());
         let pomo = s.pomodoro_snapshot();
         let overlay_on = cfg.obs.overlay_enabled || obs.input_overlay_visible;
-        let toast_ref = self.bar.toast.as_ref().and_then(|t| t.live().then_some((t.text.as_str(), t.ok)));
+        let live = bar_ui::BarLive::current();
+        let (hub, launcher) = (self.hub.visible.then_some(self.hub.tab), self.launcher.visible);
+        let (cc_open, today_open) = (crate::control_center::is_open(), crate::today::is_open());
+        let win_key_active = self.win_key.is_active();
 
-        let gfx = &self.gfx;
-        let measure = |t: &str, f: Font| gfx.measure(t, f).ceil();
-        let pal = palette(cfg.theme);
+        let App { gfx, bar, .. } = self;
+        let Bar { shared: sh, slots } = bar;
+        let live_island = i == sh.live_slot;
+        let is_anchor = i == sh.anchor_slot;
+        let pressed = i == sh.press_slot;
+        let measure = |t: &str, f: Font| gfx.measure_with(&tokens, t, f).ceil();
+        let pal = tokens.palette;
         let lux = cfg.theme.accent2();
-        let hover_island = self.bar.hover.is_some_and(HitAction::is_island);
+        let hover = slots[i].hover;
+        let toast_ref = sh.toast.as_ref().and_then(|t| t.live().then_some((t.text.as_str(), t.ok)));
         let inp = crate::island::IslandInputs {
             snap: &snapshot,
             game: &game,
@@ -539,17 +1049,45 @@ impl App {
             toast: toast_ref,
             now: now_epoch,
         };
-        let island_moving = self.bar.island.step(&inp, &pal, lux, &measure, 0.0, hover_island, cfg.animations_enabled);
-        let hitch_ms = self.bar.track_hitch(&pacing, game.active_game.is_some(), now);
-        if self.bar.shots_latest.is_none() {
-            self.bar.shots_latest = s.shots.lock().first().cloned();
+        let hover_island = live_island && hover.is_some_and(HitAction::is_island);
+        sh.island.step(&inp, &pal, lux, &measure, 0.0, hover_island, cfg.animations_enabled);
+        let hitch_ms = sh.hitch.track(&pacing, game.active_game.is_some(), now);
+        if sh.shots_latest.is_none() {
+            sh.shots_latest = s.shots.lock().first().cloned();
         }
-        if !self.bar.shots_pulsing() {
-            self.bar.shots_pulse = None;
+        if !sh.shots_pulsing() {
+            sh.shots_pulse = None;
         }
+        if !sh.quick_seeded {
+            let shots = s.shots.lock();
+            if !shots.is_empty() {
+                sh.quick.seed_from_shots(shots.iter().map(|x| x.modified_epoch), now_epoch);
+                sh.quick_seeded = true;
+            }
+        }
+        let quick = sh.quick.current(&cfg.bar_layout.quick_action);
 
-        let levels = &self.bar.glow;
-        let glow = |a: HitAction| levels.iter().find(|(x, _)| *x == a).map_or(0.0, |(_, g)| g.value());
+        let active = |a: HitAction| -> f32 {
+            let on = is_anchor
+                && match a {
+                    bar_ui::STATUS_ACTION => cc_open || hub == Some(HubTab::Network),
+                    bar_ui::CLOCK_ACTION => today_open || hub == Some(HubTab::Productivity),
+                    HitAction::Hub(t) => hub == Some(t),
+                    HitAction::Launcher => launcher,
+                    _ => false,
+                };
+            if on { 1.0 } else { 0.0 }
+        };
+        let press_fx = &sh.press;
+        let press = |a: HitAction| if pressed { press_fx.tint(a) } else { 0.0 };
+        let slot = &slots[i];
+        let backdrop = slot.backdrop.rect().map(|r| bar_ui::Backdrop {
+            rect: Rect::new(r.x, r.y, r.w, r.h),
+            alpha: slot.backdrop.alpha(),
+            live: slot.backdrop.live(),
+        });
+        let entrance = slot.entrance.value();
+        let (w, h) = slot.size_dip();
         let data = BarData {
             cfg: &cfg,
             snap: &snapshot,
@@ -562,116 +1100,191 @@ impl App {
             game: &game,
             pacing: &pacing,
             pomo: &pomo,
-            island: &self.bar.island.state,
+            island: &sh.island.state,
             hitch_ms,
-            rec_alpha: self.bar.rec_pulse.alpha(),
+            rec_alpha: sh.rec_pulse.alpha(),
             shots: bar_ui::ShotsPill {
-                latest: self.bar.shots_latest.as_ref().map(|i| i.path.as_str()),
-                unseen: self.bar.shots_unseen,
-                scale: self.bar.shots_scale(),
+                latest: sh.shots_latest.as_ref().map(|i| i.path.as_str()),
+                unseen: sh.shots_unseen,
+                scale: sh.shots_scale(),
             },
-            win_key_active: self.win_key.is_active(),
+            win_key_active,
             overlay_on,
             now: now_epoch,
-            hover: self.bar.hover,
-            glow: &glow,
+            hover,
+            glow: &active,
             measure: &measure,
         };
-        let scale = self.bar.monitor.scale();
-        let r = self.bar.rect;
-        let (w, h) = ((r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale);
-        let canvas = bar_ui::build(&data, w, h, None);
-        let tips = bar_ui::tooltips(&data);
-        let dpi = self.bar.monitor.dpi.max(96);
+        let fx = bar_ui::BarFx { press: &press, backdrop, quick, entrance, live_island };
+        let frame = bar_ui::build_frame(&data, &fx, &live, &tokens, w, h, None);
+        // Tooltips are built only when the hovered pill changes.
+        let tip_changed = slot.tip_for != Some(hover);
+        let tip = if tip_changed { hover.and_then(|a| bar_ui::tooltip_for(&data, &fx, a)) } else { None };
+
+        let slot = &mut slots[i];
+        if tip_changed {
+            slot.tip = tip;
+            slot.tip_for = Some(hover);
+        }
+        let scale = slot.monitor.scale();
+        let dpi = slot.monitor.dpi.max(96);
+        let size_px = (slot.rect.right - slot.rect.left, slot.rect.bottom - slot.rect.top);
+        let cmds = &frame.canvas.cmds;
+        let tr = &mut slot.tracker;
+        if slot.rendered != (size_px.0, size_px.1, dpi) || entrance < 1.0 {
+            // Size / DPI changes and the entrance slide (a transform outside the pill
+            // signatures) redraw everything.
+            tr.invalidate();
+        }
+        tr.set_surface(w, h);
+        tr.begin();
+        let ui_rect = |r: Rect| UiRect::new(r.x, r.y, r.w, r.h);
+        tr.item(KEY_BACKGROUND, bar_ui::cmds_signature(&cmds[frame.background.clone()]), UiRect::new(0.0, 0.0, w, h));
+        if let Some((r, range)) = &frame.backdrop {
+            tr.item(KEY_BACKDROP, bar_ui::cmds_signature(&cmds[range.clone()]), UiRect::new(r.x - 2.0, 0.0, r.w + 4.0, h));
+        }
+        for seg in &frame.segments {
+            tr.item(seg.key, bar_ui::cmds_signature(&cmds[seg.range.clone()]), ui_rect(seg.bounds));
+        }
+        let dirty = tr.finish(scale);
+        slot.clock = frame.clock;
         let bg = pal.bar_bg;
-        let shots = self.bar.shots_latest.as_ref().map_or(&[][..], std::slice::from_ref);
-        self.bar.surface.paint(gfx, windows().bar, dpi, bg, &canvas.cmds, shots);
-        self.bar.hits = canvas.hits;
-        self.bar.tips = tips;
+        let shots = sh.shots_latest.as_slice();
+        let out = if opaque_bar() {
+            slot.opaque.paint(gfx, slot.hwnd, dpi, bg, cmds, shots);
+            slot.rendered = (size_px.0, size_px.1, dpi);
+            slot.last_paint = Some(now);
+            Refresh::Nothing
+        } else if dirty.is_none() && slot.surface.has_frame() {
+            Refresh::Nothing
+        } else {
+            let ui = crate::d2d::to_ui_cmds_live(cmds, shots, &frame.live);
+            match slot.surface.render_ui(gfx, size_px, dpi, &tokens, bg, &ui, dirty.as_present()) {
+                Ok(p) => {
+                    slot.rendered = (size_px.0, size_px.1, dpi);
+                    slot.last_paint = Some(now);
+                    match p {
+                        Presented::Full => Refresh::Full,
+                        Presented::Dirty(r) => Refresh::Rect(RECT { left: r.l, top: r.t, right: r.r, bottom: r.b }),
+                    }
+                }
+                Err(_) if slot.surface.should_retry() => Refresh::Full,
+                Err(_) => Refresh::Nothing,
+            }
+        };
+        slot.dirty = false;
+        slot.hits = frame.canvas.hits;
+        let hovered = slot.hover.is_some();
+
         self.sync_rec_pulse(obs.recording && cfg.animations_enabled);
-        self.update_glow_with_island(cfg.animations_enabled, island_moving);
+        self.kick_motion();
+        if tip_changed && hovered {
+            if let Some(delay) = self.bar_tip_hover(i) {
+                arm_once(TIMER_BAR_TIP, delay.max(Duration::from_millis(1)));
+            }
+        }
+        out
     }
 
     /// Arms the one-shot breathing step only while the recording square is on screen.
     fn sync_rec_pulse(&mut self, want: bool) {
-        let bar = &mut self.bar;
-        if want && !bar.suspended {
-            if !bar.rec_pulse_armed {
-                bar.rec_pulse_armed = true;
+        let all_suspended = self.bar.all_suspended();
+        let sh = &mut self.bar.shared;
+        if want && !all_suspended {
+            if !sh.rec_pulse_armed {
+                sh.rec_pulse_armed = true;
                 arm_once(TIMER_REC_PULSE, Duration::from_millis(bar_ui::RecPulse::STEP_MS.into()));
             }
         } else {
-            if std::mem::take(&mut bar.rec_pulse_armed) {
+            if std::mem::take(&mut sh.rec_pulse_armed) {
                 stop_timer(windows().bar, TIMER_REC_PULSE);
             }
-            bar.rec_pulse.reset();
+            sh.rec_pulse.reset();
         }
     }
 
-    pub fn update_glow(&mut self, animate: bool) {
-        self.update_glow_with_island(animate, false);
-    }
-
-    /// Retargets pill glows after a hover, hub or layout change.
-    pub fn update_glow_with_island(&mut self, animate: bool, island_moving: bool) {
-        let (hub, launcher) = (self.hub.visible.then_some(self.hub.tab), self.launcher.visible);
-        let bar = &mut self.bar;
-        bar.glow.retain(|(a, _)| bar.hits.iter().any(|(_, h)| h == a));
-        let mut dirty = false;
-        for (_, action) in &bar.hits {
-            let active = match action {
-                HitAction::Hub(t) => hub == Some(*t),
-                HitAction::Launcher => launcher,
-                _ => false,
-            };
-            let target = if active || bar.hover == Some(*action) { 1.0 } else { 0.0 };
-            let i = match bar.glow.iter().position(|(a, _)| a == action) {
-                Some(i) => i,
-                None => {
-                    bar.glow.push((*action, Anim::default()));
-                    bar.glow.len() - 1
-                }
-            };
-            let g = &mut bar.glow[i].1;
-            if g.target() != target {
-                dirty = true;
-                if animate {
-                    g.set(target);
-                } else {
-                    g.snap(target);
-                }
-            }
-        }
-        let any_moving = island_moving
-            || bar.shots_pulsing()
-            || bar.glow.iter().any(|(_, g)| !g.settled())
-            || !bar.island.width.settled()
-            || !bar.island.expand.settled();
-        if any_moving && !bar.suspended {
-            if !bar.animating {
-                bar.animating = true;
-                start_bar_frames();
-            }
-        } else if dirty {
-            invalidate(windows().bar);
+    /// Subscribes to paced frames while any bar motion runs (released by [`Self::bar_frame`]).
+    fn kick_motion(&mut self) {
+        if self.bar.motion() && !self.bar.all_suspended() && !crate::frame::is_paused() && !self.bar.shared.animating {
+            self.bar.shared.animating = true;
+            start_bar_frames(aether_ui::pacer::RateCap::Monitor);
         }
     }
 
-    pub fn set_bar_hover(&mut self, hover: Option<HitAction>) {
-        if self.bar.hover != hover {
-            self.bar.hover = hover;
-            self.update_glow(animations());
-            invalidate(windows().bar);
-            if let Some(delay) = self.bar_tip_hover() {
-                arm_once(TIMER_BAR_TIP, delay.max(Duration::from_millis(1)));
-            }
+    /// Hover moved on slot `hwnd`: retargets its gliding backdrop and invalidates.
+    pub fn set_bar_hover(&mut self, hwnd: HWND, hover: Option<HitAction>) {
+        let Some(i) = self.bar.index_of(hwnd) else { return };
+        let animate = animations();
+        let slot = &mut self.bar.slots[i];
+        if slot.hover == hover {
+            return;
         }
+        slot.hover = hover;
+        slot.tip_for = None;
+        let target = hover.filter(|h| !h.is_island());
+        let rect = target.and_then(|h| slot.hits.iter().find(|(_, a)| *a == h).map(|(r, _)| UiRect::new(r.x, r.y, r.w, r.h)));
+        slot.backdrop.set_animate(animate);
+        slot.backdrop.retarget(target, rect);
+        invalidate(slot.hwnd);
+        if hover.is_none() {
+            let _ = self.bar_tip_hover(i);
+        }
+        self.kick_motion();
     }
 
-    /// Starts or hides the bar tooltip for the hovered pill; returns the delay before it shows.
-    fn bar_tip_hover(&mut self) -> Option<Duration> {
+    /// Mouse left slot `hwnd`.
+    pub fn bar_leave(&mut self, hwnd: HWND) {
+        if let Some(s) = self.bar.slot_mut(hwnd) {
+            s.tracking = false;
+        }
+        self.bar.shared.press.release_all();
+        self.set_bar_hover(hwnd, None);
+    }
+
+    /// `WM_MOUSEMOVE`; returns `true` when leave tracking must start.
+    pub fn bar_mouse_move(&mut self, hwnd: HWND, lp: LPARAM) -> bool {
+        let Some(slot) = self.bar.slot_mut(hwnd) else { return false };
+        let hit = slot.hit(lp);
+        let first = !std::mem::replace(&mut slot.tracking, true);
+        self.set_bar_hover(hwnd, hit);
+        first
+    }
+
+    /// `WM_LBUTTONDOWN`: press feedback on the pill.
+    pub fn bar_press(&mut self, hwnd: HWND, lp: LPARAM) {
+        let Some(i) = self.bar.index_of(hwnd) else { return };
+        let Some(hit) = self.bar.slots[i].hit(lp) else { return };
+        let sh = &mut self.bar.shared;
+        sh.press.set_animate(animations());
+        sh.press.press(hit);
+        sh.press_slot = i;
+        invalidate(hwnd);
+        self.kick_motion();
+    }
+
+    /// `WM_LBUTTONUP`: the clicked action and its anchor (the clicked slot becomes the anchor slot).
+    pub fn bar_click(&mut self, hwnd: HWND, lp: LPARAM) -> Option<(HitAction, BarAnchor)> {
+        let i = self.bar.index_of(hwnd)?;
+        self.bar.shared.press.release_all();
+        self.kick_motion();
+        invalidate(hwnd);
+        let hit = self.bar.slots[i].hit(lp)?;
+        self.bar.shared.anchor_slot = i;
+        Some((hit, self.bar.slots[i].anchor_for(hit, bar_edge())))
+    }
+
+    /// The pill under `lp` on slot `hwnd` (right / middle clicks), making it the anchor slot.
+    pub fn bar_hit(&mut self, hwnd: HWND, lp: LPARAM) -> Option<HitAction> {
+        let i = self.bar.index_of(hwnd)?;
+        self.bar.shared.anchor_slot = i;
+        self.bar.slots[i].hit(lp)
+    }
+
+    /// Starts or hides the bar tooltip for slot `i`'s hovered pill; returns the delay before it
+    /// shows.
+    fn bar_tip_hover(&mut self, i: usize) -> Option<Duration> {
         let now = Instant::now();
-        let text = self.bar.hover.and_then(|h| self.bar.tips.iter().find(|(a, _)| *a == h)).map(|(_, t)| t.clone());
+        let text = self.bar.slots.get(i).and_then(|s| s.hover.and(s.tip.clone()));
         let tip = &mut self.hub_tooltip;
         match text {
             Some(t) => {
@@ -688,64 +1301,93 @@ impl App {
         }
     }
 
-    /// One paced frame: steps pill glow & Dynamic Island springs; releases frames once settled.
+    /// One paced frame: steps the island, backdrops, press feedback and entrances; renders every
+    /// slot and invalidates only what changed; releases frames once settled (0 Hz at rest).
     pub fn bar_frame(&mut self, dt: f32) {
         let dt = if dt.is_finite() { dt.clamp(0.001, aether_ui::motion::MAX_DT) } else { aether_ui::motion::MAX_DT };
         let s = shared();
         let cfg = config();
+        let tokens = tokens();
         let now_epoch = chrono::Utc::now().timestamp();
         let (snapshot, game) = (s.snapshot.lock().clone(), s.game.lock().clone());
         let (schedule, obs) = (s.schedule.lock().clone(), s.obs.lock().clone());
         let pomo = s.pomodoro_snapshot();
         let overlay_on = cfg.obs.overlay_enabled || obs.input_overlay_visible;
-        let toast_ref = self.bar.toast.as_ref().and_then(|t| t.live().then_some((t.text.as_str(), t.ok)));
-        let hover_island = self.bar.hover.is_some_and(HitAction::is_island);
-        let gfx = &self.gfx;
-        let measure = |t: &str, f: Font| gfx.measure(t, f).ceil();
-        let pal = palette(cfg.theme);
-        let lux = cfg.theme.accent2();
-        let inp = crate::island::IslandInputs {
-            snap: &snapshot,
-            game: &game,
-            obs: &obs,
-            pomo: &pomo,
-            schedule: &schedule,
-            overlay_on,
-            toast: toast_ref,
-            now: now_epoch,
-        };
-        let island_moving = self.bar.island.step(&inp, &pal, lux, &measure, dt, hover_island, cfg.animations_enabled);
-        let glow_moving = self.bar.glow.iter_mut().fold(false, |m, (_, g)| g.step(dt, RATE_GLOW) | m);
-        let pulse_moving = self.bar.shots_pulsing();
-        if !pulse_moving {
-            self.bar.shots_pulse = None;
+        {
+            let App { gfx, bar, .. } = &mut *self;
+            let hover_island = bar.live().hover.is_some_and(HitAction::is_island);
+            let sh = &mut bar.shared;
+            let toast_ref = sh.toast.as_ref().and_then(|t| t.live().then_some((t.text.as_str(), t.ok)));
+            let measure = |t: &str, f: Font| gfx.measure_with(&tokens, t, f).ceil();
+            let inp = crate::island::IslandInputs {
+                snap: &snapshot,
+                game: &game,
+                obs: &obs,
+                pomo: &pomo,
+                schedule: &schedule,
+                overlay_on,
+                toast: toast_ref,
+                now: now_epoch,
+            };
+            sh.island.step(&inp, &tokens.palette, cfg.theme.accent2(), &measure, dt, hover_island, cfg.animations_enabled);
+            sh.press.step(dt);
+            if !sh.shots_pulsing() {
+                sh.shots_pulse = None;
+            }
+            for slot in &mut bar.slots {
+                slot.backdrop.step(dt);
+                slot.entrance.step(dt, RATE_ENTRANCE);
+            }
         }
-        // Every bar animation settled (or the bar is suspended): 0 Hz.
-        if self.bar.suspended || (!island_moving && !glow_moving && !pulse_moving) {
+        let mut px = 0i64;
+        for i in 0..self.bar.slots.len() {
+            let hwnd = self.bar.slots[i].hwnd;
+            match self.refresh_slot(i, false) {
+                Refresh::Rect(r) => {
+                    px += rect_area(&r);
+                    invalidate_rect(hwnd, Some(r));
+                }
+                Refresh::Full => {
+                    px += rect_area(&self.bar.slots[i].client_rect());
+                    invalidate(hwnd);
+                }
+                Refresh::Nothing => {}
+            }
+        }
+        if self.bar.all_suspended() || !self.bar.motion() {
             stop_bar_frames();
-            self.bar.animating = false;
+            self.bar.shared.animating = false;
+        } else {
+            // Full redraws cap at 120 Hz; small dirty frames run at the monitor rate.
+            start_bar_frames(aether_ui::pacer::RateCap::for_frame(Some(px)));
         }
-        invalidate(windows().bar);
     }
 }
 
+/// Click on a pill of the anchor slot (island popover actions, legacy callers).
 pub fn bar_action(action: HitAction) {
+    bar_action_at(action, &anchor_for(action));
+}
+
+/// Click on `action`, anchoring popovers at `anchor` (the clicked pill).
+pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
     match action {
-        HitAction::Hub(HubTab::Captures) => open_captures(),
-        // Status cluster and clock route to the Control Center / Today popovers (see `hub_window::entry`).
+        HitAction::Hub(HubTab::Captures) | HitAction::QuickAction(QuickActionKind::Captures) => open_captures_at(anchor),
+        HitAction::QuickAction(kind) => quick_open(kind, anchor),
+        bar_ui::STATUS_ACTION => crate::control_center::toggle_at(anchor, aether_types::CcPage::Main),
+        bar_ui::CLOCK_ACTION => crate::today::toggle_at(anchor, false),
         HitAction::Hub(tab) => hub_window::toggle(tab),
         // The Aether mark opens the App Menu.
         HitAction::Launcher => launcher_window::toggle_mode(aether_types::LauncherMode::Apps),
         HitAction::Lens => launch_lens("--lens"),
-        HitAction::TrayPeek => crate::taskbar_ctl::peek_tray(!crate::taskbar_ctl::is_peeking()),
+        HitAction::TrayPeek => crate::background_apps::toggle_at(anchor),
         HitAction::IslandPrimary => {
             if crate::island::toggle_popover() {
                 return;
             }
             // Activities without actions open their hub tab.
-            let tab = with_app(|a| match a.bar.island.state.activity.kind {
-                crate::island::IslandKind::Recording { .. }
-                | crate::island::IslandKind::Alert { .. } => HubTab::Obs,
+            let tab = with_app(|a| match a.bar.shared.island.state.activity.kind {
+                crate::island::IslandKind::Recording { .. } | crate::island::IslandKind::Alert { .. } => HubTab::Obs,
                 crate::island::IslandKind::GameArmed { .. } => HubTab::Gaming,
                 crate::island::IslandKind::ImminentShift { .. } => HubTab::Schedule,
                 crate::island::IslandKind::Pomodoro { .. } => HubTab::Productivity,
@@ -778,14 +1420,27 @@ pub fn bar_action(action: HitAction) {
                 crate::settings_window::open_section("launcher");
             }
         }
-        HitAction::Dock => {
-            crate::app::shared().post(crate::worker::WM_APP_DOCK);
-        }
+        HitAction::Dock => shared().post(crate::worker::WM_APP_DOCK),
     }
 }
 
-/// Right click: mute on the volume pill, theme on clock/Focus pill, OBS and Shots menus, else
-/// the tray menu.
+/// Opens the Quick Action `kind` and records the use.
+fn quick_open(kind: QuickActionKind, anchor: &BarAnchor) {
+    use aether_types::CcPage;
+    match kind {
+        QuickActionKind::Captures => return open_captures_at(anchor),
+        // `launch_lens` records Lens runs.
+        QuickActionKind::Lens => return launch_lens("--lens"),
+        QuickActionKind::Clipboard => launcher_window::show(launcher_window::CLIP_PREFIX),
+        QuickActionKind::Files => hub_window::toggle(HubTab::Files),
+        QuickActionKind::Media => crate::control_center::toggle_at(anchor, CcPage::Main),
+        QuickActionKind::Notes => crate::today::toggle_at(anchor, true),
+    }
+    record_quick(kind);
+}
+
+/// Right click: mute on the volume pill, OBS and Shots menus, the Quick Action preference menu,
+/// else the tray menu.
 pub fn bar_secondary(action: Option<HitAction>) {
     match action {
         Some(HitAction::MuteMaster | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
@@ -795,6 +1450,7 @@ pub fn bar_secondary(action: Option<HitAction>) {
             show_bar_menu(obs_menu_entries(&obs, overlay_on));
         }
         Some(HitAction::Hub(HubTab::Captures)) => show_bar_menu(shots_menu_entries(latest_shot().is_some())),
+        Some(HitAction::QuickAction(_)) => show_bar_menu(quick_menu_entries(&config().bar_layout.quick_action)),
         // Clock: Windows Notification Center.
         Some(bar_ui::CLOCK_ACTION) => open_target("ms-actioncenter:".into()),
         Some(HitAction::Lens) => launch_lens("--pick"),
@@ -804,13 +1460,84 @@ pub fn bar_secondary(action: Option<HitAction>) {
 }
 
 /// Middle click: mute on volume pill, toggle Win key on Start jewel, save the replay on OBS,
-/// reveal the latest capture on Shots.
+/// reveal the latest capture on Shots, Lens on the Captures Quick Action.
 pub fn bar_middle(action: Option<HitAction>) {
     match action {
         Some(HitAction::MuteMaster | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
         Some(HitAction::Hub(HubTab::Obs)) => obs_save_replay(true),
         Some(HitAction::Hub(HubTab::Captures)) => run_bar_menu(BarMenuCmd::RevealLatest),
+        Some(HitAction::QuickAction(QuickActionKind::Captures)) => launch_lens("--lens"),
+        Some(HitAction::QuickAction(QuickActionKind::Lens)) => launch_lens("--pick"),
+        Some(HitAction::QuickAction(QuickActionKind::Media)) => media_command(aether_types::MediaCmd::PlayPause),
         Some(HitAction::Launcher) => toggle_win_key(),
+        // The tray peek pill opens Background apps on click; middle click peeks the real tray.
+        Some(HitAction::TrayPeek) => crate::taskbar_ctl::peek_tray(!crate::taskbar_ctl::is_peeking()),
+        _ => {}
+    }
+}
+
+/// Sends a media key to the current SMTC session (blocking: shell worker).
+pub fn media_command(cmd: aether_types::MediaCmd) {
+    shared().run_quiet(move || aether_audio::smtc::send(cmd));
+}
+
+/// Shows the volume OSD with the snapshot's level.
+fn volume_osd() {
+    let a = shared().snapshot.lock().audio.clone();
+    crate::osd::show(aether_types::OsdMsg {
+        kind: if a.muted { aether_types::OsdKind::Mute } else { aether_types::OsdKind::Volume },
+        pct: a.volume_pct,
+        muted: a.muted,
+        external: false,
+    });
+}
+
+/// Bar wheel: steps the volume and shows the OSD.
+pub fn wheel_volume(hwnd: HWND, delta: i16) {
+    let _ = hwnd;
+    let change = with_app(|a| bar_ui::wheel_volume_delta(&mut a.bar.shared.wheel, delta)).unwrap_or(0);
+    if change != 0 {
+        change_volume(change);
+        volume_osd();
+    }
+}
+
+/// `WM_APP_CHORD`: a shell chord from the low-level hook.
+pub fn on_chord(wp: usize) {
+    use aether_types::{CcPage, LauncherMode, MediaCmd, ShellChord as C};
+    let Some(chord) = C::from_wparam(wp) else { return };
+    if let Some(i) = chord.dock_index() {
+        crate::dock::activate_index(i);
+        return;
+    }
+    match chord {
+        C::AppMenu => launcher_window::toggle_mode(LauncherMode::Apps),
+        C::Spotlight => launcher_window::toggle_mode(LauncherMode::Spotlight),
+        C::ControlCenter => crate::control_center::toggle_at(&cursor_anchor(), CcPage::Main),
+        C::Today => crate::today::toggle_at(&cursor_anchor(), false),
+        C::Clipboard => {
+            launcher_window::show(launcher_window::CLIP_PREFIX);
+            record_quick(QuickActionKind::Clipboard);
+        }
+        C::LensCapture => launch_lens("--lens"),
+        C::ShowDesktop => crate::hot_corners::toggle_show_desktop(),
+        C::WindowPicker => launcher_window::open_windows_picker(),
+        C::PowerUserMenu => crate::power_user_menu::show_at(&cursor_anchor()),
+        C::VolumeUp => {
+            change_volume(2);
+            volume_osd();
+        }
+        C::VolumeDown => {
+            change_volume(-2);
+            volume_osd();
+        }
+        C::VolumeMute => {
+            toggle_mute();
+            volume_osd();
+        }
+        C::MediaPlayPause => media_command(MediaCmd::PlayPause),
+        C::MediaNext => media_command(MediaCmd::Next),
+        C::MediaPrev => media_command(MediaCmd::Prev),
         _ => {}
     }
 }
@@ -829,7 +1556,7 @@ pub fn cycle_theme() {
 
 pub fn repaint_all() {
     let w = windows();
-    invalidate(w.bar);
+    invalidate_bars();
     invalidate(w.hub);
     invalidate(w.launcher);
     invalidate(w.overlay);
@@ -839,7 +1566,7 @@ pub fn repaint_all() {
 
 fn audio_changed() {
     let w = windows();
-    invalidate(w.bar);
+    invalidate_bars();
     invalidate(w.hub);
 }
 
@@ -963,10 +1690,8 @@ pub fn cycle_layout() {
         }
     }
     sys::cycle_keyboard_layout();
-    // SAFETY: own window. The switch is asynchronous, so read it back shortly after.
-    unsafe {
-        SetTimer(Some(w.bar), TIMER_LAYOUT, 150, None);
-    }
+    // The switch is asynchronous, so read it back shortly after.
+    crate::frame::arm_timer(w.bar, TIMER_LAYOUT, 150, None);
 }
 
 pub fn refresh_layout() {
@@ -1090,6 +1815,9 @@ pub fn register_hotkeys() {
 /// Spawns `aether-shell.exe` (merged binary) with the requested Lens role (`--lens` or `--pick`).
 pub fn launch_lens(arg: &str) {
     crate::launcher_window::hide_exclusive();
+    if arg == "--lens" {
+        record_quick(QuickActionKind::Lens);
+    }
     let arg = arg.to_string();
     let Ok(exe) = std::env::current_exe() else {
         set_bar_toast("Could not locate aether-shell.exe".into(), false);
@@ -1133,7 +1861,7 @@ pub fn sync_win_key() {
     let win_tap = cfg.replace_win_key && no_game;
     let win_s = cfg.desktop.replace_win_s && no_game;
     with_app(|a| a.win_key.set_modes(win_tap, win_s));
-    invalidate(windows().bar);
+    invalidate_bars();
 }
 
 pub fn open_tray_menu() {
@@ -1157,6 +1885,10 @@ pub fn pump_tray_menu() {
         // Extras (App Menu, Restore Windows taskbar) are not `TrayCommand`s.
         if let Some(extra) = tray::extra_command(id.0 as usize) {
             tray::run_extra(extra);
+            return;
+        }
+        if let Some(cmd) = crate::power_user_menu::command(id) {
+            crate::power_user_menu::run(cmd);
             return;
         }
         if let Some(cmd) = bar_menu_command(id) {
@@ -1190,7 +1922,7 @@ pub fn sync_hot_corners() {
         .collect();
     let game_active = shared().game.lock().active_game.is_some();
     with_app(|a| {
-        let fullscreen_block = a.bar.fullscreen || game_active;
+        let fullscreen_block = a.bar.any_fullscreen() || game_active;
         // An auto-hiding Dock stays edge-revealable even with hot corners off.
         a.hot_corners.sync_runtime_with_dock(
             bar,
@@ -1284,10 +2016,8 @@ fn arm_toast_timer(delay: Option<Duration>) {
     let bar = windows().bar;
     if let Some(d) = delay {
         let ms = d.as_millis().clamp(50, 60_000) as u32;
-        // SAFETY: own bar window; one-shot timer for active toasts only.
-        unsafe {
-            SetTimer(Some(bar), TIMER_TOAST, ms, None);
-        }
+        // One-shot timer for active toasts only.
+        crate::frame::arm_timer(bar, TIMER_TOAST, ms, None);
     } else {
         stop_timer(bar, TIMER_TOAST);
     }
@@ -1369,10 +2099,11 @@ pub fn retarget_replay_toasts() {
 }
 
 pub fn set_bar_toast(text: String, ok: bool) {
-    with_app(|a| {
-        a.bar.toast = Some(Toast::new(if ok { Ok(text) } else { Err(text) }));
+    let live = with_app(|a| {
+        a.bar.shared.toast = Some(Toast::new(if ok { Ok(text) } else { Err(text) }));
+        a.bar.live().hwnd
     });
-    invalidate(windows().bar);
+    invalidate(live.unwrap_or(windows().bar));
 }
 
 /// Opens a text file; .toml often has no association, so fall back to Notepad.
@@ -1459,6 +2190,67 @@ pub fn pill_anchor(app: &App, tab: HubTab) -> i32 {
     app.bar.rect.left + (x * app.bar.monitor.scale()).round() as i32
 }
 
+/// Elevated foreground windows do not receive our synthesized input (UIPI).
+fn is_elevated_window(fg: HWND) -> bool {
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut pid = 0u32;
+    // SAFETY: plain queries writing into sized locals; handles are closed before returning.
+    unsafe {
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            // Access denied to a medium-IL query is itself a sign of a protected / elevated process.
+            return false;
+        };
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        let mut elevated = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok()
+            && GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevated as *mut TOKEN_ELEVATION as *mut _),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            )
+            .is_ok();
+        if !token.is_invalid() {
+            let _ = windows::Win32::Foundation::CloseHandle(token);
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        ok && elevated.TokenIsElevated != 0
+    }
+}
+
+/// One hint per session when shortcuts meet an elevated foreground window.
+fn maybe_uipi_hint(fg: HWND) {
+    let cfg = config();
+    let hooks = cfg.desktop.shell_chords || cfg.replace_win_key || cfg.desktop.replace_win_s;
+    if !hooks || RUNNING_ELEVATED.get() || fg.is_invalid() {
+        return;
+    }
+    if with_app(|a| a.bar.shared.uipi_hinted).unwrap_or(true) || !is_elevated_window(fg) {
+        return;
+    }
+    with_app(|a| a.bar.shared.uipi_hinted = true);
+    set_bar_toast("Shortcuts pause while an admin window is in front".into(), true);
+}
+
+/// One island hint per session while AetherShell runs next to the Windows shell.
+pub fn maybe_discovery_hint() {
+    let cfg = config();
+    if cfg.desktop.first_run_banner_dismissed || !aether_types::OsSurfaceState::from_config(&cfg).all_off() {
+        return;
+    }
+    if with_app(|a| std::mem::replace(&mut a.bar.shared.discovery_hinted, true)) != Some(false) {
+        return;
+    }
+    set_bar_toast("Make AetherShell your desktop from the tray menu".into(), true);
+}
+
 pub fn bar_edge() -> BarEdge {
     shared().config.lock().edge
 }
@@ -1471,10 +2263,8 @@ pub fn edit_obs(f: impl FnOnce(&mut ObsConfig)) {
 /// Arms one-shot bar timer `id` after `delay` (re-arming replaces it).
 fn arm_once(id: usize, delay: Duration) {
     let ms = delay.as_millis().clamp(1, 60_000) as u32;
-    // SAFETY: own bar window; one-shot timers are killed by their handler.
-    unsafe {
-        SetTimer(Some(windows().bar), id, ms, None);
-    }
+    // Pausable one-shot on the controller window; its handler stops it.
+    crate::frame::arm_timer(windows().bar, id, ms, None);
 }
 
 // ---- Timer hygiene ---------------------------------------------------------------------------
@@ -1504,11 +2294,11 @@ pub fn timer_fires(id: usize) -> u32 {
 /// One breathing step of the recording square.
 pub fn rec_pulse_tick() {
     with_app(|a| {
-        a.bar.rec_pulse_armed = false;
-        a.bar.rec_pulse.advance();
+        a.bar.shared.rec_pulse_armed = false;
+        a.bar.shared.rec_pulse.advance();
     });
     // The paint re-arms the next step while recording is still on screen.
-    invalidate(windows().bar);
+    invalidate_bars();
 }
 
 // ---- Game focus pacing -----------------------------------------------------------------------
@@ -1606,44 +2396,67 @@ pub fn refresh_game_focus(fg: HWND) {
     if prev != focus {
         shared().set_game_focus(focus);
     }
+    refresh_live_slot(fg);
     update_suspension();
+    maybe_uipi_hint(fg);
     if focus == worker::GAME_FOCUS_NONE {
         maybe_flush_quiet();
     }
 }
 
-fn bar_monitor() -> HMONITOR {
-    // SAFETY: stateless monitor lookup of our own window.
-    unsafe { MonitorFromWindow(windows().bar, MONITOR_DEFAULTTONEAREST) }
+fn monitor_of(hwnd: HWND) -> HMONITOR {
+    // SAFETY: stateless monitor lookup.
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
 }
 
-/// Suspends the bar while a fullscreen game has the focus on its monitor.
+/// The live (active monitor's) slot's monitor.
+fn bar_monitor() -> HMONITOR {
+    monitor_of(with_app(|a| a.bar.live().hwnd).unwrap_or(windows().bar))
+}
+
+/// Suspends each slot while a fullscreen game has the focus on its monitor.
 fn update_suspension() {
     let full = shared().game_focus() == worker::GAME_FOCUS_FULLSCREEN;
-    let on = full && GAME_MONITOR.get() == bar_monitor().0 as isize;
-    set_bar_suspended(on);
+    let game_mon = GAME_MONITOR.get();
+    for hwnd in bar_windows() {
+        set_slot_suspended(hwnd, full && game_mon != 0 && game_mon == monitor_of(hwnd).0 as isize);
+    }
 }
 
-pub fn set_bar_suspended(on: bool) {
-    let Some(was) = with_app(|a| std::mem::replace(&mut a.bar.suspended, on)) else { return };
+/// Per-slot fullscreen suppression; bar timers and frames stop once every slot is suspended.
+pub fn set_slot_suspended(hwnd: HWND, on: bool) {
+    let Some((was, all)) = with_app(|a| {
+        let s = a.bar.slot_mut(hwnd)?;
+        let was = std::mem::replace(&mut s.suspended, on);
+        Some((was, a.bar.all_suspended()))
+    })
+    .flatten() else {
+        return;
+    };
     if was == on {
         return;
     }
     let bar = windows().bar;
     if on {
-        for id in [TIMER_CLOCK, TIMER_REC_PULSE, TIMER_COALESCE, TIMER_BAR_TIP] {
-            stop_timer(bar, id);
-        }
-        stop_bar_frames();
         with_app(|a| {
-            a.bar.rec_pulse_armed = false;
-            a.bar.rec_pulse.reset();
-            a.bar.animating = false;
-            a.hub_tooltip.hide();
+            if a.bar.slot_mut(hwnd).is_some_and(|s| s.hover.is_some()) {
+                a.hub_tooltip.hide();
+            }
         });
+        if all {
+            for id in [TIMER_CLOCK, TIMER_REC_PULSE, TIMER_COALESCE, TIMER_BAR_TIP] {
+                stop_timer(bar, id);
+            }
+            stop_bar_frames();
+            with_app(|a| {
+                a.bar.shared.rec_pulse_armed = false;
+                a.bar.shared.rec_pulse.reset();
+                a.bar.shared.animating = false;
+            });
+        }
     } else {
         // Repaint once on exit and restart the clock.
-        invalidate(bar);
+        invalidate(hwnd);
         arm_clock();
     }
 }
@@ -1658,7 +2471,7 @@ pub fn quiet(mon: HMONITOR) -> bool {
     // SAFETY: plain shell query.
     let busy = unsafe { SHQueryUserNotificationState() }
         .is_ok_and(|s| s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE);
-    let bar_full = with_app(|a| a.bar.fullscreen).unwrap_or(false) && bar_monitor() == mon;
+    let bar_full = with_app(|a| a.bar.slots.iter().any(|s| s.fullscreen && monitor_of(s.hwnd) == mon)).unwrap_or(false);
     (busy && (game_mon == 0 || on_game_mon)) || bar_full || (shared().game_focus() != worker::GAME_FOCUS_NONE && on_game_mon)
 }
 
@@ -1675,7 +2488,14 @@ fn card_anchor(tile: Option<RECT>) -> Anchor {
     if let Some(r) = tile {
         return Anchor::DockTile(r);
     }
-    let pill = with_app(|a| (!a.bar.suspended).then(|| a.bar.pill_screen_rect(HitAction::Hub(HubTab::Captures))).flatten());
+    let pill = with_app(|a| {
+        let s = a.bar.live();
+        if s.suspended {
+            return None;
+        }
+        s.pill_screen_rect(HitAction::Hub(HubTab::Captures))
+            .or_else(|| s.pill_screen_rect(HitAction::QuickAction(QuickActionKind::Captures)))
+    });
     pill.flatten().map_or_else(|| Anchor::Corner(bar_monitor()), Anchor::BarPill)
 }
 
@@ -1721,19 +2541,21 @@ pub fn on_capture(ev: worker::CaptureNotification) {
             thumb_bgra: px.clone(),
         });
         let animate = animations();
+        let now = chrono::Utc::now().timestamp();
         with_app(|a| {
+            let sh = &mut a.bar.shared;
             if item.is_some() {
-                a.bar.shots_latest = item;
+                sh.shots_latest = item;
             }
-            a.bar.shots_unseen = a.bar.shots_unseen.saturating_add(1);
-            if animate && !a.bar.suspended {
-                a.bar.shots_pulse = Some(Instant::now());
-                if !std::mem::replace(&mut a.bar.animating, true) {
-                    start_bar_frames();
-                }
+            sh.shots_unseen = sh.shots_unseen.saturating_add(1);
+            // Bursts coalesce inside the engine.
+            sh.quick.record_shot(now);
+            if animate && !a.bar.all_suspended() {
+                a.bar.shared.shots_pulse = Some(Instant::now());
+                a.kick_motion();
             }
         });
-        invalidate(windows().bar);
+        invalidate_bars();
     }
     // (c) Hub Captures refresh.
     hub_window::on_capture();
@@ -1840,16 +2662,24 @@ fn copy_file(path: String, what: &str) {
 
 /// Path of the latest screenshot.
 fn latest_shot() -> Option<String> {
-    with_app(|a| a.bar.shots_latest.as_ref().map(|s| s.path.clone()))
+    with_app(|a| a.bar.shared.shots_latest.as_ref().map(|s| s.path.clone()))
         .flatten()
         .or_else(|| shared().shots.lock().first().map(|s| s.path.clone()))
 }
 
 /// Opens Captures and marks every capture as seen.
 fn open_captures() {
-    with_app(|a| a.bar.shots_unseen = 0);
-    invalidate(windows().bar);
+    with_app(|a| a.bar.shared.shots_unseen = 0);
+    invalidate_bars();
     hub_window::toggle(HubTab::Captures);
+}
+
+/// Opens Quick Captures under `anchor`, marks every capture as seen and records the use.
+fn open_captures_at(anchor: &BarAnchor) {
+    with_app(|a| a.bar.shared.shots_unseen = 0);
+    invalidate_bars();
+    crate::quick_captures::toggle_at(anchor);
+    record_quick(QuickActionKind::Captures);
 }
 
 // ---- Bar menus -------------------------------------------------------------------------------
@@ -1863,9 +2693,16 @@ pub enum BarMenuCmd {
     RevealLatest,
     OpenShots,
     SearchLatest,
+    /// Quick Action preference: follow the usage engine.
+    QuickAuto,
+    /// Quick Action preference: pin a kind.
+    QuickKind(QuickActionKind),
+    /// Quick Action preference: hide the pill.
+    QuickNone,
+    CustomizeBar,
 }
 
-const BAR_MENU: [BarMenuCmd; 7] = [
+const BAR_MENU: [BarMenuCmd; 16] = [
     BarMenuCmd::ToggleRecord,
     BarMenuCmd::SaveReplay,
     BarMenuCmd::Overlay,
@@ -1873,7 +2710,19 @@ const BAR_MENU: [BarMenuCmd; 7] = [
     BarMenuCmd::RevealLatest,
     BarMenuCmd::OpenShots,
     BarMenuCmd::SearchLatest,
+    BarMenuCmd::QuickAuto,
+    BarMenuCmd::QuickKind(QuickActionKind::Captures),
+    BarMenuCmd::QuickKind(QuickActionKind::Lens),
+    BarMenuCmd::QuickKind(QuickActionKind::Clipboard),
+    BarMenuCmd::QuickKind(QuickActionKind::Files),
+    BarMenuCmd::QuickKind(QuickActionKind::Media),
+    BarMenuCmd::QuickKind(QuickActionKind::Notes),
+    BarMenuCmd::QuickNone,
+    BarMenuCmd::CustomizeBar,
 ];
+
+/// Check mark glyph of the current Quick Action preference.
+const CHECK_GLYPH: char = '\u{E73E}';
 
 fn bar_menu_id(cmd: BarMenuCmd) -> ActionId {
     ActionId(BAR_MENU_BASE + BAR_MENU.iter().position(|c| *c == cmd).unwrap_or(0) as u32)
@@ -1912,25 +2761,65 @@ pub fn shots_menu_entries(has_latest: bool) -> Vec<MenuEntry> {
     v
 }
 
+/// Quick Action pill menu: the preference (current one checked) and "Customize bar…".
+pub fn quick_menu_entries(pref: &QuickActionPref) -> Vec<MenuEntry> {
+    let item = |cmd: BarMenuCmd, label: &str, on: bool| MenuEntry::Action {
+        id: bar_menu_id(cmd),
+        label: label.into(),
+        shortcut: None,
+        icon: on.then_some(CHECK_GLYPH),
+        danger: false,
+        disabled: false,
+    };
+    let mut v = vec![item(BarMenuCmd::QuickAuto, "Auto (most used)", pref.is_auto())];
+    for kind in QuickActionKind::ALL {
+        v.push(item(BarMenuCmd::QuickKind(kind), bar_ui::quick_label(kind), pref.kind() == Some(kind)));
+    }
+    v.push(item(BarMenuCmd::QuickNone, "None", pref.is_hidden()));
+    v.push(MenuEntry::Separator);
+    v.push(item(BarMenuCmd::CustomizeBar, "Customize bar\u{2026}", false));
+    v
+}
+
 /// Crisp ULW menu at the cursor, pumped through `WM_APP_TRAY_MENU`.
 fn show_bar_menu(entries: Vec<MenuEntry>) {
-    use aether_ui::overlay::toast::{enum_monitors, monitor_index_at};
-    let bar = windows().bar;
-    let tokens = DesignTokens::from_config(&config());
     let mut pt = POINT::default();
     // SAFETY: local out-pointer.
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    let monitors = enum_monitors();
-    let mon = monitor_index_at(&monitors, (pt.x, pt.y)).and_then(|i| monitors.get(i));
-    let (work, dpi) = mon.map_or_else(|| (aether_ui::scene::Rect::new(0.0, 0.0, 1920.0, 1040.0), 96), |m| (m.rect(), m.dpi));
-    let state = MenuState::new(entries, (pt.x as f32, pt.y as f32), work, dpi);
+    show_menu_at(entries, (pt.x, pt.y), None);
+}
+
+/// Shows `entries` on the shared context-menu host at `pt` (screen px) inside `work` (default:
+/// the work area of the monitor under `pt`).
+pub fn show_menu_at(entries: Vec<MenuEntry>, pt: (i32, i32), work: Option<(RECT, u32)>) {
+    use aether_ui::overlay::toast::{enum_monitors, monitor_index_at};
+    let bar = windows().bar;
+    let tokens = tokens();
+    let (work, dpi) = match work {
+        Some((r, dpi)) if r.right > r.left && r.bottom > r.top => (
+            aether_ui::scene::Rect::new(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32),
+            dpi.max(96),
+        ),
+        _ => {
+            let monitors = enum_monitors();
+            let mon = monitor_index_at(&monitors, pt).and_then(|i| monitors.get(i));
+            mon.map_or_else(|| (aether_ui::scene::Rect::new(0.0, 0.0, 1920.0, 1040.0), 96), |m| (m.rect(), m.dpi))
+        }
+    };
+    let state = MenuState::new(entries, (pt.0 as f32, pt.1 as f32), work, dpi);
     with_app(|a| {
         a.hub_tooltip.hide();
         a.tray_menu.set_notify(bar, worker::WM_APP_TRAY_MENU);
         let _ = a.tray_menu.show(a.gfx.ui(), &tokens, state);
     });
+}
+
+fn set_quick_pref(pref: QuickActionPref) {
+    edit_config(|c| c.bar_layout.quick_action = pref);
+    invalidate_bars();
+    crate::settings_window::refresh_config();
 }
 
 pub fn run_bar_menu(cmd: BarMenuCmd) {
@@ -1939,6 +2828,10 @@ pub fn run_bar_menu(cmd: BarMenuCmd) {
         BarMenuCmd::SaveReplay => obs_save_replay(true),
         BarMenuCmd::Overlay => overlay_window::toggle(),
         BarMenuCmd::OpenShots => open_captures(),
+        BarMenuCmd::QuickAuto => set_quick_pref(QuickActionPref::Auto),
+        BarMenuCmd::QuickKind(kind) => set_quick_pref(QuickActionPref::pinned(kind)),
+        BarMenuCmd::QuickNone => set_quick_pref(QuickActionPref::None),
+        BarMenuCmd::CustomizeBar => crate::settings_window::open_section(crate::settings_window::SettingsSection::TopBar),
         BarMenuCmd::CopyLatest | BarMenuCmd::RevealLatest | BarMenuCmd::SearchLatest => {
             let Some(path) = latest_shot() else {
                 set_bar_toast("No screenshots yet".into(), false);
@@ -1955,18 +2848,20 @@ pub fn run_bar_menu(cmd: BarMenuCmd) {
 
 /// Shows the bar tooltip for the hovered pill once its delay has passed.
 pub fn sync_bar_tip() {
-    let tokens = DesignTokens::from_config(&config());
+    let tokens = tokens();
     let side = if bar_edge() == BarEdge::Bottom { TipSide::Above } else { TipSide::Below };
     with_app(|a| {
-        if a.bar.suspended || a.hub_tooltip.state.hover_target != Some(BAR_TIP_ID) {
+        if a.hub_tooltip.state.hover_target != Some(BAR_TIP_ID) {
             return;
         }
-        let Some(r) = a.bar.hover.and_then(|h| a.bar.pill_screen_rect(h)) else { return };
+        // The hovered slot (only one slot holds the pointer).
+        let Some(slot) = a.bar.slots.iter().find(|s| s.hover.is_some() && !s.suspended) else { return };
+        let Some(r) = slot.hover.and_then(|h| slot.pill_screen_rect(h)) else { return };
         let target = aether_ui::scene::Rect::new(r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32);
-        let m = a.bar.monitor.rect;
+        let m = slot.monitor.rect;
         let work = aether_ui::scene::Rect::new(m.left as f32, m.top as f32, (m.right - m.left) as f32, (m.bottom - m.top) as f32);
+        let dpi = slot.monitor.dpi.max(96);
         a.hub_tooltip.side = side;
-        let dpi = a.bar.monitor.dpi.max(96);
         let _ = a.hub_tooltip.sync(a.gfx.ui(), &tokens, target, work, dpi, Instant::now());
     });
 }
@@ -2052,14 +2947,72 @@ mod tests {
 
     #[test]
     fn hitches_show_for_five_seconds_and_never_replay_old_ones() {
-        let mut bar = Bar::default();
+        let mut bar = Hitch::default();
         let t0 = Instant::now();
         let p = |hitch_count, max_frame_ms| FramePacingStats { hitch_count, max_frame_ms, ..Default::default() };
-        assert_eq!(bar.track_hitch(&p(4, 600.0), true, t0), None, "hitches before the first paint stay old");
-        assert_eq!(bar.track_hitch(&p(5, 512.0), true, t0), Some(512.0));
-        assert_eq!(bar.track_hitch(&p(5, 512.0), true, t0 + Duration::from_secs(4)), Some(512.0));
-        assert_eq!(bar.track_hitch(&p(5, 512.0), true, t0 + Duration::from_secs(5)), None);
-        assert_eq!(bar.track_hitch(&p(6, 520.0), false, t0), None, "no game, no hitch");
+        assert_eq!(bar.track(&p(4, 600.0), true, t0), None, "hitches before the first paint stay old");
+        assert_eq!(bar.track(&p(5, 512.0), true, t0), Some(512.0));
+        assert_eq!(bar.track(&p(5, 512.0), true, t0 + Duration::from_secs(4)), Some(512.0));
+        assert_eq!(bar.track(&p(5, 512.0), true, t0 + Duration::from_secs(5)), None);
+        assert_eq!(bar.track(&p(6, 520.0), false, t0), None, "no game, no hitch");
+    }
+
+    #[test]
+    fn quick_menu_checks_the_current_preference_and_round_trips_ids() {
+        let checked = |pref: QuickActionPref| -> Vec<String> {
+            quick_menu_entries(&pref)
+                .into_iter()
+                .filter_map(|e| match e {
+                    MenuEntry::Action { id, label, icon, .. } => {
+                        assert!(bar_menu_command(id).is_some(), "{label}");
+                        icon.map(|_| label)
+                    }
+                    MenuEntry::Separator => None,
+                })
+                .collect()
+        };
+        assert_eq!(checked(QuickActionPref::Auto), ["Auto (most used)"]);
+        assert_eq!(checked(QuickActionPref::Lens), ["Screen Lens"]);
+        assert_eq!(checked(QuickActionPref::None), ["None"]);
+        let labels: Vec<String> = quick_menu_entries(&QuickActionPref::Auto)
+            .into_iter()
+            .filter_map(|e| match e {
+                MenuEntry::Action { label, .. } => Some(label),
+                MenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            ["Auto (most used)", "Screenshots", "Screen Lens", "Clipboard", "Files", "Media", "Notes", "None", "Customize bar\u{2026}"]
+        );
+    }
+
+    #[test]
+    fn the_controller_slot_is_never_destroyed() {
+        use appbar::{SlotMatch, SlotPlan};
+        // Slot 0's monitor left; a new one appeared: slot 0 moves there.
+        let plan = SlotPlan { keep: vec![SlotMatch { slot: 1, monitor: 0, moved: false }], create: vec![1], remove: vec![0] };
+        let (assign, create, remove) = home_controller(&plan);
+        assert_eq!(assign, [(0, 1), (1, 0)]);
+        assert!(create.is_empty() && remove.is_empty());
+        // Slot 0's monitor left and nothing new: slot 0 takes over slot 1's monitor.
+        let plan = SlotPlan { keep: vec![SlotMatch { slot: 1, monitor: 0, moved: false }], create: vec![], remove: vec![0] };
+        let (assign, create, remove) = home_controller(&plan);
+        assert_eq!(assign, [(0, 0)]);
+        assert!(create.is_empty());
+        assert_eq!(remove, [1]);
+        // Kept controller: unchanged, slot 0 first.
+        let plan = SlotPlan {
+            keep: vec![SlotMatch { slot: 1, monitor: 0, moved: false }, SlotMatch { slot: 0, monitor: 1, moved: true }],
+            create: vec![2],
+            remove: vec![],
+        };
+        let (assign, create, _) = home_controller(&plan);
+        assert_eq!(assign, [(0, 1), (1, 0)]);
+        assert_eq!(create, [2]);
+        // Nothing wanted: no assignment for slot 0 (the caller keeps the layout).
+        let (assign, ..) = home_controller(&SlotPlan { remove: vec![0], ..Default::default() });
+        assert!(assign.is_empty());
     }
 
     #[cfg(debug_assertions)]

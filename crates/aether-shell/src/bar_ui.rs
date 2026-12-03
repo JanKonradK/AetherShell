@@ -6,16 +6,22 @@
 //! contextual pills (Focus, Gaming, OBS, Captures, AI usage, Tray peek) hide while idle
 //! ([`BarContext`]), and Wi-Fi · sound · battery read as one `StatusCluster` hit target that opens
 //! the Control Center. The clock opens the Today popover.
+//!
+//! v5.1 centerpiece: the clock reads `Thu 3 Dec · 11:37` with a fixed-width reserve (the center
+//! never jitters), the adaptive [`HitAction::QuickAction`] pill sits next to it, the live strip
+//! takes the `Island` anchor's zone and order, and one gliding hover backdrop plus press tint
+//! replace the per-pill glow. [`build_frame`] also reports per-pill command ranges so the bar's
+//! `RetainedSurface` redraws only the pills that changed.
 
 use std::sync::Arc;
 
 use aether_types::{
     AiAccountUsage, AiUsageSnapshot, BarDisplayMode, BarLayoutConfig, BarModuleConfig, BarModuleId, BarZone,
     Config, ControlCenterSnapshot, DesignTokens, DevicesSnapshot, ForegroundApp, FramePacingStats, GameStatus, HubTab,
-    LocalSendSnapshot, ObsSnapshot, PomodoroPhase, PomodoroSnapshot, RadioState, ScheduleSnapshot, SystemSnapshot,
-    TaskbarMode, ThemePalette, VpnSnapshot,
+    LocalSendSnapshot, ObsSnapshot, PomodoroPhase, PomodoroSnapshot, QuickActionKind, RadioState, ScheduleSnapshot,
+    SystemSnapshot, TaskbarMode, ThemePalette, VpnSnapshot,
 };
-use aether_ui::bar_layout::{self, BarContext, ModuleMeasure, SolvedPill};
+use aether_ui::bar_layout::{self, BarContext, BarContextV51, ModuleMeasure, SolvedPill};
 use chrono::{Local, TimeZone};
 
 use crate::island::{IslandKind, IslandState};
@@ -43,8 +49,15 @@ pub const THUMB_R: f32 = 4.0;
 pub const HITCH_MS: f32 = 100.0;
 /// Peak scale of the Shots pill pulse on a new capture.
 pub const SHOTS_PULSE_PEAK: f32 = 1.08;
+/// QuickAction unseen badge: a rounded rect (never a dot), `r <= 0.4 * 16`.
+const BADGE: f32 = 16.0;
+const BADGE_R: f32 = 5.0;
+/// Content entrance travel on bar show / fullscreen exit, in DIPs.
+pub const ENTRANCE_DIP: f32 = 6.0;
+/// An event this close (or in progress) makes the Schedule pill contextual-visible.
+const SCHEDULE_SOON_SECS: i64 = 12 * 3600;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitAction {
     Launcher,
     Lens,
@@ -59,8 +72,10 @@ pub enum HitAction {
     Settings,
     Notifications,
     Dock,
-    /// Shows the hidden Windows tray for a moment (taskbar `Replace` mode).
+    /// Background apps (taskbar `Replace` mode): the tray UIA popover, peek as its fallback.
     TrayPeek,
+    /// The adaptive center pill showing `kind`.
+    QuickAction(QuickActionKind),
 }
 
 /// `StatusCluster` click. Quick network and sound controls moved from the legacy Network / Audio
@@ -91,16 +106,27 @@ impl BarLive {
     }
 }
 
-/// Which contextual pills carry information right now.
-pub fn bar_context(d: &BarData<'_>, live: &BarLive) -> BarContext {
-    BarContext {
+/// Which contextual pills carry information right now (v5.1: QuickAction dedupes Captures, an
+/// idle Schedule hides).
+pub fn bar_context(d: &View<'_, '_>, live: &BarLive) -> BarContextV51 {
+    let base = BarContext {
         focus_active: d.pomo.phase != PomodoroPhase::Idle || live.control.aether_quiet,
         game_active: d.game.active_game.as_deref().is_some_and(|g| !g.is_empty()),
         obs_running: d.obs.running,
         unseen_captures: d.shots.unseen,
         ai_accounts: d.ai.accounts.len() as u32,
         tray_peek: d.cfg.desktop.taskbar_mode == TaskbarMode::Replace && TRAY_PEEK_ACTION.is_some(),
+    };
+    BarContextV51 {
+        base,
+        quick_owns_captures: d.fx.quick == Some(QuickActionKind::Captures),
+        schedule_soon: schedule_soon(d.schedule, d.now),
     }
+}
+
+/// An event is in progress or starts within 12 hours.
+pub fn schedule_soon(s: &ScheduleSnapshot, now: i64) -> bool {
+    s.current_event.is_some() || s.next_event.as_ref().is_some_and(|e| e.start_epoch - now <= SCHEDULE_SOON_SECS)
 }
 
 impl HitAction {
@@ -170,6 +196,15 @@ impl Default for ShotsPill<'_> {
     }
 }
 
+/// The slot's gliding hover backdrop, drawn once under the pills.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Backdrop {
+    pub rect: Rect,
+    pub alpha: f32,
+    /// Its size is animating (rounded-rect geometry until it settles).
+    pub live: bool,
+}
+
 pub struct BarData<'a> {
     pub cfg: &'a Config,
     pub snap: &'a SystemSnapshot,
@@ -192,8 +227,59 @@ pub struct BarData<'a> {
     pub overlay_on: bool,
     pub now: i64,
     pub hover: Option<HitAction>,
+    /// Active state per pill (its hub or popover is open): `0..=1`.
     pub glow: &'a dyn Fn(HitAction) -> f32,
     pub measure: &'a dyn Fn(&str, Font) -> f32,
+}
+
+fn no_press(_: HitAction) -> f32 {
+    0.0
+}
+
+/// Per-slot v5.1 state of a frame: press feedback, the gliding hover backdrop, the Quick Action,
+/// the entrance and whether this slot draws the island. [`Default`] is a settled single bar.
+#[derive(Clone, Copy)]
+pub struct BarFx<'a> {
+    /// Press tint per pill: `0..=1`.
+    pub press: &'a dyn Fn(HitAction) -> f32,
+    pub backdrop: Option<Backdrop>,
+    /// The Quick Action the center pill offers (`None`: switched off).
+    pub quick: Option<QuickActionKind>,
+    /// Content entrance progress `0..=1` (slide + alpha); `1.0` at rest.
+    pub entrance: f32,
+    /// This slot draws the live island strip (the active monitor's slot).
+    pub live_island: bool,
+}
+
+impl Default for BarFx<'_> {
+    fn default() -> Self {
+        Self { press: &no_press, backdrop: None, quick: None, entrance: 1.0, live_island: true }
+    }
+}
+
+/// [`BarData`] plus [`BarFx`]: what every builder reads (derefs to the data).
+pub struct View<'d, 'a> {
+    pub d: &'d BarData<'a>,
+    pub fx: &'d BarFx<'a>,
+}
+
+impl<'a> std::ops::Deref for View<'_, 'a> {
+    type Target = BarData<'a>;
+
+    fn deref(&self) -> &BarData<'a> {
+        self.d
+    }
+}
+
+impl View<'_, '_> {
+    /// Hover backdrop alpha over `a` (`0` elsewhere).
+    fn hover_alpha(&self, a: HitAction) -> f32 {
+        if self.d.hover == Some(a) {
+            self.fx.backdrop.map_or(1.0, |b| b.alpha)
+        } else {
+            0.0
+        }
+    }
 }
 
 type C = Canvas<HitAction>;
@@ -338,6 +424,10 @@ struct Content {
     mark: bool,
     /// Glyph row drawn instead of glyph + label (StatusCluster): one hit target.
     glyphs: Vec<(&'static str, u32)>,
+    /// The badge is a filled rounded rect (QuickAction) instead of accent text.
+    boxed_badge: bool,
+    /// Label centred in its (reserved-width) pill.
+    centered: bool,
 }
 
 impl Content {
@@ -357,6 +447,8 @@ impl Content {
             tip: None,
             mark: false,
             glyphs: Vec::new(),
+            boxed_badge: false,
+            centered: false,
         }
     }
 }
@@ -377,7 +469,7 @@ pub fn app_title(name: &str) -> String {
 
 /// Network · sound · battery (or Bluetooth) glyphs of the status cluster, plus a muted quiet
 /// glyph while Aether Quiet is on. Muted and disconnected are normal states: muted ink.
-fn status_glyphs(d: &BarData<'_>, live: &BarLive, pal: &ThemePalette) -> Vec<(&'static str, u32)> {
+fn status_glyphs(d: &View<'_, '_>, live: &BarLive, pal: &ThemePalette) -> Vec<(&'static str, u32)> {
     let cc = &live.control;
     let mut out = Vec::new();
     if cc.aether_quiet {
@@ -410,7 +502,7 @@ fn status_glyphs(d: &BarData<'_>, live: &BarLive, pal: &ThemePalette) -> Vec<(&'
     out
 }
 
-fn cluster_w(d: &BarData<'_>, tokens: &DesignTokens, glyphs: &[(&'static str, u32)]) -> f32 {
+fn cluster_w(d: &View<'_, '_>, tokens: &DesignTokens, glyphs: &[(&'static str, u32)]) -> f32 {
     let g = glyph_w(tokens);
     let total: f32 = glyphs.iter().map(|(s, _)| (d.measure)(s, Font::Icon).ceil().max(g)).sum();
     total + CLUSTER_GAP * glyphs.len().saturating_sub(1) as f32 + 2.0 * PAD
@@ -423,7 +515,7 @@ fn known_custom(name: &str) -> bool {
 
 /// Content of a built-in or custom module; `None` for the status strip, which draws itself,
 /// and for custom modules nothing would happen on click (those are hidden).
-fn content(d: &BarData<'_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleId, with_date: bool) -> Option<Content> {
+fn content(d: &View<'_, '_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleId, with_date: bool) -> Option<Content> {
     let named = |glyph, name: &str, action| {
         Content::plain(glyph, name.into(), name.into(), Font::Small, pal.text, pal.muted, Some(action))
     };
@@ -501,9 +593,9 @@ fn content(d: &BarData<'_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleId
         }
         BarModuleId::Clock => {
             let (time, date) = format_clock(d.now, d.cfg.show_seconds, with_date);
-            let label = if date.is_empty() { time } else { format!("{date}  {time}") };
+            let label = if date.is_empty() { time } else { format!("{date} · {time}") };
             let base = named("\u{E823}", &label, CLOCK_ACTION);
-            Content { font: Font::UiBold, ..base }
+            Content { font: Font::UiBold, reserve: Some(clock_reserve(d.cfg.show_seconds, with_date)), centered: true, ..base }
         }
         // The foreground app's name: a label, not a button.
         BarModuleId::AppTitle => {
@@ -516,16 +608,16 @@ fn content(d: &BarData<'_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleId
             ..Content::plain("", String::new(), String::new(), Font::Icon, pal.text, pal.text, Some(STATUS_ACTION))
         },
         BarModuleId::TrayPeek => Content::plain("\u{2303}", String::new(), "Tray".into(), Font::Small, pal.text, pal.muted, Some(TRAY_PEEK_ACTION?)),
+        BarModuleId::QuickAction => quick_content(d, pal)?,
         // The live strip is injected by live_layout; unknown ids from newer builds stay hidden.
-        // TODO(seam): W2A draws `QuickAction` (`quick_content`); hidden until then.
-        BarModuleId::Island | BarModuleId::QuickAction | BarModuleId::Unknown(_) => return None,
+        BarModuleId::Island | BarModuleId::Unknown(_) => return None,
         BarModuleId::Custom(name) if !known_custom(name) || name == ISLAND_ID => return None,
         BarModuleId::Custom(name) => named("\u{E734}", name, HitAction::Dock),
     })
 }
 
 /// One OBS pill for every OBS state; the island never repeats it while this pill is visible.
-fn obs_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
+fn obs_content(d: &View<'_, '_>, pal: &ThemePalette) -> Content {
     let obs = d.obs;
     let base = |label: String, glyph_tint| Content {
         font: Font::Mono,
@@ -554,7 +646,7 @@ fn obs_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
 }
 
 /// `118 fps · 1% 96` while a game runs, `Hitch 512 ms` for 5 s after a hitch, else `Gaming`.
-fn gaming_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
+fn gaming_content(d: &View<'_, '_>, pal: &ThemePalette) -> Content {
     let action = Some(HitAction::Hub(HubTab::Gaming));
     let glyph = "\u{E7FC}";
     let Some(exe) = d.game.active_game.as_deref().filter(|g| !g.is_empty()) else {
@@ -581,7 +673,7 @@ fn gaming_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
 }
 
 /// `Focus 12:34` while a Pomodoro runs, so the island never repeats it.
-fn focus_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
+fn focus_content(d: &View<'_, '_>, pal: &ThemePalette) -> Content {
     let action = Some(HitAction::Hub(HubTab::Productivity));
     let p = d.pomo;
     if p.phase == PomodoroPhase::Idle {
@@ -596,7 +688,7 @@ fn focus_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
 }
 
 /// Latest capture thumbnail plus the unseen count.
-fn shots_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
+fn shots_content(d: &View<'_, '_>, pal: &ThemePalette) -> Content {
     let n = d.shots.unseen;
     let (label, text_only) = if n > 0 { (format!("{n} new"), format!("Shots · {n} new")) } else { ("Shots".into(), "Shots".into()) };
     let base = Content::plain("\u{EB9F}", label, text_only, Font::Small, pal.text, pal.muted, Some(HitAction::Hub(HubTab::Captures)));
@@ -607,14 +699,72 @@ fn shots_content(d: &BarData<'_>, pal: &ThemePalette) -> Content {
     }
 }
 
+/// Glyph of a Quick Action.
+pub const fn quick_glyph(kind: QuickActionKind) -> &'static str {
+    match kind {
+        QuickActionKind::Captures => "\u{E722}",
+        QuickActionKind::Lens => "\u{E721}",
+        QuickActionKind::Clipboard => "\u{E77F}",
+        QuickActionKind::Files => "\u{E8B7}",
+        QuickActionKind::Media => "\u{E8D6}",
+        QuickActionKind::Notes => "\u{E70B}",
+    }
+}
+
+/// Sentence-case name of a Quick Action (pill text, tooltip, menu).
+pub const fn quick_label(kind: QuickActionKind) -> &'static str {
+    match kind {
+        QuickActionKind::Captures => "Screenshots",
+        QuickActionKind::Lens => "Screen Lens",
+        QuickActionKind::Clipboard => "Clipboard",
+        QuickActionKind::Files => "Files",
+        QuickActionKind::Media => "Media",
+        QuickActionKind::Notes => "Notes",
+    }
+}
+
+/// The center Quick Action pill; Captures carries the unseen badge and latest thumbnail.
+fn quick_content(d: &View<'_, '_>, pal: &ThemePalette) -> Option<Content> {
+    let kind = d.fx.quick?;
+    let name = quick_label(kind);
+    let base = Content::plain(quick_glyph(kind), name.into(), name.into(), Font::Small, pal.text, pal.text, Some(HitAction::QuickAction(kind)));
+    let n = if kind == QuickActionKind::Captures { d.shots.unseen } else { 0 };
+    if n == 0 {
+        return Some(Content { tip: Some(name.into()), ..base });
+    }
+    Some(Content {
+        thumb: d.shots.latest.filter(|p| !p.is_empty()).map(str::to_owned),
+        badge: Some(if n > 9 { "9+".into() } else { n.to_string() }),
+        boxed_badge: true,
+        tip: Some(format!("{name} · {n} new")),
+        ..base
+    })
+}
+
 /// Hover text per pill, for the bar tooltip.
+#[cfg(test)]
 pub fn tooltips(d: &BarData<'_>) -> Vec<(HitAction, String)> {
+    let fx = BarFx::default();
+    let d = &View { d, fx: &fx };
     let pal = d.cfg.theme.palette();
-    [BarModuleId::Obs, BarModuleId::AiUsage]
+    [BarModuleId::Obs, BarModuleId::AiUsage, BarModuleId::QuickAction]
         .iter()
         .filter_map(|id| content(d, &BarLive::default(), &pal, id, false))
         .filter_map(|ct| Some((ct.action?, ct.tip?)))
         .collect()
+}
+
+/// Hover text of one pill (built only when the hovered pill changes).
+pub fn tooltip_for(d: &BarData<'_>, fx: &BarFx<'_>, action: HitAction) -> Option<String> {
+    let d = &View { d, fx };
+    let id = match action {
+        HitAction::Hub(HubTab::Obs) => BarModuleId::Obs,
+        HitAction::Hub(HubTab::AiUsage) => BarModuleId::AiUsage,
+        HitAction::QuickAction(_) => BarModuleId::QuickAction,
+        _ => return None,
+    };
+    let pal = d.cfg.theme.palette();
+    content(d, &BarLive::default(), &pal, &id, false).and_then(|ct| ct.tip)
 }
 
 /// Neutral until a load is worth noticing.
@@ -645,7 +795,7 @@ fn custom_icon(m: &BarModuleConfig) -> Option<&str> {
 }
 
 /// Width of the cell left of the label: thumbnail, custom icon or glyph.
-fn cell_w(d: &BarData<'_>, tokens: &DesignTokens, custom: Option<&str>, ct: &Content) -> f32 {
+fn cell_w(d: &View<'_, '_>, tokens: &DesignTokens, custom: Option<&str>, ct: &Content) -> f32 {
     match (custom, &ct.thumb) {
         (Some(g), _) => ((d.measure)(g, glyph_font(g)).ceil()).max(glyph_w(tokens)),
         (None, Some(_)) => THUMB_W,
@@ -654,12 +804,16 @@ fn cell_w(d: &BarData<'_>, tokens: &DesignTokens, custom: Option<&str>, ct: &Con
 }
 
 /// Width of the badge drawn after the icon cell, including its gap.
-fn badge_w(d: &BarData<'_>, ct: &Content) -> f32 {
-    ct.badge.as_deref().map_or(0.0, |b| INNER_GAP + (d.measure)(b, Font::Small).ceil() + 2.0)
+fn badge_w(d: &View<'_, '_>, ct: &Content) -> f32 {
+    match ct.badge.as_deref() {
+        None => 0.0,
+        Some(b) if ct.boxed_badge => INNER_GAP + ((d.measure)(b, Font::Tiny).ceil() + 6.0).max(BADGE),
+        Some(b) => INNER_GAP + (d.measure)(b, Font::Small).ceil() + 2.0,
+    }
 }
 
 /// Micro-bars drawn between the AI glyph and its count.
-fn extra_w(d: &BarData<'_>, id: &BarModuleId) -> f32 {
+fn extra_w(d: &View<'_, '_>, id: &BarModuleId) -> f32 {
     match id {
         BarModuleId::AiUsage if !d.ai.accounts.is_empty() => {
             d.ai.accounts.len().min(MAX_MICRO_BARS) as f32 * MICRO_BAR_W + 3.0
@@ -668,7 +822,7 @@ fn extra_w(d: &BarData<'_>, id: &BarModuleId) -> f32 {
     }
 }
 
-fn measure_module(d: &BarData<'_>, tokens: &DesignTokens, m: &BarModuleConfig, ct: &Content) -> ModuleMeasure {
+fn measure_module(d: &View<'_, '_>, tokens: &DesignTokens, m: &BarModuleConfig, ct: &Content) -> ModuleMeasure {
     if !ct.glyphs.is_empty() {
         let w = cluster_w(d, tokens, &ct.glyphs);
         return ModuleMeasure { config: m.clone(), full_width: w, icon_width: w, label: String::new() };
@@ -683,8 +837,9 @@ fn measure_module(d: &BarData<'_>, tokens: &DesignTokens, m: &BarModuleConfig, c
     let icon_width = cell_w(d, tokens, custom_icon(m), ct) + 2.0 * PAD + badge_w(d, ct);
     let mut text_w = (d.measure)(shown, ct.font).ceil() + 2.0;
     if let (None, Some(widest)) = (&m.label, ct.reserve) {
-        // Only the template for the shown mode counts: text-only labels carry a name prefix.
-        if m.display_mode != BarDisplayMode::TextOnly {
+        // Only the template for the shown mode counts: text-only labels carry a name prefix
+        // (unless the label is its own text, like the clock).
+        if m.display_mode != BarDisplayMode::TextOnly || ct.text_only == ct.label {
             text_w = text_w.max((d.measure)(widest, ct.font).ceil() + 2.0);
         }
     }
@@ -712,11 +867,11 @@ fn absorbing_module(kind: &IslandKind) -> Option<BarModuleId> {
 }
 
 /// Configured layout plus, while something is live that no visible pill shows, the status strip
-/// in the middle of the center zone.
-fn live_layout(d: &BarData<'_>, live: &BarLive, w: f32) -> (BarLayoutConfig, Option<f32>) {
+/// at the `Island` anchor's zone and order (the center median only without an anchor).
+fn live_layout(d: &View<'_, '_>, live: &BarLive, w: f32) -> (BarLayoutConfig, Option<f32>) {
     let mut layout = bar_context(d, live).apply(&d.cfg.bar_layout);
     let kind = &d.island.activity.kind;
-    if matches!(kind, IslandKind::Idle) || d.island.width < 30.0 {
+    if !d.fx.live_island || matches!(kind, IslandKind::Idle) || d.island.width < 30.0 {
         return (layout, None);
     }
     // The pill absorbs the strip; it stays only as a fallback when that pill is hidden.
@@ -729,17 +884,10 @@ fn live_layout(d: &BarData<'_>, live: &BarLive, w: f32) -> (BarLayoutConfig, Opt
             return (layout, None);
         }
     }
-    let visible = layout.modules.iter().filter(|m| m.visible && m.zone == BarZone::Center);
-    let mut orders: Vec<u16> = visible.map(|m| m.order).collect();
-    orders.sort_unstable();
-    // Ties sort by position in the list, which places the strip right after this neighbour.
-    let order = match orders.len() {
-        0 => 0,
-        n => orders[(n / 2).saturating_sub(1)],
-    };
+    let (zone, order) = island_slot(&layout);
     layout.modules.push(BarModuleConfig {
         id: BarModuleId::Custom(ISLAND_ID.into()),
-        zone: BarZone::Center,
+        zone,
         order,
         display_mode: BarDisplayMode::TextOnly,
         priority: 1,
@@ -749,18 +897,72 @@ fn live_layout(d: &BarData<'_>, live: &BarLive, w: f32) -> (BarLayoutConfig, Opt
     (layout, Some(width))
 }
 
+/// Where the live strip goes: right after a visible `Island` anchor (ties sort by list position,
+/// and the strip is appended), else after the median visible center module.
+fn island_slot(layout: &BarLayoutConfig) -> (BarZone, u16) {
+    if let Some(a) = layout.modules.iter().find(|m| m.visible && m.id == BarModuleId::Island) {
+        return (a.zone, a.order);
+    }
+    let visible = layout.modules.iter().filter(|m| m.visible && m.zone == BarZone::Center);
+    let mut orders: Vec<u16> = visible.map(|m| m.order).collect();
+    orders.sort_unstable();
+    let order = match orders.len() {
+        0 => 0,
+        n => orders[(n / 2).saturating_sub(1)],
+    };
+    (BarZone::Center, order)
+}
+
 fn is_island(id: &BarModuleId) -> bool {
     matches!(id, BarModuleId::Custom(name) if name == ISLAND_ID)
 }
 
+/// One pill's share of a frame: its dirty key, bounds (DIPs) and command range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub key: u64,
+    pub bounds: Rect,
+    pub range: std::ops::Range<usize>,
+}
+
+/// A built bar frame: the display list plus what a retained, dirty-rect surface needs.
+pub struct BarFrame {
+    pub canvas: C,
+    /// Static background (fill + hairline) command range.
+    pub background: std::ops::Range<usize>,
+    /// The hover backdrop command range and bounds.
+    pub backdrop: Option<(Rect, std::ops::Range<usize>)>,
+    pub segments: Vec<Segment>,
+    /// Sorted indices of size-animating `Fill`s (drawn with live rounded-rect geometry).
+    pub live: Vec<usize>,
+    /// Clock pill bounds, for minute ticks that touch only the clock.
+    pub clock: Option<Rect>,
+}
+
 /// Builds the flat topbar display list and hit regions for `w × h` DIPs.
+#[cfg(test)]
 pub fn build(d: &BarData<'_>, w: f32, h: f32, mouse: Option<(f32, f32)>) -> C {
     build_live(d, &BarLive::current(), w, h, mouse)
 }
 
 /// [`build`] with explicit v5 live state.
+#[cfg(test)]
 pub fn build_live(d: &BarData<'_>, live: &BarLive, w: f32, h: f32, mouse: Option<(f32, f32)>) -> C {
-    let tokens = DesignTokens::from_config(d.cfg);
+    build_frame(d, &BarFx::default(), live, &DesignTokens::from_config(d.cfg), w, h, mouse).canvas
+}
+
+/// [`build_live`] with borrowed tokens, reporting per-pill segments.
+#[allow(clippy::too_many_arguments)]
+pub fn build_frame(
+    d: &BarData<'_>,
+    fx: &BarFx<'_>,
+    live: &BarLive,
+    tokens: &DesignTokens,
+    w: f32,
+    h: f32,
+    mouse: Option<(f32, f32)>,
+) -> BarFrame {
+    let d = &View { d, fx };
     let mut c = Canvas::new(d.cfg.theme, mouse);
     c.pal = tokens.palette;
     let pal = c.pal;
@@ -773,10 +975,24 @@ pub fn build_live(d: &BarData<'_>, live: &BarLive, w: f32, h: f32, mouse: Option
         color: ThemePalette::with_alpha(pal.border, 0x50),
         width: 1.0,
     });
+    let background = 0..c.cmds.len();
+    let mut live_cmds = Vec::new();
 
     let item_h = (h - 6.0).clamp(20.0, 28.0);
     let py = ((h - item_h) * 0.5).round();
-    let with_date = w >= 1320.0;
+    let with_date = w >= 1000.0;
+
+    // One gliding hover backdrop under every pill (replaces per-pill glows).
+    let backdrop = d.fx.backdrop.filter(|b| b.alpha > 0.004 && b.rect.w > 0.5).map(|b| {
+        let start = c.cmds.len();
+        let r = Rect::new(b.rect.x, py, b.rect.w, item_h);
+        let a = (b.alpha.min(1.0) * 220.0 * d.fx.entrance.clamp(0.0, 1.0)) as u8;
+        c.fill(r, tokens.pill_radius, ThemePalette::with_alpha(pal.pill_hover, a));
+        if b.live {
+            live_cmds.push(start);
+        }
+        (r, start..c.cmds.len())
+    });
 
     let solved = {
         let (layout, island_w) = live_layout(d, live, w);
@@ -786,7 +1002,7 @@ pub fn build_live(d: &BarData<'_>, live: &BarLive, w: f32, h: f32, mouse: Option
             .iter()
             .filter(|m| m.visible)
             .filter_map(|m| match content(d, live, &pal, &m.id, with_date) {
-                Some(ct) => Some(measure_module(d, &tokens, m, &ct)),
+                Some(ct) => Some(measure_module(d, tokens, m, &ct)),
                 None if is_island(&m.id) => island_w.map(|full_width| ModuleMeasure {
                     config: m.clone(),
                     full_width,
@@ -798,19 +1014,106 @@ pub fn build_live(d: &BarData<'_>, live: &BarLive, w: f32, h: f32, mouse: Option
             .collect();
         bar_layout::solve(&layout, &measures, w, h, tokens.bar_padding_h, tokens.bar_gap)
     };
-    for pill in &solved.pills {
-        let r = Rect::new(pill.x, py, pill.w, item_h);
-        match content(d, live, &pal, &pill.id, with_date) {
-            Some(ct) => {
-                let scale = if pill.id == BarModuleId::Captures { d.shots.scale } else { 1.0 };
-                c.with_transform(r, scale, (0.0, 0.0), |c| draw_module(c, d, &tokens, pill, &ct, r));
+    let entrance = d.fx.entrance.clamp(0.0, 1.0);
+    let slide = (1.0 - entrance) * ENTRANCE_DIP * if d.cfg.edge == aether_types::BarEdge::Bottom { 1.0 } else { -1.0 };
+    let mut segments = Vec::with_capacity(solved.pills.len());
+    let mut clock = None;
+    c.with_transform(Rect::new(0.0, 0.0, w, h), 1.0, (0.0, slide), |c| {
+        for pill in &solved.pills {
+            let r = Rect::new(pill.x, py, pill.w, item_h);
+            let start = c.cmds.len();
+            match content(d, live, &pal, &pill.id, with_date) {
+                Some(ct) => {
+                    let scale = if pill.id == BarModuleId::Captures { d.shots.scale } else { 1.0 };
+                    c.with_transform(r, scale, (0.0, 0.0), |c| draw_module(c, d, tokens, pill, &ct, r));
+                }
+                None if is_island(&pill.id) => {
+                    live_cmds.extend(build_active_strip(c, d, r, &pal));
+                }
+                None => {}
             }
-            None if is_island(&pill.id) => build_active_strip(&mut c, d, r, &pal),
-            None => {}
+            if entrance < 1.0 {
+                fade_cmds(&mut c.cmds[start..], entrance);
+            }
+            let bounds = Rect::new(pill.x - 4.0, 0.0, pill.w + 8.0, h);
+            if pill.id == BarModuleId::Clock {
+                clock = Some(bounds);
+            }
+            let key = aether_ui::dirty::signature(&pill.id);
+            segments.push(Segment { key, bounds, range: start..c.cmds.len() });
+        }
+    });
+    clamp_radii(&mut c.cmds);
+    live_cmds.sort_unstable();
+    BarFrame { canvas: c, background, backdrop, segments, live: live_cmds, clock }
+}
+
+/// Multiplies the alpha of every colour in `cmds` by `a` (entrance fade; never `PushLayer`).
+fn fade_cmds(cmds: &mut [Cmd], a: f32) {
+    let k = a.clamp(0.0, 1.0);
+    let fade = |c: &mut u32| *c = ThemePalette::with_alpha(*c, ((*c & 0xFF) as f32 * k).round() as u8);
+    for cmd in cmds {
+        match cmd {
+            Cmd::Fill { color, .. } | Cmd::Stroke { color, .. } | Cmd::Text { color, .. } | Cmd::Line { color, .. } => fade(color),
+            _ => {}
         }
     }
-    clamp_radii(&mut c.cmds);
-    c
+}
+
+/// Order-sensitive signature of a command range (dirty-rect tracking).
+pub fn cmds_signature(cmds: &[Cmd]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let r = |h: &mut std::hash::DefaultHasher, r: &Rect| {
+        for v in [r.x, r.y, r.w, r.h] {
+            v.to_bits().hash(h);
+        }
+    };
+    for cmd in cmds {
+        std::mem::discriminant(cmd).hash(&mut h);
+        match cmd {
+            Cmd::Fill { rect, radius, color } => {
+                r(&mut h, rect);
+                radius.to_bits().hash(&mut h);
+                color.hash(&mut h);
+            }
+            Cmd::Stroke { rect, radius, color, width } => {
+                r(&mut h, rect);
+                (radius.to_bits(), *color, width.to_bits()).hash(&mut h);
+            }
+            Cmd::Text { rect, text, font, color, align } => {
+                r(&mut h, rect);
+                text.hash(&mut h);
+                (*font as u8, *color, *align as u8).hash(&mut h);
+            }
+            Cmd::Line { a, b, color, width } => {
+                (a.0.to_bits(), a.1.to_bits(), b.0.to_bits(), b.1.to_bits(), *color, width.to_bits()).hash(&mut h);
+            }
+            Cmd::Spark { points, color, fill, base_y } => {
+                points.iter().for_each(|p| (p.0.to_bits(), p.1.to_bits()).hash(&mut h));
+                (*color, *fill, base_y.to_bits()).hash(&mut h);
+            }
+            Cmd::VuMeter { rect, level, radius } => {
+                r(&mut h, rect);
+                (level.to_bits(), radius.to_bits()).hash(&mut h);
+            }
+            Cmd::Bitmap { rect, path } => {
+                r(&mut h, rect);
+                path.hash(&mut h);
+            }
+            Cmd::BitmapRounded { rect, radius, path } => {
+                r(&mut h, rect);
+                radius.to_bits().hash(&mut h);
+                path.hash(&mut h);
+            }
+            Cmd::PushClip(rect) => r(&mut h, rect),
+            Cmd::PushTransform { cx, cy, scale, dx, dy } => {
+                [cx, cy, scale, dx, dy].iter().for_each(|v| v.to_bits().hash(&mut h));
+            }
+            Cmd::PopClip | Cmd::PopTransform => {}
+        }
+    }
+    h.finish()
 }
 
 /// Glyph, recording square or thumbnail in `cell`.
@@ -834,7 +1137,7 @@ fn draw_cell(c: &mut C, ct: &Content, glyph: &str, custom: bool, cell: Rect, tin
 }
 
 /// `StatusCluster`: crisp glyphs in a row, one hit target for the whole cluster.
-fn draw_cluster(c: &mut C, d: &BarData<'_>, tokens: &DesignTokens, ct: &Content, r: Rect, g: f32) {
+fn draw_cluster(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, ct: &Content, r: Rect, g: f32) {
     let pal = c.pal;
     let mut x = r.x + PAD;
     let min = glyph_w(tokens);
@@ -845,16 +1148,27 @@ fn draw_cluster(c: &mut C, d: &BarData<'_>, tokens: &DesignTokens, ct: &Content,
     }
 }
 
-fn draw_module(c: &mut C, d: &BarData<'_>, tokens: &DesignTokens, pill: &SolvedPill, ct: &Content, r: Rect) {
+fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &SolvedPill, ct: &Content, r: Rect) {
     let pal = c.pal;
     let audio_split = pill.id == BarModuleId::Audio && pill.mode == BarDisplayMode::IconAndText;
-    let mut g = ct.action.map_or(0.0, |a| (d.glow)(a));
-    if audio_split {
-        g = g.max((d.glow)(HitAction::MuteMaster));
+    let level = |f: &dyn Fn(HitAction) -> f32| {
+        let v = ct.action.map_or(0.0, f);
+        if audio_split {
+            v.max(f(HitAction::MuteMaster))
+        } else {
+            v
+        }
+    };
+    // Active (its surface is open): a static wash. Hover is the shared backdrop drawn under all
+    // pills; press adds a tint on top. Fills only, never a text scale.
+    let active = level(d.glow).clamp(0.0, 1.0);
+    let press = level(d.fx.press).clamp(0.0, 1.0);
+    let hover = level(&|a| d.hover_alpha(a));
+    let wash = (active * 220.0).max(press * 255.0);
+    if wash > 2.0 {
+        c.fill(r, tokens.pill_radius, ThemePalette::with_alpha(pal.pill_hover, wash.min(255.0) as u8));
     }
-    if g > 0.01 {
-        c.fill(r, tokens.pill_radius, ThemePalette::with_alpha(pal.pill_hover, (g.min(1.0) * 220.0) as u8));
-    }
+    let g = active.max(hover).max(press);
 
     if !ct.glyphs.is_empty() {
         draw_cluster(c, d, tokens, ct, r, g);
@@ -865,7 +1179,7 @@ fn draw_module(c: &mut C, d: &BarData<'_>, tokens: &DesignTokens, pill: &SolvedP
     }
     if text_only_content(ct) {
         let text = Rect::new(r.x + PAD, r.y, (r.w - 2.0 * PAD).max(0.0) + 2.0, r.h);
-        c.text(text, &*pill.text, ct.font, ct.tint, Align::Left);
+        c.text(text, &*pill.text, ct.font, ct.tint, if ct.centered { Align::Center } else { Align::Left });
         if let Some(action) = ct.action {
             c.hit(r, action);
         }
@@ -884,9 +1198,18 @@ fn draw_module(c: &mut C, d: &BarData<'_>, tokens: &DesignTokens, pill: &SolvedP
             let badge = badge_w(d, ct);
             let cell = Rect::new(r.x, r.y, r.w - badge, r.h);
             draw_cell(c, ct, glyph, custom.is_some(), cell, glyph_tint);
-            if let Some(b) = ct.badge.as_deref().filter(|_| badge > 0.0) {
-                let br = Rect::new(cell.right() - PAD + INNER_GAP, r.y, badge, r.h);
-                c.text(br, b, Font::Small, pal.accent, Align::Left);
+            match ct.badge.as_deref().filter(|_| badge > 0.0) {
+                Some(b) if ct.boxed_badge => {
+                    let bw = badge - INNER_GAP;
+                    let br = Rect::new((cell.right() - PAD + INNER_GAP).round(), (r.y + (r.h - BADGE) * 0.5).round(), bw, BADGE);
+                    c.fill(br, BADGE_R, pal.accent);
+                    c.text(br, b, Font::Tiny, pal.bar_bg | 0xFF, Align::Center);
+                }
+                Some(b) => {
+                    let br = Rect::new(cell.right() - PAD + INNER_GAP, r.y, badge, r.h);
+                    c.text(br, b, Font::Small, pal.accent, Align::Left);
+                }
+                None => {}
             }
         }
         BarDisplayMode::IconAndText => {
@@ -904,7 +1227,7 @@ fn draw_module(c: &mut C, d: &BarData<'_>, tokens: &DesignTokens, pill: &SolvedP
             x += extra;
         }
         let text = Rect::new(x, r.y, (r.right() - PAD - x).max(0.0) + 2.0, r.h);
-        c.text(text, &*pill.text, ct.font, ct.tint, Align::Left);
+        c.text(text, &*pill.text, ct.font, ct.tint, if ct.centered && pill.mode == BarDisplayMode::TextOnly { Align::Center } else { Align::Left });
     }
     if pill.id == BarModuleId::Launcher && d.win_key_active {
         c.fill(Rect::new(r.x + r.w * 0.5 - 8.0, r.bottom() - 2.0, 16.0_f32.min(r.w), 2.0), 0.5, pal.ok);
@@ -927,7 +1250,7 @@ fn draw_module(c: &mut C, d: &BarData<'_>, tokens: &DesignTokens, pill: &SolvedP
 }
 
 /// Remaining quota per AI account: height and colour both mean "left".
-fn micro_bars(c: &mut C, d: &BarData<'_>, x: f32, r: Rect) {
+fn micro_bars(c: &mut C, d: &View<'_, '_>, x: f32, r: Rect) {
     let pal = c.pal;
     let (_, _, lefts) = ai_ready_counts_at(d.ai, d.now);
     let full_h = 11.0;
@@ -945,13 +1268,27 @@ fn micro_bars(c: &mut C, d: &BarData<'_>, x: f32, r: Rect) {
 }
 
 /// Borderless live capsule: `pill_bg` (one step up on hover), a 3 DIP state bar and the label.
-/// Actions are never inline: a click opens the island popover.
-fn build_active_strip(c: &mut C, d: &BarData<'_>, r: Rect, pal: &ThemePalette) {
+/// Actions are never inline: a click opens the island popover. Content swaps cross-fade
+/// (`ContentSwap` alphas on [`IslandState`]); while the width morphs the capsule uses live
+/// rounded-rect geometry. Returns the indices of its size-animating fills.
+fn build_active_strip(c: &mut C, d: &View<'_, '_>, r: Rect, pal: &ThemePalette) -> Option<usize> {
     let act = &d.island.activity;
     let hover = d.hover.is_some_and(HitAction::is_island);
     // Hover wash follows the island's expand spring (no width change: hover never grows it).
-    let g = (d.glow)(HitAction::IslandPrimary).max(d.island.expand.clamp(0.0, 1.0)).max(if hover { 0.7 } else { 0.0 });
+    let g = (d.glow)(HitAction::IslandPrimary)
+        .max(d.island.expand.clamp(0.0, 1.0))
+        .max(if hover { 0.7 } else { 0.0 })
+        .max((d.fx.press)(HitAction::IslandPrimary));
+    let capsule = c.cmds.len();
     c.fill(r, 8.0, mix(pal.pill_bg, pal.pill_hover, g));
+    let text_r = Rect::new(r.x + 16.0, r.y, (r.w - 22.0).max(20.0), r.h);
+    if let Some(old) = d.island.swap_old.as_ref() {
+        // Outgoing content fades through in place; the incoming content rises in below.
+        let a = (old.alpha.clamp(0.0, 1.0) * 255.0) as u8;
+        c.fill(Rect::new(r.x + 6.0, r.y + (r.h - 8.0) * 0.5, 8.0, 8.0), 2.0, ThemePalette::with_alpha(old.accent, a));
+        c.text(text_r, old.label.as_str(), Font::Mono, ThemePalette::with_alpha(pal.text, a), Align::Left);
+    }
+    let start = c.cmds.len();
 
     // Recording breathes with the same alpha as the OBS square.
     let accent = if matches!(act.kind, IslandKind::Recording { .. }) {
@@ -967,11 +1304,23 @@ fn build_active_strip(c: &mut C, d: &BarData<'_>, r: Rect, pal: &ThemePalette) {
         c.fill(Rect::new(r.x + 8.0, r.bottom() - 2.0, fw, 2.0), 1.0, act.accent);
     }
 
-    let text_r = Rect::new(r.x + 16.0, r.y, (r.w - 22.0).max(20.0), r.h);
     c.text(text_r, act.compact_label.as_str(), Font::Mono, pal.text, Align::Left);
+    let fresh = d.island.alpha_new.clamp(0.0, 1.0);
+    if fresh < 1.0 {
+        fade_cmds(&mut c.cmds[start..], fresh);
+        let rise = d.island.rise;
+        if rise.abs() > 0.01 {
+            for cmd in &mut c.cmds[start..] {
+                if let Cmd::Fill { rect, .. } | Cmd::Text { rect, .. } = cmd {
+                    rect.y += rise;
+                }
+            }
+        }
+    }
     c.hit(r, HitAction::IslandPrimary);
+    d.island.live.then_some(capsule)
 }
-fn schedule_whisper(d: &BarData<'_>) -> Option<String> {
+fn schedule_whisper(d: &View<'_, '_>) -> Option<String> {
     if let Some(ev) = d.schedule.current_event.as_ref().or(d.schedule.next_event.as_ref()) {
         let title: String = ev.title.chars().take(16).collect();
         let when = if ev.all_day {
@@ -994,7 +1343,7 @@ fn schedule_whisper(d: &BarData<'_>) -> Option<String> {
     None
 }
 
-fn bt_or_vpn_summary(d: &BarData<'_>, pal: &ThemePalette) -> Option<(String, u32)> {
+fn bt_or_vpn_summary(d: &View<'_, '_>, pal: &ThemePalette) -> Option<(String, u32)> {
     if let Some(dev) = d.devices.devices.iter().find(|x| x.connected && x.battery_pct.is_some()) {
         let bat = dev.battery_pct.unwrap_or(0);
         let col = if bat <= 20 { pal.warn } else { pal.ok };
@@ -1011,11 +1360,23 @@ fn bt_or_vpn_summary(d: &BarData<'_>, pal: &ThemePalette) -> Option<(String, u32
     None
 }
 
+/// `("11:37", "Thu 3 Dec")`: 24-hour time (`:SS` with `show_seconds`) and, when there is room,
+/// the weekday, day and month.
 fn format_clock(now: i64, show_seconds: bool, with_date: bool) -> (String, String) {
     let dt = Local.timestamp_opt(now, 0).single().unwrap_or_else(Local::now);
     let time = dt.format(if show_seconds { "%H:%M:%S" } else { "%H:%M" }).to_string();
-    let date = if with_date { dt.format("%a %d").to_string() } else { String::new() };
+    let date = if with_date { dt.format("%a %-d %b").to_string() } else { String::new() };
     (time, date)
+}
+
+/// Widest clock text for its mode, so ticking digits and dates never move the center.
+const fn clock_reserve(show_seconds: bool, with_date: bool) -> &'static str {
+    match (with_date, show_seconds) {
+        (true, false) => "Wed 30 Sep · 00:00",
+        (true, true) => "Wed 30 Sep · 00:00:00",
+        (false, false) => "00:00",
+        (false, true) => "00:00:00",
+    }
 }
 
 #[cfg(test)]
@@ -1178,6 +1539,10 @@ mod tests {
         fn build(&self, w: f32) -> C {
             build(&self.data(), w, 32.0, None)
         }
+
+        fn build_fx(&self, w: f32, fx: &BarFx<'_>) -> C {
+            build_frame(&self.data(), fx, &BarLive::default(), &DesignTokens::from_config(&self.cfg), w, 32.0, None).canvas
+        }
     }
 
     fn module(id: BarModuleId, zone: BarZone, order: u16, mode: BarDisplayMode) -> BarModuleConfig {
@@ -1331,7 +1696,8 @@ mod tests {
         assert!(count(500.0) < count(1280.0), "overflow drops modules");
         let time = format_clock(1_796_000_000, Config::default().show_seconds, false).0;
         for w in [1280.0, 900.0, 500.0, 260.0] {
-            assert!(texts(&Fix::new().build(w)).iter().any(|x| *x == time), "clock is never dropped ({w})");
+            // Wide bars prefix the date ("Wed 30 Sep · 12:00").
+            assert!(texts(&Fix::new().build(w)).iter().any(|x| x.ends_with(&time)), "clock is never dropped ({w})");
         }
     }
 
@@ -1705,5 +2071,81 @@ mod tests {
         assert_eq!(game_label("C:\\Games\\GenshinImpact.exe"), "Genshin");
         assert_eq!(game_label("StarRail.exe"), "Star Rail");
         assert_eq!(game_label("ИграКиберпанкТестОченьДлинная.exe").chars().count(), 14);
+    }
+
+    #[test]
+    fn wide_clocks_show_the_date_inside_a_fixed_reserve() {
+        let (time, date) = format_clock(1_796_000_000, false, true);
+        assert_eq!(date.split(' ').count(), 3, "{date}");
+        let wide = texts(&Fix::new().build(1280.0));
+        assert!(wide.contains(&format!("{date} \u{b7} {time}")), "{wide:?}");
+        let narrow = texts(&Fix::new().build(900.0));
+        assert!(narrow.contains(&time), "{narrow:?}");
+        for t in [0, 1_796_000_000, 1_801_000_000, 1_790_000_000] {
+            for secs in [false, true] {
+                let (time, date) = format_clock(t, secs, true);
+                let shown = format!("{date} \u{b7} {time}").chars().count();
+                assert!(shown <= clock_reserve(secs, true).chars().count(), "{date} {time}");
+                assert!(time.chars().count() <= clock_reserve(secs, false).chars().count());
+            }
+        }
+    }
+
+    #[test]
+    fn the_quick_action_pill_dedupes_captures_and_carries_the_badge() {
+        let mut f = Fix::new();
+        f.cfg.bar_layout = BarLayoutConfig::v51_default();
+        // The user enabled the Captures pill (off in the v5.1 default).
+        f.cfg.bar_layout.modules.iter_mut().filter(|m| m.id == BarModuleId::Captures).for_each(|m| m.visible = true);
+        f.unseen = 3;
+        let captures = BarFx { quick: Some(QuickActionKind::Captures), ..BarFx::default() };
+        let c = f.build_fx(2560.0, &captures);
+        assert!(has(&c, HitAction::QuickAction(QuickActionKind::Captures)));
+        assert!(!has(&c, HitAction::Hub(HubTab::Captures)), "the Quick Action owns captures");
+        assert!(texts(&c).iter().any(|x| x == "3"), "boxed unseen badge");
+        let lens = BarFx { quick: Some(QuickActionKind::Lens), ..BarFx::default() };
+        let c = f.build_fx(2560.0, &lens);
+        assert!(has(&c, HitAction::QuickAction(QuickActionKind::Lens)));
+        assert!(has(&c, HitAction::Hub(HubTab::Captures)), "unseen captures get their own pill back");
+        assert_eq!(tooltip_for(&f.data(), &lens, HitAction::QuickAction(QuickActionKind::Lens)).as_deref(), Some("Screen Lens"));
+        f.cfg.bar_layout.quick_action = aether_types::QuickActionPref::None;
+        let c = f.build_fx(2560.0, &BarFx::default());
+        assert!(!c.hits.iter().any(|(_, a)| matches!(a, HitAction::QuickAction(_))), "None hides the pill");
+    }
+
+    #[test]
+    fn the_island_strip_sits_at_its_anchor_and_only_on_the_live_slot() {
+        let mut f = Fix::new().live(pomo_kind(), "Focus 01:00", 160.0, 0.0).hide(BarModuleId::Focus);
+        f.cfg.bar_layout.modules.retain(|m| m.id != BarModuleId::Island);
+        f.cfg.bar_layout.modules.push(module(BarModuleId::Island, BarZone::Right, 0, BarDisplayMode::TextOnly));
+        let c = f.build_fx(2560.0, &BarFx::default());
+        let strip = hit(&c, HitAction::IslandPrimary);
+        assert!(strip.x > 1280.0, "right-zone anchor: {strip:?}");
+        let other = f.build_fx(2560.0, &BarFx { live_island: false, ..BarFx::default() });
+        assert!(!has(&other, HitAction::IslandPrimary), "only the active monitor's slot draws the island");
+    }
+
+    #[test]
+    fn frames_report_segments_backdrop_and_clock_for_dirty_tracking() {
+        let f = Fix::new();
+        let tokens = DesignTokens::from_config(&f.cfg);
+        let fx = BarFx { backdrop: Some(Backdrop { rect: Rect::new(100.0, 0.0, 60.0, 32.0), alpha: 1.0, live: true }), ..BarFx::default() };
+        let frame = build_frame(&f.data(), &fx, &BarLive::default(), &tokens, 1280.0, 32.0, None);
+        let (r, range) = frame.backdrop.clone().expect("backdrop drawn");
+        assert_eq!(r.x, 100.0);
+        assert_eq!(frame.live, vec![range.start], "a resizing backdrop uses live geometry");
+        assert!(frame.clock.is_some());
+        assert!(!frame.segments.is_empty());
+        for s in &frame.segments {
+            assert!(s.range.end <= frame.canvas.cmds.len() && s.bounds.w > 0.0);
+        }
+        // Same input, same signatures; a moved backdrop changes only its own range.
+        let again = build_frame(&f.data(), &fx, &BarLive::default(), &tokens, 1280.0, 32.0, None);
+        for (a, b) in frame.segments.iter().zip(&again.segments) {
+            assert_eq!(cmds_signature(&frame.canvas.cmds[a.range.clone()]), cmds_signature(&again.canvas.cmds[b.range.clone()]));
+        }
+        // Entrance: content starts transparent and offset, settles at rest.
+        let start = build_frame(&f.data(), &BarFx { entrance: 0.0, ..BarFx::default() }, &BarLive::default(), &tokens, 1280.0, 32.0, None);
+        assert!(start.canvas.cmds.iter().any(|c| matches!(c, Cmd::PushTransform { dy, .. } if (dy.abs() - ENTRANCE_DIP).abs() < 0.01)));
     }
 }

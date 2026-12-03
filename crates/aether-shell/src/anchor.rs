@@ -1,8 +1,5 @@
-//! v5.1 seam: where a bar-launched surface hangs from (popovers, OSD, menus).
-//!
-//! W0 ships the type and a safe cursor-based constructor; W2A builds anchors from each `BarSlot`
-//! (multi-monitor) and replaces the single-bar lookups in `control_center::pop::bar_anchor`.
-#![allow(dead_code)] // TODO(seam): W2A/W2B callers.
+//! Where a bar-launched surface hangs from (popovers, OSD, menus): a pill on one bar slot
+//! (`app::BarSlot::anchor_for`) or a point at the cursor for keyboard and chord invocations.
 
 use aether_types::BarEdge;
 use aether_ui::Anchor;
@@ -30,7 +27,8 @@ impl BarAnchor {
         }
     }
 
-    /// A point anchor at the cursor on the monitor under it (shell chords, hot corners).
+    /// A point anchor at the cursor on the monitor under it (shell chords, hot corners), owned
+    /// by the bar slot on that monitor (else the controller bar).
     pub fn from_cursor() -> Self {
         let monitor = crate::appbar::under_cursor();
         let mut p = windows::Win32::Foundation::POINT::default();
@@ -40,7 +38,7 @@ impl BarAnchor {
         }
         let (monitor_rect, work, dpi) = monitor.map_or((RECT::default(), RECT::default(), 96), |m| (m.rect, m.work, m.dpi));
         Self {
-            hwnd: crate::app::windows().bar,
+            hwnd: crate::app::slot_hwnd_on(monitor_rect).unwrap_or_else(|| crate::app::windows().bar),
             pill: RECT { left: p.x, top: p.y, right: p.x + 1, bottom: p.y + 1 },
             monitor_rect,
             work,

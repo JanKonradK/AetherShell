@@ -15,7 +15,11 @@ use aether_types::{
 use aether_ui::scene::{Align, Canvas, FontRole, Rect};
 use aether_ui::widgets::{ListRow, ListRowStyle};
 
-use aether_ui::motion::Spring;
+use aether_ui::motion::{ContentSwap, Spring};
+
+/// Island width settles at 0.05 DIP / 2 DIP/s: the invisible tail frames of an absolute epsilon
+/// would each redraw the strip.
+const WIDTH_EPS: (f32, f32) = (0.05, 2.0);
 
 /// Priority-ordered activity rendered inside the center Dynamic Island.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,17 +59,32 @@ pub struct IslandInputs<'a> {
 pub struct IslandAnim {
     pub width: Spring,
     pub expand: Spring,
+    /// Cross-fade between activities of different kinds (alpha + rise only).
+    pub swap: ContentSwap,
+    /// Outgoing label and accent while [`Self::swap`] runs.
+    old: Option<(String, u32)>,
     pub state: IslandState,
 }
 
 impl Default for IslandAnim {
     fn default() -> Self {
         Self {
-            width: Spring::morph(0.0),
+            width: Spring::morph(0.0).with_eps(WIDTH_EPS.0, WIDTH_EPS.1),
             expand: Spring::snappy(0.0),
+            swap: ContentSwap::default(),
+            old: None,
             state: IslandState::default(),
         }
     }
+}
+
+/// The outgoing island content during a swap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwapOld {
+    pub label: String,
+    pub accent: u32,
+    /// `ContentSwap::alpha_old`.
+    pub alpha: f32,
 }
 
 /// Pure visual values passed to `bar_ui::build`.
@@ -74,6 +93,14 @@ pub struct IslandState {
     pub width: f32,
     pub expand: f32,
     pub activity: IslandActivity,
+    /// Outgoing content while a swap runs.
+    pub swap_old: Option<SwapOld>,
+    /// Incoming content alpha (`1.0` at rest).
+    pub alpha_new: f32,
+    /// Incoming content downward offset in DIPs (`0.0` at rest).
+    pub rise: f32,
+    /// The width is morphing: draw the capsule with live rounded-rect geometry.
+    pub live: bool,
 }
 
 impl Default for IslandState {
@@ -81,6 +108,10 @@ impl Default for IslandState {
         Self {
             width: 0.0,
             expand: 0.0,
+            swap_old: None,
+            alpha_new: 1.0,
+            rise: 0.0,
+            live: false,
             activity: IslandActivity {
                 kind: IslandKind::Idle,
                 compact_label: String::new(),
@@ -269,20 +300,49 @@ impl IslandAnim {
         self.width.set(target_w);
         self.expand.set(target_expand);
 
+        // A different kind of activity cross-fades; ticking values of the same kind never do.
+        let prev = &self.state.activity;
+        let kind_changed = std::mem::discriminant(&prev.kind) != std::mem::discriminant(&act.kind);
+        let both_live = !matches!(prev.kind, IslandKind::Idle) && !matches!(act.kind, IslandKind::Idle);
+        self.swap.set_animate(animations_on);
+        if kind_changed && both_live && animations_on {
+            self.old = Some((prev.compact_label.clone(), prev.accent));
+            self.swap.begin(Vec::new());
+        }
+
         let moving = if animations_on {
-            self.width.step(dt) | self.expand.step(dt)
+            self.width.step(dt) | self.expand.step(dt) | self.swap.step(dt)
         } else {
             self.width.snap(target_w);
             self.expand.snap(target_expand);
+            self.swap.step(0.0);
             false
         };
+        let swapping = self.swap.is_moving();
+        if !swapping {
+            self.old = None;
+        }
+        let swap_old = self
+            .old
+            .as_ref()
+            .filter(|_| swapping && self.swap.alpha_old() > 0.0)
+            .map(|(label, accent)| SwapOld { label: label.clone(), accent: *accent, alpha: self.swap.alpha_old() });
 
         self.state = IslandState {
             width: self.width.value(),
             expand: self.expand.value(),
             activity: act,
+            swap_old,
+            alpha_new: if swapping { self.swap.alpha_new() } else { 1.0 },
+            rise: if swapping { self.swap.rise() } else { 0.0 },
+            live: !self.width.settled(),
         };
         moving
+    }
+
+    /// Whether any island motion still runs.
+    pub fn is_moving(&self) -> bool {
+        !self.width.settled() || !self.expand.settled() || self.swap.is_moving()
     }
 }
 
@@ -367,7 +427,7 @@ fn with_pop<R>(f: impl FnOnce(&mut PopState) -> R) -> Option<R> {
 /// Current activity and overlay state from the bar (`None` when the bar is busy).
 fn live_activity() -> Option<(IslandActivity, bool)> {
     let overlay = crate::app::config().obs.overlay_enabled || crate::app::shared().obs.lock().input_overlay_visible;
-    crate::app::with_app(|a| (a.bar.island.state.activity.clone(), overlay))
+    crate::app::with_app(|a| (a.bar.shared.island.state.activity.clone(), overlay))
 }
 
 /// `HitAction::IslandPrimary`: opens (or closes) the island's action popover below the capsule.
@@ -382,7 +442,7 @@ pub fn toggle_popover() -> bool {
     if actions(&act.kind, overlay).is_empty() {
         return false;
     }
-    let anchor = pop::bar_anchor(|a| *a == crate::bar_ui::HitAction::IslandPrimary);
+    let anchor = crate::app::live_island_anchor().map_or_else(|| pop::bar_anchor(|a| *a == crate::bar_ui::HitAction::IslandPrimary), |a| a.popover());
     with_pop(|s| s.pop.get_or_insert_with(|| pop::Pop::new(pop::MSG_ISLAND)).show(anchor));
     render_popover();
     true

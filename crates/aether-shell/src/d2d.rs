@@ -5,10 +5,11 @@ use std::hash::{Hash, Hasher};
 
 use aether_types::{DesignTokens, ScreenshotItem};
 use aether_ui::gfx::Gfx as UiGfx;
-use aether_ui::present::{Frame, LayeredSurface, OpaqueSurface, Presented, RectPx};
+use aether_ui::present::{Frame, LayeredSurface, OpaqueSurface, Presented, RectPx, RetainedSurface};
 use aether_ui::scene::{Align as UiAlign, BitmapData, Cmd as UiCmd, FontRole, Rect as UiRect};
 use windows::core::Result;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::HDC;
 
 use crate::scene::{Align, Cmd, Font, Rect, VU_STOPS};
 
@@ -28,19 +29,22 @@ impl Gfx {
         &self.inner
     }
 
+    /// Width of `text` in DIPs with the live (cached) tokens.
     pub fn measure(&self, text: &str, font: Font) -> f32 {
-        let tokens = DesignTokens::from_config(&crate::app::config());
-        self.inner.measure(&tokens, text, map_font(font))
+        self.measure_with(&crate::app::tokens(), text, font)
+    }
+
+    /// [`Self::measure`] with borrowed tokens: a `LayoutCache` hit allocates nothing.
+    pub fn measure_with(&self, tokens: &DesignTokens, text: &str, font: Font) -> f32 {
+        self.inner.measure(tokens, text, map_font(font))
     }
 
     pub fn measure_prefix(&self, text: &str, char_idx: usize, font: Font) -> f32 {
-        let tokens = DesignTokens::from_config(&crate::app::config());
-        self.inner.measure_prefix(&tokens, text, char_idx, map_font(font))
+        self.inner.measure_prefix(&crate::app::tokens(), text, char_idx, map_font(font))
     }
 
     pub fn hit_test_x(&self, text: &str, font: Font, x_dip: f32) -> usize {
-        let tokens = DesignTokens::from_config(&crate::app::config());
-        self.inner.hit_test_x(&tokens, text, map_font(font), x_dip)
+        self.inner.hit_test_x(&crate::app::tokens(), text, map_font(font), x_dip)
     }
 }
 
@@ -64,9 +68,68 @@ impl Surface {
         cmds: &[Cmd],
         shots: &[ScreenshotItem],
     ) {
-        let tokens = DesignTokens::from_config(&crate::app::config());
+        let tokens = crate::app::tokens();
         let ui_cmds = to_ui_cmds(cmds, shots);
         self.inner.paint(&gfx.inner, hwnd, dpi, &tokens, bg, &ui_cmds);
+    }
+}
+
+/// Software `RetainedSurface` adapter (bar slots, input overlay) for `WS_EX_LAYERED + LWA_ALPHA`
+/// windows: render into a retained DIB, then `BitBlt` the `WM_PAINT` rect. Never touches
+/// `UpdateLayeredWindow*` (SLWA and ULW are mutually exclusive).
+#[derive(Default)]
+pub struct Retained {
+    inner: RetainedSurface,
+}
+
+impl Retained {
+    pub fn release(&mut self) {
+        self.inner.reset();
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.inner.has_frame()
+    }
+
+    pub fn should_retry(&self) -> bool {
+        self.inner.should_retry()
+    }
+
+    /// Renders already-converted `cmds` into the DIB (`dirty`: `None` = full, `Some(empty)` =
+    /// nothing changed). No window I/O.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_ui(
+        &mut self,
+        gfx: &Gfx,
+        size_px: (i32, i32),
+        dpi: u32,
+        tokens: &DesignTokens,
+        bg: u32,
+        cmds: &[UiCmd],
+        dirty: Option<RectPx>,
+    ) -> Result<Presented> {
+        self.inner.render(&gfx.inner, size_px, dpi, tokens, bg, cmds, dirty)
+    }
+
+    /// Converts shell `cmds` and renders them (see [`Self::render_ui`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        gfx: &Gfx,
+        size_px: (i32, i32),
+        dpi: u32,
+        tokens: &DesignTokens,
+        bg: u32,
+        cmds: &[Cmd],
+        dirty: Option<RectPx>,
+    ) -> Result<Presented> {
+        let ui_cmds = to_ui_cmds(cmds, &[]);
+        self.render_ui(gfx, size_px, dpi, tokens, bg, &ui_cmds, dirty)
+    }
+
+    /// `BitBlt`s `rc_paint` of the retained frame; `false` before the first frame.
+    pub fn blit(&self, hdc: HDC, rc_paint: RECT) -> bool {
+        self.inner.blit(hdc, rc_paint)
     }
 }
 
@@ -96,7 +159,7 @@ impl Layered {
         alpha: u8,
         dirty: Option<RectPx>,
     ) -> Result<Presented> {
-        let tokens = DesignTokens::from_config(&crate::app::config());
+        let tokens = crate::app::tokens();
         let ui_cmds = to_ui_cmds(cmds, shots);
         let frame = Frame { pos, alpha, dirty, ..Frame::new(size.0, size.1, dpi, &tokens, &ui_cmds) };
         self.inner.present(&gfx.inner, hwnd, &frame)
@@ -143,9 +206,20 @@ fn hash_shot_key(path: &str, mtime: u64) -> u64 {
 
 /// Translate shell scene commands into circle-free `aether-ui` commands.
 pub fn to_ui_cmds(cmds: &[Cmd], shots: &[ScreenshotItem]) -> Vec<UiCmd> {
+    to_ui_cmds_live(cmds, shots, &[])
+}
+
+/// [`to_ui_cmds`] where the `Fill`s at the sorted source indices `live` are size-animating: they
+/// become `FillRectLive` (a clamped rounded rect, no per-frame squircle geometry).
+pub fn to_ui_cmds_live(cmds: &[Cmd], shots: &[ScreenshotItem], live: &[usize]) -> Vec<UiCmd> {
     let mut out = Vec::with_capacity(cmds.len());
-    for c in cmds {
+    for (i, c) in cmds.iter().enumerate() {
         match c {
+            Cmd::Fill { rect, radius, color } if live.binary_search(&i).is_ok() => out.push(UiCmd::FillRectLive {
+                rect: map_rect(rect),
+                radius: map_rect(rect).clamped_radius(*radius),
+                color: *color,
+            }),
             Cmd::Fill { rect, radius, color } => out.push(UiCmd::FillRect {
                 rect: map_rect(rect),
                 radius: map_rect(rect).clamped_radius(*radius),
