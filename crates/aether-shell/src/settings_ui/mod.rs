@@ -12,8 +12,11 @@ pub mod sections;
 
 use std::time::Instant;
 
-use aether_types::{BarZone, Config, DesignTokens, PresetId, SettingKind, SettingValue, ThemeName, ThemePalette};
-use aether_ui::motion::{FadeThrough, SelectionPill, SmoothScroll, ToggleThumb};
+use aether_types::{
+    BarLayoutConfig, BarZone, Config, DesignTokens, PresetId, QuickActionKind, SettingKind, SettingValue, ThemeName,
+    ThemePalette,
+};
+use aether_ui::motion::{FadeThrough, PressFeedback, SelectionPill, SmoothScroll, ToggleThumb};
 use aether_ui::scene::{Align, Canvas, Cmd, FontRole, Rect};
 use aether_ui::widgets::{
     clamp_scroll, Badge, Button, ButtonStyle, Dropdown, ListAction, ScrollArea, Segmented, Slider, TabItem,
@@ -41,6 +44,8 @@ pub enum Disclosure {
     ObsConn,
     Toml,
     Diagnostics,
+    /// Top bar: "Clear usage history".
+    Usage,
 }
 
 /// Content of a [`Ui::card`].
@@ -73,8 +78,23 @@ pub enum Field {
     GameDir,
 }
 
+/// One fix action of a failing Full Shell health line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fix {
+    /// Hide the Windows taskbar again.
+    Trays,
+    /// Re-place the top bar on every display.
+    Bars,
+    /// Reinstall the keyboard hook.
+    WinKey,
+    /// Hide the desktop icons again.
+    Icons,
+    /// Read the tray icons again.
+    Tray,
+}
+
 /// Hit target. Setting indices refer to [`SPECS`], module indices to `bar_layout.modules`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
     Section(usize),
     Focus(Field),
@@ -104,14 +124,24 @@ pub enum Act {
     Disclose(Disclosure),
     /// Setting row around its control; only meaningful to a right click.
     Row(usize),
-    /// Quick setup card button: applies Companion / Gamer, opens the Clean desktop confirmation.
+    /// Quick setup card button: applies Full Shell, Companion or Gamer (10 s Keep/Revert).
     QuickPreset(PresetId),
-    /// Confirms the listed Clean desktop changes.
-    PresetApply,
-    PresetCancel,
     /// Keep / Revert of an applied preset (10 s window).
     PresetKeep,
     PresetRevert,
+    /// Fix action of a failing Full Shell health line.
+    Fix(Fix),
+    /// Copies the registry path of the Windows key policy (never edits it).
+    CopyPolicyPath,
+    /// Composer "\u{2026}" menu (Reset bar layout).
+    BarMore,
+    /// Leaves the Reset bar layout confirmation.
+    ResetBarCancel,
+    /// v5.1 migration notice: restore the pre-migration layout (Keep/Revert).
+    NoticeUndo,
+    /// v5.1 migration notice: apply the Minimal layout (Keep/Revert).
+    NoticeMinimal,
+    NoticeDismiss,
 }
 
 /// Window springs, stepped by paced frames (`WM_AETHER_FRAME`); everything settled = 0 Hz.
@@ -125,6 +155,8 @@ pub struct Motion {
     pub scroll: SmoothScroll,
     /// Live toggle thumbs (`THUMB`) and press squish (`PRESS`), by their toggle action.
     pub toggles: Vec<(Act, ToggleThumb)>,
+    /// Pressed cards (fill scale and tint only, never text).
+    pub press: PressFeedback<Act>,
 }
 
 impl Motion {
@@ -132,6 +164,7 @@ impl Motion {
         self.rail.set_animate(on);
         self.fade.set_animate(on);
         self.scroll.set_animate(on);
+        self.press.set_animate(on);
         for (_, t) in &mut self.toggles {
             t.set_animate(on);
         }
@@ -140,7 +173,7 @@ impl Motion {
     /// Advances every spring; returns whether anything still moves. Settled, released thumbs are
     /// dropped so a later config change elsewhere is drawn as stored.
     pub fn step(&mut self, dt: f32) -> bool {
-        let mut moving = self.rail.step(dt) | self.fade.step(dt) | self.scroll.step(dt);
+        let mut moving = self.rail.step(dt) | self.fade.step(dt) | self.scroll.step(dt) | self.press.step(dt);
         self.toggles.retain_mut(|(_, t)| {
             let m = t.step(dt);
             moving |= m;
@@ -150,7 +183,11 @@ impl Motion {
     }
 
     pub fn is_moving(&self) -> bool {
-        self.rail.is_moving() || self.fade.is_moving() || self.scroll.is_moving() || !self.toggles.is_empty()
+        self.rail.is_moving()
+            || self.fade.is_moving()
+            || self.scroll.is_moving()
+            || self.press.is_moving()
+            || !self.toggles.is_empty()
     }
 
     pub fn thumb(&self, act: Act) -> Option<&ToggleThumb> {
@@ -222,8 +259,14 @@ pub struct SettingsState {
     pub open: u8,
     /// A legacy config exists that could be imported.
     pub legacy_exists: bool,
-    /// The Clean desktop card shows its list of changes and Apply / Cancel.
-    pub confirm_preset: bool,
+    /// The composer shows the Reset bar layout confirmation (opened from its "\u{2026}" menu).
+    pub confirm_reset_bar: bool,
+    /// Live Full Shell health (Desktop), refreshed by the window.
+    pub health: Option<sections::Health>,
+    /// What the center action shows right now in Auto (usage engine).
+    pub quick_now: Option<QuickActionKind>,
+    /// Pre-v5.1 bar layout while the one-row migration notice is due.
+    pub bar_notice: Option<BarLayoutConfig>,
     /// An applied preset waiting for Keep, with whole seconds left.
     pub preset_pending: Option<(PresetId, u64)>,
     /// Frame pacing diagnostics line (Advanced).
@@ -244,7 +287,7 @@ impl SettingsState {
         self.module = None;
         self.focus = None;
         self.open = 0;
-        self.confirm_preset = false;
+        self.confirm_reset_bar = false;
     }
 
     /// Jumps the content to `offset` (no glide).
@@ -344,9 +387,11 @@ pub fn edit(act: Act, cfg: &mut Config) -> bool {
         Act::Theme(t) => std::mem::replace(&mut cfg.theme, t) != t,
         Act::DismissBanner => !std::mem::replace(&mut cfg.desktop.first_run_banner_dismissed, true),
         Act::ResetBar => {
+            let before = bar.clone();
             bar_composer::reset(bar);
-            true
+            *bar != before
         }
+        Act::NoticeMinimal => schema::apply_layout_preset(bar, "minimal"),
         Act::Visible(i) => bar_composer::toggle_visible(bar, i),
         Act::Move(i, down) => bar_composer::reorder(bar, i, down),
         Act::Mode(i) => bar_composer::cycle_mode(bar, i),
@@ -372,10 +417,14 @@ pub fn edit(act: Act, cfg: &mut Config) -> bool {
         | Act::Disclose(_)
         | Act::Row(_)
         | Act::QuickPreset(_)
-        | Act::PresetApply
-        | Act::PresetCancel
         | Act::PresetKeep
-        | Act::PresetRevert => false,
+        | Act::PresetRevert
+        | Act::Fix(_)
+        | Act::CopyPolicyPath
+        | Act::BarMore
+        | Act::ResetBarCancel
+        | Act::NoticeUndo
+        | Act::NoticeDismiss => false,
     }
 }
 
@@ -390,6 +439,8 @@ pub struct Effects {
     pub dock: bool,
     pub hot_corners: bool,
     pub taskbar: bool,
+    /// Desktop icons must be hidden or shown again.
+    pub icons: bool,
 }
 
 impl Effects {
@@ -402,6 +453,7 @@ impl Effects {
         dock: true,
         hot_corners: true,
         taskbar: true,
+        icons: true,
     };
 
     pub fn between(old: &Config, new: &Config) -> Self {
@@ -409,13 +461,25 @@ impl Effects {
             reposition: (old.bar_height, old.edge, old.opacity) != (new.bar_height, new.edge, new.opacity),
             hotkeys: (&old.launcher_hotkey, &old.lens_hotkey, &old.dock.hotkey)
                 != (&new.launcher_hotkey, &new.lens_hotkey, &new.dock.hotkey),
-            win_key: (old.replace_win_key, old.desktop.replace_win_s)
-                != (new.replace_win_key, new.desktop.replace_win_s),
+            win_key: (
+                old.replace_win_key,
+                old.desktop.replace_win_s,
+                old.desktop.shell_chords,
+                old.desktop.replace_osd,
+                old.desktop.pass_media_keys,
+            ) != (
+                new.replace_win_key,
+                new.desktop.replace_win_s,
+                new.desktop.shell_chords,
+                new.desktop.replace_osd,
+                new.desktop.pass_media_keys,
+            ),
             overlay: old.obs.overlay_enabled != new.obs.overlay_enabled,
             clock: old.show_seconds != new.show_seconds,
             dock: old.dock != new.dock,
             hot_corners: old.hot_corners != new.hot_corners,
             taskbar: old.desktop.taskbar_mode != new.desktop.taskbar_mode,
+            icons: old.desktop.hide_desktop_icons != new.desktop.hide_desktop_icons,
         }
     }
 }
@@ -586,7 +650,10 @@ impl Ui<'_> {
     /// Second line of a row; empty when the title says it all.
     fn detail(&self, i: usize) -> String {
         let spec = &SPECS[i];
-        let base = sections::summary(self.cfg, spec.id).unwrap_or_else(|| spec.description.to_string());
+        let base = match spec.id {
+            "bar.quick_action" => sections::quick_now(self.cfg, self.st.quick_now),
+            id => sections::summary(self.cfg, id).unwrap_or_else(|| spec.description.to_string()),
+        };
         let parts = [
             base.as_str(),
             spec.elevated_note.unwrap_or_default(),
@@ -692,6 +759,11 @@ impl Ui<'_> {
                 let items: Vec<&str> = choices.iter().map(|c| c.1).collect();
                 if choices.len() <= MAX_SEGMENTS {
                     Segmented { items: &items, selected: current }.draw(&mut self.c, r, |k| Act::Pick(i, k));
+                    if spec.id == "bar.layout_preset" {
+                        // Custom is derived from the composer: shown, never clickable.
+                        let custom = choices.iter().position(|c| c.0 == "custom");
+                        self.c.hits.retain(|h| custom.is_none_or(|k| h.1 != Act::Pick(i, k)));
+                    }
                 } else {
                     let open = self.st.popup.is_some_and(|p| p.0 == i);
                     let dd = Dropdown { items: &items, selected: current, placeholder: "Custom", open };
@@ -780,10 +852,11 @@ pub fn build(
     let start = viewport.y - st.scroll;
     ui.y = start + 16.0 * s;
     ui.c.begin_clip(viewport);
-    // Section switch: the new content fades in while rising into place (hits stay at rest).
-    let (alpha, dy) = (st.motion.fade.in_alpha(), st.motion.fade.in_offset() * s);
+    // Section switch: the new content fades in while rising into place (hits stay at rest); a
+    // touchpad fling past an edge rubber-bands the content visually (layout never changes).
+    let (alpha, dy) = (st.motion.fade.in_alpha(), st.motion.fade.in_offset() * s - st.motion.scroll.overscroll());
     let first = ui.c.cmds.len();
-    let lifted = dy > 0.01;
+    let lifted = dy.abs() > 0.01;
     if lifted {
         ui.c.push(Cmd::PushTransform { cx: viewport.x, cy: viewport.y, scale: 1.0, dx: 0.0, dy });
     }
@@ -980,6 +1053,7 @@ mod tests {
             cfg.dock.enabled = true;
             cfg.media.replay_toast_enabled = true;
             cfg.obs.auto_read_ws_config = false;
+            cfg.desktop.replace_osd = true;
             for (i, section) in SECTIONS.iter().enumerate() {
                 let mut st = SettingsState::default();
                 st.go(i);
@@ -992,7 +1066,7 @@ mod tests {
                     let custom = match spec.id {
                         "theme" => Some(Act::Theme(ThemeName::CarbonGlass)),
                         "bar.layout" => Some(Act::Move(1, true)),
-                        "bar.reset" => Some(Act::ResetBar),
+                        "bar.reset" => Some(Act::BarMore),
                         "gaming.extra_game_dirs" => Some(Act::GameDirs(ListAction::Add)),
                         id if id.starts_with("preset.") => Some(Act::Row(k)),
                         _ => None,
@@ -1052,10 +1126,20 @@ mod tests {
     fn desktop_is_calm_at_rest_and_discloses_progressively() {
         let mut cfg = Config::default();
         let mut st = at("desktop");
-        let rest = ["desktop.taskbar_mode", "replace_win_key", "desktop.replace_win_s", "desktop.win_n_button"];
+        let rest = [
+            "desktop.taskbar_mode",
+            "replace_win_key",
+            "desktop.replace_win_s",
+            "desktop.shell_chords",
+            "desktop.hide_desktop_icons",
+            "desktop.replace_osd",
+            "desktop.win_n_button",
+        ];
         let opt = ["dock.enabled", "hot_corners.enabled"];
         assert_eq!(rows(&mut st, &cfg), [&rest[..], &opt[..]].concat());
 
+        cfg.desktop.replace_osd = true;
+        assert!(rows(&mut st, &cfg).contains(&"desktop.pass_media_keys"), "media keys only with the indicator");
         cfg.hot_corners.enabled = true;
         assert!(rows(&mut st, &cfg).contains(&"hot_corners.top_left"));
         cfg.dock.enabled = true;
@@ -1115,45 +1199,123 @@ mod tests {
     }
 
     #[test]
-    fn quick_setup_offers_three_presets_and_confirms_clean_desktop_inline() {
+    fn quick_setup_leads_with_the_full_shell_hero_and_hides_clean_desktop() {
         let mut cfg = Config::default();
         let mut st = SettingsState::default();
         assert_eq!(SECTIONS[st.section].id, "quick", "Settings opens on Quick setup");
         let f = frame(&st, &cfg, Instant::now());
         assert_clean(&f);
         let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
-        for title in ["Companion", "Clean desktop", "Gamer"] {
-            assert!(t.iter().any(|x| x == title), "{title}");
-        }
-        // Defaults: Companion is in use (the v5.1 bar hides OBS, so Gamer is not), Clean desktop can
-        // be reviewed.
+        let pos = |title: &str| t.iter().position(|x| x == title).unwrap_or_else(|| panic!("{title}"));
+        assert!(pos("Full Shell") < pos("Companion") && pos("Companion") < pos("Gamer"), "hero first");
+        assert!(!t.iter().any(|x| x == "Clean desktop"), "deprecated preset is not offered");
+        assert!(t.iter().any(|x| x == "Hide Windows"));
+        // Defaults: Companion is in use (the v5.1 bar hides OBS, so Gamer is not).
         assert_eq!(t.iter().filter(|x| *x == "In use").count(), 1);
-        assert!(has(&f, Act::QuickPreset(PresetId::CleanDesktop)));
-        assert!(!has(&f, Act::PresetApply));
-
-        st.confirm_preset = true;
-        let f = frame(&st, &cfg, Instant::now());
-        assert_clean(&f);
-        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
-        for c in quick::os_changes(PresetId::CleanDesktop, &cfg) {
-            assert!(t.iter().any(|x| x.ends_with(quick::change_label(c))), "{c:?} listed");
-        }
-        assert!(has(&f, Act::PresetApply) && has(&f, Act::PresetCancel));
+        assert!(has(&f, Act::QuickPreset(PresetId::FullShell)) && has(&f, Act::QuickPreset(PresetId::Gamer)));
         assert!(!has(&f, Act::QuickPreset(PresetId::CleanDesktop)));
 
         // An applied preset shows the Keep/Revert bar with its countdown.
-        st.confirm_preset = false;
-        st.preset_pending = Some((PresetId::CleanDesktop, 7));
+        st.preset_pending = Some((PresetId::FullShell, 7));
         let f = frame(&st, &cfg, Instant::now());
         assert_clean(&f);
         assert!(has(&f, Act::PresetKeep) && has(&f, Act::PresetRevert));
         assert!(texts(&f).iter().any(|x| x.0 == "7s"));
         assert!(f.area.viewport.bottom() < SIZE.1);
 
-        // Companion offers itself again once something is replaced.
+        // Companion offers "Restore Windows" once something is replaced.
         cfg.replace_win_key = true;
-        assert!(has(&frame(&SettingsState::default(), &cfg, Instant::now()), Act::QuickPreset(PresetId::Companion)));
+        let f = frame(&SettingsState::default(), &cfg, Instant::now());
+        assert!(has(&f, Act::QuickPreset(PresetId::Companion)));
+        assert!(texts(&f).iter().any(|x| x.0 == "Restore Windows"));
         assert!(!edit(Act::QuickPreset(PresetId::Gamer), &mut cfg), "applied by the window, not a plain edit");
+
+        // Pressing a card sinks its fill only.
+        let mut st = SettingsState::default();
+        st.motion.press.press(Act::QuickPreset(PresetId::FullShell));
+        for _ in 0..30 {
+            st.motion.step(1.0 / 60.0);
+        }
+        assert!(st.motion.press.scale(Act::QuickPreset(PresetId::FullShell)) < 1.0);
+        assert_clean(&frame(&st, &Config::default(), Instant::now()));
+        st.motion.press.release(Act::QuickPreset(PresetId::FullShell));
+        let n = (0..600).take_while(|_| st.motion.step(1.0 / 60.0)).count();
+        assert!(n < 120 && !st.motion.is_moving(), "settles: {n}");
+    }
+
+    #[test]
+    fn top_bar_offers_center_action_layout_and_guards_reset() {
+        let mut cfg = Config::default();
+        let mut st = at("bar");
+        let qa = schema::index_of("bar.quick_action").unwrap();
+        let lp = schema::index_of("bar.layout_preset").unwrap();
+        st.quick_now = Some(aether_types::QuickActionKind::Captures);
+        let f = frame(&st, &cfg, Instant::now());
+        assert_clean(&f);
+        assert!(has(&f, Act::Open(qa)) && has(&f, Act::Pick(lp, 0)) && has(&f, Act::Pick(lp, 1)));
+        assert!(!has(&f, Act::Pick(lp, 2)), "Custom is shown, never clickable");
+        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
+        for label in ["Center action", "Now: Screenshots", "Minimal", "Telemetry", "Custom"] {
+            assert!(t.iter().any(|x| x == label), "{label}");
+        }
+        assert!(!t.iter().any(|x| x == "Clean"), "never collides with Clean desktop");
+        // Reset is not at rest: "…" menu, then an inline confirmation.
+        assert!(has(&f, Act::BarMore) && !has(&f, Act::ResetBar));
+        st.confirm_reset_bar = true;
+        let f = frame(&st, &cfg, Instant::now());
+        assert!(has(&f, Act::ResetBar) && has(&f, Act::ResetBarCancel));
+        // Telemetry, then any edit reads as Custom.
+        assert!(edit(Act::Pick(lp, 1), &mut cfg) && schema::layout_preset(&cfg.bar_layout) == "telemetry");
+        assert!(!edit(Act::Pick(lp, 2), &mut cfg), "Custom never applies");
+        assert!(edit(Act::Visible(0), &mut cfg) && schema::layout_preset(&cfg.bar_layout) == "custom");
+        assert!(edit(Act::ResetBar, &mut cfg) && schema::layout_preset(&cfg.bar_layout) == "minimal");
+        // Clear usage history sits in a collapsed disclosure.
+        let clear = Act::Button(schema::index_of("bar.clear_usage").unwrap());
+        assert!(!all_hits(&mut at("bar"), &cfg).contains(&clear));
+        let mut st = at("bar");
+        st.disclose(Disclosure::Usage);
+        assert!(all_hits(&mut st, &cfg).contains(&clear));
+    }
+
+    #[test]
+    fn migration_notice_is_one_row_with_clean_and_undo() {
+        let mut cfg = Config::default();
+        let mut st = at("bar");
+        assert!(!has(&frame(&st, &cfg, Instant::now()), Act::NoticeUndo));
+        st.bar_notice = Some(aether_types::BarLayoutConfig::v5_0_default());
+        let f = frame(&st, &cfg, Instant::now());
+        assert_clean(&f);
+        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
+        for label in [bar_composer::NOTICE_TEXT, bar_composer::NOTICE_CLEAN, bar_composer::NOTICE_UNDO] {
+            assert!(t.iter().any(|x| x == label), "{label}");
+        }
+        assert!(has(&f, Act::NoticeMinimal) && has(&f, Act::NoticeUndo) && has(&f, Act::NoticeDismiss));
+        cfg.bar_layout = aether_types::BarLayoutConfig::telemetry();
+        assert!(edit(Act::NoticeMinimal, &mut cfg) && schema::layout_preset(&cfg.bar_layout) == "minimal");
+    }
+
+    #[test]
+    fn desktop_shows_full_shell_health_and_the_policy_notice_read_only() {
+        let mut cfg = Config::default();
+        let mut st = at("desktop");
+        st.health = Some(sections::Health::default());
+        let f = frame(&st, &cfg, Instant::now());
+        assert!(!texts(&f).iter().any(|x| x.0 == "Full Shell"), "nothing to check in Companion");
+        cfg.desktop.taskbar_mode = aether_types::TaskbarMode::Replace;
+        cfg.desktop.hide_desktop_icons = true;
+        st.health = Some(sections::Health {
+            trays: (0, 1),
+            icons_hidden: true,
+            policy: aether_types::WinKeysPolicy { hkcu_no_win_keys: true, ..Default::default() },
+            ..sections::Health::default()
+        });
+        let f = frame(&st, &cfg, Instant::now());
+        assert_clean(&f);
+        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
+        assert!(t.iter().any(|x| x == "Windows taskbar hidden on 0/1 displays"));
+        assert!(t.iter().any(|x| x == sections::POLICY_NOTICE[0]));
+        assert!(has(&f, Act::Fix(Fix::Trays)) && !has(&f, Act::Fix(Fix::Icons)));
+        assert!(has(&f, Act::CopyPolicyPath));
     }
 
     #[test]

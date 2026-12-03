@@ -38,6 +38,17 @@ fn restore_guarded(from: &Config, to: &mut Config) {
 struct Armed {
     snapshot: Box<Config>,
     deadline: Instant,
+    /// A layout switch (Layout control, migration notice) is pending too: revert restores the
+    /// whole `bar_layout`.
+    layout: bool,
+}
+
+/// `restore_guarded`, plus the bar layout when a layout switch is pending.
+fn restore_armed(a: &Armed, to: &mut Config) {
+    restore_guarded(&a.snapshot, to);
+    if a.layout {
+        to.bar_layout = a.snapshot.bar_layout.clone();
+    }
 }
 
 /// 15-second confirmation of dramatic display changes. Reverting only restores the guarded fields,
@@ -57,7 +68,18 @@ impl RevertGuard {
         let deadline = now + REVERT_AFTER;
         match &mut self.armed {
             Some(a) => a.deadline = deadline,
-            None => self.armed = Some(Armed { snapshot: Box::new(before.clone()), deadline }),
+            None => self.armed = Some(Armed { snapshot: Box::new(before.clone()), deadline, layout: false }),
+        }
+    }
+
+    /// Like [`Self::arm_or_refresh`] for a whole-layout switch: Revert also restores `bar_layout`.
+    pub fn arm_layout(&mut self, before: &Config, now: Instant) {
+        self.arm_or_refresh(before, now);
+        if let Some(a) = &mut self.armed {
+            if !a.layout {
+                a.layout = true;
+                a.snapshot.bar_layout = before.bar_layout.clone();
+            }
         }
     }
 
@@ -78,7 +100,7 @@ impl RevertGuard {
     /// Restores the snapshot into `cfg`; returns whether a change was pending.
     pub fn revert_now(&mut self, cfg: &mut Config) -> bool {
         let Some(a) = self.armed.take() else { return false };
-        restore_guarded(&a.snapshot, cfg);
+        restore_armed(&a, cfg);
         true
     }
 
@@ -92,14 +114,15 @@ impl RevertGuard {
     pub fn persistable(&self, live: &Config) -> Config {
         let mut out = live.clone();
         if let Some(a) = &self.armed {
-            restore_guarded(&a.snapshot, &mut out);
+            restore_armed(a, &mut out);
         }
         out
     }
 
     /// Ends the countdown when the user returned to the original values by hand.
     pub fn settle(&mut self, live: &Config) {
-        if self.armed.as_ref().is_some_and(|a| !guarded_differs(&a.snapshot, live)) {
+        let same = |a: &Armed| !guarded_differs(&a.snapshot, live) && (!a.layout || a.snapshot.bar_layout == live.bar_layout);
+        if self.armed.as_ref().is_some_and(same) {
             self.armed = None;
         }
     }
@@ -334,6 +357,28 @@ mod tests {
 
     fn dump(c: &Config) -> String {
         format!("{c:?}")
+    }
+
+    #[test]
+    fn layout_switches_keep_or_revert_the_whole_bar_layout() {
+        let t0 = Instant::now();
+        let before = Config::default();
+        let mut live = before.clone();
+        assert!(schema::apply_layout_preset(&mut live.bar_layout, "telemetry"));
+        let mut g = RevertGuard::default();
+        g.arm_layout(&before, t0);
+        assert!(g.is_active());
+        assert_eq!(g.persistable(&live).bar_layout, before.bar_layout, "disk keeps the old layout until Keep");
+        g.settle(&live);
+        assert!(g.is_active());
+        assert!(g.revert_now(&mut live));
+        assert_eq!(live.bar_layout, before.bar_layout);
+        // A plain guard never touches the layout.
+        let mut g = RevertGuard::default();
+        g.arm_or_refresh(&before, t0);
+        let mut tele = before.clone();
+        schema::apply_layout_preset(&mut tele.bar_layout, "telemetry");
+        assert!(g.revert_now(&mut tele) && schema::layout_preset(&tele.bar_layout) == "telemetry");
     }
 
     fn dramatic(c: &mut Config) {

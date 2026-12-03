@@ -17,6 +17,8 @@ const AVATAR_RADIUS: f32 = 8.0;
 const BUTTON_H: f32 = 28.0;
 const BUTTON_PAD: f32 = 10.0;
 const GLYPH_W: f32 = 16.0;
+/// Muted footer row shown while every OS replacement is off (opens Settings ▸ Quick setup).
+pub const COMPANION_LABEL: &str = "Desktop: Companion \u{203A}";
 
 /// Footer buttons, right to left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,9 +56,14 @@ impl FooterButton {
     }
 }
 
-/// Windows user name (`%USERNAME%`), never a path.
-pub fn user_name() -> String {
-    std::env::var("USERNAME").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "You".into())
+/// Windows user name (`%USERNAME%`), never a path. Read once per process: paints reuse it.
+pub fn user_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| name_from(std::env::var("USERNAME").ok()))
+}
+
+fn name_from(raw: Option<String>) -> String {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "You".into())
 }
 
 /// Up to two initials: first letters of the first two words, else the first two letters.
@@ -114,7 +121,16 @@ pub(super) fn draw(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) {
     c.fill(avatar, AVATAR_RADIUS.min(0.4 * AVATAR), pal.pill_bg);
     c.text(avatar, initials(v.user), Font::Small, pal.text, Align::Center);
     let x = avatar.right() + 10.0;
-    let room = (buttons[0].x - 12.0 - x).max(0.0);
+    let mut right = buttons[0].x - 12.0;
+    if v.companion && v.toast.is_none() {
+        let w = ((v.measure)(COMPANION_LABEL, Font::Small).ceil() + 4.0).min(200.0);
+        let r = Rect::new(right - w, FOOTER_Y + 8.0, w, FOOTER_H - 16.0);
+        let ink = if c.hovered(&r) { pal.text } else { pal.muted };
+        c.text(r, COMPANION_LABEL, Font::Small, ink, Align::Left);
+        c.hit(r, LaunchHit::FooterDesktop);
+        right = r.x - 12.0;
+    }
+    let room = (right - x).max(0.0);
     let line = Rect::new(x, FOOTER_Y, room, FOOTER_H);
     if let Some((msg, ok)) = v.toast {
         c.text(line, msg, Font::Small, if ok { pal.text } else { pal.warn }, Align::Left);
@@ -170,6 +186,14 @@ mod tests {
 
     fn measure(s: &str, _: Font) -> f32 {
         s.chars().count() as f32 * 7.0
+    }
+
+    #[test]
+    fn user_name_is_read_once_and_never_blank() {
+        assert!(std::ptr::eq(user_name(), user_name()), "cached, not re-read per paint");
+        assert_eq!(name_from(Some("  ".into())), "You");
+        assert_eq!(name_from(None), "You");
+        assert_eq!(name_from(Some(" Grace ".into())), "Grace");
     }
 
     #[test]

@@ -242,8 +242,8 @@ pub fn toggle_at(anchor: &BarAnchor) {
     let dpi = anchor.dpi.max(96);
     shared.request_quick_thumbs(items.iter().map(|i| (i.path.clone(), i.modified_epoch)).collect(), dpi as f32 / 96.0);
     // Every capture is seen once the popover shows them.
-    crate::app::with_app(|a| a.bar.shots_unseen = 0);
-    crate::app::invalidate(crate::app::windows().bar);
+    crate::app::with_app(|a| a.bar.shared.shots_unseen = 0);
+    crate::app::invalidate_bars();
     let animate = crate::app::animations();
     with_state(|s| {
         s.items = items;

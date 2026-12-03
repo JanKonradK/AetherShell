@@ -6,6 +6,7 @@
 //! - Arrow keys walk pins then recents as one index space ([`step_grid`]).
 
 use aether_launcher::AppsCatalog;
+use aether_ui::motion::{preset, Motion, PressFeedback};
 use aether_types::{AppRef, Config, LauncherAction};
 
 use super::{action_glyph, hover_fill, icon_slot, IdleKey, LaunchHit, LauncherView, Rect, M, WIDTH};
@@ -30,6 +31,53 @@ const RECENT_Y: f32 = 392.0;
 const RECENT_H: f32 = 54.0;
 /// Pointer travel (DIPs) before a press on a pin becomes a drag.
 pub const DRAG_SLOP: f32 = 4.0;
+/// Hover lift of a pin tile (DIP, translate only).
+pub const HOVER_LIFT: f32 = 2.0;
+
+/// Hover lift and press feedback of the pin tiles, keyed by pin index. Fills and icons lift and
+/// press; titles only lift (text never scales).
+#[derive(Debug, Clone, Default)]
+pub struct TileFx {
+    hovered: Option<usize>,
+    lift: Motion<usize>,
+    pub press: PressFeedback<usize>,
+}
+
+impl TileFx {
+    /// Pointer moved onto pin `idx` (`None` = off every pin); `true` when the target changed.
+    pub fn hover(&mut self, idx: Option<usize>) -> bool {
+        if idx == self.hovered {
+            return false;
+        }
+        if let Some(old) = self.hovered {
+            self.lift.to(old, 0.0, preset::HOVER);
+        }
+        if let Some(new) = idx {
+            self.lift.to_from(new, 0.0, 1.0, preset::HOVER);
+        }
+        self.hovered = idx;
+        true
+    }
+
+    pub fn set_animate(&mut self, on: bool) {
+        self.lift.enabled = on;
+        self.press.set_animate(on);
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        let lift = self.lift.step(dt);
+        self.press.step(dt) | lift
+    }
+
+    pub fn is_moving(&self) -> bool {
+        !self.lift.is_idle() || self.press.is_moving()
+    }
+
+    /// Upward lift of pin `idx` in DIPs (`0..=HOVER_LIFT`).
+    pub fn lift(&self, idx: usize) -> f32 {
+        HOVER_LIFT * self.lift.get(idx).clamp(0.0, 1.0)
+    }
+}
 
 /// One pin of the grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,9 +263,16 @@ pub(super) fn draw(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) {
             let fill = hover_fill(&pal);
             c.fill(r, v.tokens.corner_radius.min(0.4 * r.w.min(r.h)), fill);
         }
+        let (lift, scale) = match v.tiles.filter(|_| !dragged && v.drag.is_none()) {
+            Some(fx) => (fx.lift(idx), fx.press.scale(idx)),
+            None => (0.0, 1.0),
+        };
         let icon_r = Rect::new((r.x + (r.w - PIN_ICON) * 0.5).round(), r.y + 8.0, PIN_ICON, PIN_ICON);
-        icon_slot(c, icon_r, v.icons, tile.icon.as_deref(), action_glyph(&tile.action));
-        c.text(Rect::new(r.x + 4.0, r.y + 52.0, r.w - 8.0, 20.0), &*tile.title, Font::Small, pal.text, Align::Center);
+        // Hover lifts the icon 2 DIP; a press sinks it. The title only follows the lift.
+        c.with_transform(icon_r, scale, (0.0, -lift), |c| {
+            icon_slot(c, icon_r, v.icons, tile.icon.as_deref(), action_glyph(&tile.action));
+        });
+        c.text(Rect::new(r.x + 4.0, r.y + 52.0 - lift, r.w - 8.0, 20.0), &*tile.title, Font::Small, pal.text, Align::Center);
         c.hit(r, LaunchHit::Pin(idx));
     }
 
@@ -322,6 +377,25 @@ mod tests {
         assert_eq!(slot_at((r.x + 5.0, r.y + 5.0), 5), 1);
         assert_eq!(slot_at((-50.0, -50.0), 12), 0);
         assert_eq!(slot_at((0.0, 0.0), 0), 0);
+    }
+
+    #[test]
+    fn tile_fx_lifts_two_dip_and_settles() {
+        let mut fx = TileFx::default();
+        assert!(fx.hover(Some(3)) && !fx.hover(Some(3)), "repeats never restart motion");
+        fx.press.press(3);
+        let mut n = 0;
+        while fx.step(1.0 / 60.0) {
+            n += 1;
+            assert!(n < 120);
+        }
+        assert!((fx.lift(3) - HOVER_LIFT).abs() < 1e-3 && fx.lift(4) == 0.0);
+        assert!(fx.press.scale(3) < 1.0 && fx.press.scale(3) >= aether_ui::motion::PRESS_MIN_SCALE);
+        fx.press.release_all();
+        fx.hover(None);
+        while fx.step(1.0 / 60.0) {}
+        assert_eq!(fx.lift(3), 0.0);
+        assert!(!fx.is_moving() && fx.press.is_empty());
     }
 
     #[test]

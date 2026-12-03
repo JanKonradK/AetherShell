@@ -19,6 +19,11 @@ pub const BADGE_H: f32 = 16.0;
 pub const BADGE_R: f32 = 6.0;
 /// Scale lost at a full press.
 pub const PRESS_SQUISH: f32 = 0.08;
+/// Hover magnification: scale of the hovered tile's fill and icon, and of its ±1 neighbours
+/// (cosine falloff). Both stay inside the slot padding and the inner headroom, so neighbours never
+/// spread and the layout never animates; text is never scaled.
+pub const MAG_PEAK: f32 = 1.15;
+pub const MAG_NEIGHBOR: f32 = 1.06;
 /// Opacity of a tile being dragged, and of a pinned tile pulled out far enough to be removed.
 pub const DRAG_ALPHA: f32 = 0.92;
 pub const REMOVE_ALPHA: f32 = 0.5;
@@ -26,6 +31,39 @@ pub const REMOVE_ALPHA: f32 = 0.5;
 pub const GLYPH_APPS: &str = "\u{E71D}";
 pub const GLYPH_TRASH: &str = "\u{E74D}";
 pub const GLYPH_MORE: &str = "\u{E712}";
+
+/// Cosine falloff of the hover magnification at `d` slots from the hovered tile: `1` at the tile,
+/// `(MAG_NEIGHBOR - 1) / (MAG_PEAK - 1)` at ±1, `0` from ±2 on.
+pub fn mag_falloff(d: usize) -> f32 {
+    match d {
+        0 => 1.0,
+        1 => {
+            // 0.5 · (1 + cos(π·d / R)) with R chosen so the ±1 neighbour lands on MAG_NEIGHBOR.
+            let k = (MAG_NEIGHBOR - 1.0) / (MAG_PEAK - 1.0);
+            let r = std::f32::consts::PI / (2.0 * k - 1.0).acos();
+            0.5 * (1.0 + (std::f32::consts::PI / r).cos())
+        }
+        _ => 0.0,
+    }
+}
+
+/// Magnification of tile `i` from every tile's hover amount (`0..=1`, spring driven): the
+/// strongest contribution wins, so a glide between tiles never sums past [`MAG_PEAK`].
+pub fn magnification(hover: &[f32], i: usize) -> f32 {
+    let lo = i.saturating_sub(1);
+    let hi = (i + 1).min(hover.len().saturating_sub(1));
+    let mut m: f32 = 0.0;
+    for (j, h) in hover.iter().enumerate().take(hi + 1).skip(lo) {
+        m = m.max(h.clamp(0.0, 1.0) * mag_falloff(i.abs_diff(j)));
+    }
+    1.0 + (MAG_PEAK - 1.0) * m
+}
+
+/// Where a `with_transform(rect, scale, off)` puts `r` (scale about `rect`'s centre, then shift).
+pub fn transformed(rect: Rect, r: Rect, scale: f32, (dx, dy): (f32, f32)) -> Rect {
+    let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    Rect::new(cx + (r.x - cx) * scale + dx, cy + (r.y - cy) * scale + dy, r.w * scale, r.h * scale)
+}
 
 /// What a tile shows inside its icon rect.
 #[derive(Debug, Clone)]
@@ -63,7 +101,10 @@ pub struct TileView {
     /// Resting slot start (hit region).
     pub rest: f32,
     pub lift: f32,
+    /// Press squish (`<= 1`).
     pub scale: f32,
+    /// Hover magnification (`1..=MAG_PEAK`) of the fill and icon only.
+    pub magnify: f32,
     pub alpha: f32,
     pub art: TileArt,
     /// Dark icon on a dark theme: a subtle `pill_bg` squircle behind it.
@@ -80,7 +121,7 @@ impl TileView {
     pub fn sig(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.key.hash(&mut h);
-        for v in [self.main, self.lift, self.scale, self.alpha] {
+        for v in [self.main, self.lift, self.scale, self.magnify, self.alpha] {
             ((v * 64.0).round() as i32).hash(&mut h);
         }
         self.art.sig(&mut h);
@@ -100,7 +141,7 @@ impl TileView {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LabelView {
     pub rect: Rect,
-    pub text: String,
+    pub text: std::sync::Arc<str>,
     pub alpha: f32,
 }
 
@@ -150,7 +191,7 @@ pub fn build(
         c.with_opacity(l.alpha, |c| {
             c.fill(l.rect, LABEL_R, tokens.surface_hi);
             c.stroke(l.rect, LABEL_R, pal.border, 1.0);
-            c.text(l.rect, l.text.as_str(), FontRole::Body, pal.text, Align::Center);
+            c.text(l.rect, l.text.clone(), FontRole::Body, pal.text, Align::Center);
         });
     }
     // Hit slots at rest geometry (motion never moves a click target).
@@ -167,17 +208,24 @@ fn draw_tile(c: &mut Canvas<TileKey>, tokens: &DesignTokens, g: &DockGeom, t: &T
     if t.selected {
         c.fill(ir.inset(-4.0, -4.0), icon_r + 4.0, pal.pill_hover);
     }
+    let scale = (t.scale * t.magnify).clamp(0.5, MAG_PEAK);
+    let off = g.inward(t.lift);
     c.with_opacity(t.alpha, |c| {
-        c.with_transform(ir, t.scale, g.inward(t.lift), |c| {
+        c.with_transform(ir, scale, off, |c| {
             if t.plate {
                 c.fill(ir, icon_r, pal.pill_bg);
             }
             draw_art(c, tokens, &t.art, ir, icon_r);
-            if let Some((b, text)) = badge_rect(ir, t.badge) {
-                c.fill(b, BADGE_R, pal.accent);
-                c.text(b, text, FontRole::Small, pal.panel_bg, Align::Center);
-            }
         });
+        // Text never scales: the monogram letter and the badge follow the moved rect at 1:1.
+        let moved = transformed(ir, ir, scale, off);
+        if let TileArt::Monogram { initial, color } = &t.art {
+            c.text(moved, initial.to_string(), FontRole::Title, *color, Align::Center);
+        }
+        if let Some((b, text)) = badge_rect(moved, t.badge) {
+            c.fill(b, BADGE_R, pal.accent);
+            c.text(b, text, FontRole::Small, pal.panel_bg, Align::Center);
+        }
     });
     if let Some((w, color)) = t.indicator.filter(|(w, _)| *w > 0.5) {
         c.fill(g.indicator_rect(t.main + g.slot() * 0.5, w), IND_R, color);
@@ -189,10 +237,8 @@ fn draw_art(c: &mut Canvas<TileKey>, tokens: &DesignTokens, art: &TileArt, ir: R
     match art {
         TileArt::Icon(ic) => c.bitmap(ir, ic.id, ic.width, ic.height, ic.bgra.clone()),
         TileArt::Placeholder => c.fill(ir, icon_r, pal.pill_bg),
-        TileArt::Monogram { initial, color } => {
-            c.fill(ir, icon_r, ThemePalette::with_alpha(*color, 0x38));
-            c.text(ir, initial.to_string(), FontRole::Title, *color, Align::Center);
-        }
+        // The letter is drawn unscaled by `draw_tile`.
+        TileArt::Monogram { color, .. } => c.fill(ir, icon_r, ThemePalette::with_alpha(*color, 0x38)),
         TileArt::Glyph { glyph, ink } => {
             c.fill(ir, icon_r, pal.pill_bg);
             c.text(ir, *glyph, FontRole::Icon, *ink, Align::Center);
@@ -313,6 +359,7 @@ mod tests {
                 rest: *m,
                 lift: if i == 1 { LIFT } else { 0.0 },
                 scale: 1.0 - PRESS_SQUISH * f32::from(u8::from(i == 2)),
+                magnify: if i == 1 { MAG_PEAK } else { 1.0 },
                 alpha: if i == 2 { DRAG_ALPHA } else { 1.0 },
                 art,
                 plate: i == 1,
@@ -393,6 +440,7 @@ mod tests {
             rest: 10.0,
             lift: 0.0,
             scale: 1.0,
+            magnify: 1.0,
             alpha: 1.0,
             art: TileArt::Placeholder,
             plate: false,
@@ -405,6 +453,83 @@ mod tests {
         assert_eq!(base.sig(), TileView { rest: 99.0, ..base.clone() }.sig(), "hit geometry is not a visual change");
         let b = lifted.bounds(&g);
         assert!(b.contains((g.icon_rect(10.0, 2.0).x + 1.0, g.icon_rect(10.0, 2.0).y + 1.0)));
+    }
+
+    #[test]
+    fn magnification_is_capped_and_falls_off_by_cosine() {
+        assert!((magnification(&[0.0, 1.0, 0.0], 1) - MAG_PEAK).abs() < 1e-5);
+        assert!((magnification(&[0.0, 1.0, 0.0], 0) - MAG_NEIGHBOR).abs() < 1e-4);
+        assert!((magnification(&[0.0, 1.0, 0.0], 2) - MAG_NEIGHBOR).abs() < 1e-4);
+        assert_eq!(magnification(&[1.0, 0.0, 0.0, 0.0], 3), 1.0, "±2 and beyond never scale");
+        // A glide between two tiles never sums past the peak.
+        for h in [0.0, 0.3, 0.5, 0.7, 1.0] {
+            let hover = [h, 1.0 - h];
+            for i in 0..2 {
+                assert!(magnification(&hover, i) <= MAG_PEAK + 1e-6);
+            }
+        }
+        assert!(magnification(&[], 0) == 1.0);
+    }
+
+    #[test]
+    fn magnified_tiles_never_spread_neighbours_or_scale_text() {
+        for pos in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
+            for icon in crate::dock::layout::ICON_SIZES {
+                let tiles: Vec<Tile> = (0..5).map(|i| Tile { key: TileKey::App(i), section: Section::Running, group: Some(i as usize) }).collect();
+                let screen = Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 96, seam: false };
+                let g = compute(&tiles, screen, pos, icon, 0);
+                let hover = [0.0, 0.0, 1.0, 0.0, 0.0];
+                let views: Vec<TileView> = g
+                    .tiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (t, m))| TileView {
+                        key: t.key,
+                        main: *m,
+                        rest: *m,
+                        lift: if i == 2 { LIFT } else { 0.0 },
+                        scale: 1.0,
+                        magnify: magnification(&hover, i),
+                        alpha: 1.0,
+                        art: TileArt::Monogram { initial: 'M', color: 3 },
+                        plate: false,
+                        indicator: Some((IND_ACTIVE, 5)),
+                        badge: 0,
+                        selected: false,
+                    })
+                    .collect();
+                let tokens = DesignTokens::from_config(&aether_types::Config::default());
+                let c = build(&tokens, &g, &views, None, None, &[]);
+                // Layout is untouched: hit slots sit at rest.
+                for (i, (_, m)) in g.tiles.iter().enumerate() {
+                    assert_eq!(c.hits[i].0, g.slot_rect(*m));
+                }
+                // Scaled icons stay inside their own slot (no overlap) and inside the canvas.
+                let rects: Vec<Rect> = views.iter().map(|v| transformed(g.icon_rect(v.main, 0.0), g.icon_rect(v.main, 0.0), v.magnify, g.inward(v.lift))).collect();
+                for w in rects.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    let apart = if crate::dock::layout::is_vertical(pos) { a.bottom() <= b.y } else { a.right() <= b.x };
+                    assert!(apart, "{pos:?} {icon}: {a:?} overlaps {b:?}");
+                }
+                for (v, r) in views.iter().zip(&rects) {
+                    assert!(v.bounds(&g).contains((r.x + 0.01, r.y + 0.01)) && v.bounds(&g).contains((r.right() - 0.01, r.bottom() - 0.01)), "{pos:?}: {r:?}");
+                    assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= g.canvas.0 && r.bottom() <= g.canvas.1);
+                }
+                // Every text command sits outside a transform.
+                let mut depth = 0;
+                for cmd in &c.cmds {
+                    match cmd {
+                        Cmd::PushTransform { scale, .. } => {
+                            assert!(*scale <= MAG_PEAK + 1e-6);
+                            depth += 1;
+                        }
+                        Cmd::PopTransform => depth -= 1,
+                        Cmd::Text { .. } => assert_eq!(depth, 0, "text inside a scale transform"),
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     #[test]

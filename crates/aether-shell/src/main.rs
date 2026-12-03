@@ -8,6 +8,7 @@ mod autohide;
 mod background_apps;
 mod bar_ui;
 mod clipboard_watch;
+mod cmd_dirty;
 mod control_center;
 mod d2d;
 mod deelevate;

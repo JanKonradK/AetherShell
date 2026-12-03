@@ -31,10 +31,10 @@ use aether_types::{
     LauncherCategory, LauncherItem, LauncherMode, PowerAction, SurfaceStyle, ThemePalette,
 };
 use aether_ui::icons::{CachedIcon, IconSource, IconStore};
-use aether_ui::motion::{FadeThrough, SelectionPill, SmoothScroll, SurfaceReveal};
+use aether_ui::motion::{FadeThrough, FlingTracker, SelectionPill, SmoothScroll, SurfaceReveal};
 use aether_ui::overlay::menu::{ContextMenuHost, MenuEntry, MenuOutcome, MenuState};
 use aether_ui::pacer::{self, FrameToken, RateCap, WM_AETHER_FRAME};
-use aether_ui::present::LayeredSurface;
+use aether_ui::present::{LayeredSurface, Presented};
 use aether_ui::scene::{BitmapData, Cmd as UiCmd, Rect as UiRect};
 use aether_ui::shadow::ShadowHost;
 use windows::core::{w, HSTRING};
@@ -108,6 +108,9 @@ const TIMER_CARET: usize = 101;
 const CARET_BLINK_MS: u32 = 530;
 /// Retries a dismiss that could not be decided yet.
 const TIMER_DISMISS: usize = 102;
+/// One-shot: a precision-touchpad gesture ended (no delta for [`FLING_IDLE_MS`]) → fling.
+const TIMER_FLING: usize = 103;
+const FLING_IDLE_MS: u32 = 60;
 const DISMISS_RETRY_MS: u32 = 50;
 /// Null-foreground retries (2 s) before the launcher is treated as blurred.
 const DISMISS_TRIES: u8 = 40;
@@ -151,6 +154,8 @@ pub enum LaunchHit {
     FooterWindows,
     FooterAether,
     FooterPower,
+    /// "Desktop: Companion ›": Settings ▸ Quick setup.
+    FooterDesktop,
 }
 
 /// Tabs of the Apps mode.
@@ -189,6 +194,8 @@ pub fn view_of(mode: LauncherMode, tab: AppsTab, query: &str, clip_mode: bool) -
         return View::Results;
     }
     match (mode, tab) {
+        // The window picker lists every window before anything is typed.
+        (LauncherMode::Windows, _) => View::Results,
         (LauncherMode::Spotlight, _) => View::Deck,
         (LauncherMode::Apps, AppsTab::Pinned) => View::Pinned,
         (LauncherMode::Apps, AppsTab::AllApps) => View::AllApps,
@@ -254,10 +261,19 @@ pub struct Launcher {
     pub hits: Vec<(Rect, LaunchHit)>,
     pub generation: u64,
     pub mode: LauncherMode,
+    /// Win+W rows, snapshotted when the picker opens.
+    pub picker: Vec<PickerWindow>,
     pub tab: AppsTab,
     pub reveal: SurfaceReveal,
     pill: SelectionPill,
     scroll: SmoothScroll,
+    /// Precision-touchpad deltas of the current gesture (fling on release) and the last one's time.
+    fling: FlingTracker,
+    wheel_at: Option<Instant>,
+    /// Raised `Pinned · All apps` segment, gliding between tabs.
+    seg_pill: SelectionPill,
+    /// Pin tiles: hover lift and press feedback.
+    tile_fx: apps::TileFx,
     /// Keyboard moved the selection: scroll it into view on the next paint.
     follow: bool,
     fade: FadeThrough,
@@ -302,6 +318,47 @@ pub struct Launcher {
     live: LiveControl,
     /// Action `live` was read for.
     live_for: Option<LauncherAction>,
+    /// Display-list diff of the last presented frame: caret blinks, pill glides and hover changes
+    /// re-render and commit only their rect.
+    diff: crate::cmd_dirty::CmdDirty,
+    /// What the last [`LayeredSurface::present`] committed (tests and diagnostics).
+    last_present: Option<Presented>,
+    /// Start Deck entries and Pinned grid, rebuilt only when their inputs change.
+    body_cache: BodyCache,
+    /// Bumped whenever `home` or `catalog` is replaced.
+    inputs_gen: u64,
+}
+
+/// Body inputs derived from the config, the blank-query results and the app catalog. Paints reuse
+/// them until one of those changes (or the minute turns, for the "12 min ago" labels).
+#[derive(Default)]
+struct BodyCache {
+    idle_key: Option<(usize, u64)>,
+    idle: std::sync::Arc<[IdleEntry]>,
+    grid_key: Option<(usize, u64, u64)>,
+    grid: std::sync::Arc<(Vec<PinTile>, Vec<RecentTile>)>,
+}
+
+impl Launcher {
+    /// Start Deck entries, cached on (config, `home`).
+    fn idle_cached(&mut self, cfg: &std::sync::Arc<Config>) -> std::sync::Arc<[IdleEntry]> {
+        let key = (std::sync::Arc::as_ptr(cfg) as usize, self.inputs_gen);
+        if self.body_cache.idle_key != Some(key) {
+            self.body_cache.idle = idle_entries(cfg, &self.home).into();
+            self.body_cache.idle_key = Some(key);
+        }
+        self.body_cache.idle.clone()
+    }
+
+    /// Pinned grid, cached on (config, catalog, minute).
+    fn grid_cached(&mut self, cfg: &std::sync::Arc<Config>) -> std::sync::Arc<(Vec<PinTile>, Vec<RecentTile>)> {
+        let key = (std::sync::Arc::as_ptr(cfg) as usize, self.inputs_gen, unix_now() / 60);
+        if self.body_cache.grid_key != Some(key) {
+            self.body_cache.grid = std::sync::Arc::new(self.grid(cfg));
+            self.body_cache.grid_key = Some(key);
+        }
+        self.body_cache.grid.clone()
+    }
 }
 
 impl Launcher {
@@ -330,12 +387,32 @@ impl Launcher {
         self.pill.set_animate(on);
         self.scroll.set_animate(on);
         self.fade.set_animate(on);
+        self.seg_pill.set_animate(on);
+        self.tile_fx.set_animate(on);
+    }
+
+    /// Steps every body spring; `true` while one moves.
+    fn step_body(&mut self, dt: f32) -> bool {
+        [self.pill.step(dt), self.scroll.step(dt), self.fade.step(dt), self.seg_pill.step(dt), self.tile_fx.step(dt)].contains(&true)
     }
 
     /// Takes over search results, grouped by section. A `patch` completes the current list (an
     /// async answer arrived), so the selection stays where the user left it.
     fn apply_results(&mut self, items: Vec<LauncherItem>, answer: Option<LauncherAnswer>, patch: bool) {
         let items = spotlight::grouped(items, answer.is_some());
+        // A new result set replacing a shown one: the old list fades out while the new one rises
+        // in (`ContentSwap` timing; nothing scales). Patches and repeats never restart it.
+        let swap = !patch
+            && self.visible
+            && self.view() == View::Results
+            && !self.items.is_empty()
+            && !self.fade.is_moving()
+            && !self.last_body.is_empty()
+            && self.items != items;
+        if swap {
+            self.fade_old = std::mem::take(&mut self.last_body);
+            self.fade.start();
+        }
         self.answer = answer.filter(|_| !items.is_empty());
         self.items = items;
         self.fresh = true;
@@ -372,6 +449,7 @@ impl Launcher {
                 if self.items.is_empty() && self.fresh {
                     let query = self.input.text();
                     return web_fallback(query, self.clip_mode)
+                        .filter(|_| self.mode != LauncherMode::Windows)
                         .map(|action| plain_item("Search the web", LauncherCategory::Quicklink, action));
                 }
                 self.items.get(self.selected).cloned()
@@ -503,6 +581,12 @@ pub struct LauncherView<'a> {
     /// One device pixel in DIPs.
     pub hair: f32,
     pub fade: Option<FadeView<'a>>,
+    /// Pin tile motion (hover lift, press); `None` draws them at rest.
+    pub tiles: Option<&'a apps::TileFx>,
+    /// Raised segment rect while it glides; `None` = at the active tab.
+    pub segment: Option<Rect>,
+    /// Every OS replacement is off: the footer offers "Desktop: Companion ›".
+    pub companion: bool,
 }
 
 impl LauncherView<'_> {
@@ -568,6 +652,7 @@ pub fn shell_owned(action: &LauncherAction) -> bool {
             | LauncherAction::LensColorPick
             | LauncherAction::OpenSettings
             | LauncherAction::ToggleDock
+            | LauncherAction::FocusWindow(_)
     )
 }
 
@@ -594,6 +679,7 @@ pub fn display_subtitle(item: &LauncherItem) -> String {
 fn primary_verb(action: &LauncherAction) -> &'static str {
     use LauncherAction as A;
     match action {
+        A::FocusWindow(_) => "Switch to",
         A::CopyText(_) | A::CopyMediaFile(_) => "Copy",
         A::ConvertMedia { .. } => "Convert",
         A::KillProcess(_) => "End process",
@@ -808,6 +894,7 @@ fn draw_search_bar(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) -> Rect {
         let placeholder = match v.mode {
             LauncherMode::Apps => "Search apps",
             LauncherMode::Spotlight => "Search apps, files, commands…",
+            LauncherMode::Windows => "Search open windows",
         };
         c.text(text_rect, placeholder, Font::Input, pal.muted, Align::Left);
     } else {
@@ -837,14 +924,14 @@ fn draw_search_bar(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) -> Rect {
 fn draw_segments(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) {
     let pal = c.pal;
     c.fill(SEGMENTS, clamp_radius(v.tokens.pill_radius.max(8.0), SEGMENTS), pal.pill_bg);
+    // The raised segment glides between tabs (`SelectionPill`) instead of jumping.
+    let raised_at = v.segment.unwrap_or_else(|| segment_rect(v.tab).inset(3.0, 3.0));
+    c.fill(raised_at, clamp_radius(6.0, raised_at), c.hi | 0xFF);
     for tab in AppsTab::ALL {
         let r = segment_rect(tab);
         let on = v.tab == tab;
         let inner = r.inset(3.0, 3.0);
-        if on {
-            let raised = c.hi | 0xFF;
-            c.fill(inner, clamp_radius(6.0, inner), raised);
-        } else if c.hovered(&r) {
+        if !on && c.hovered(&r) && raised_at.intersect(&inner).is_none() {
             c.fill(inner, clamp_radius(6.0, inner), pal.pill_hover);
         }
         c.text(r, tab.label(), Font::Small, if on { pal.text } else { pal.muted }, Align::Center);
@@ -857,8 +944,13 @@ fn draw_no_results(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) {
         return;
     }
     let pal = c.pal;
-    c.text(Rect::new(M, 228.0, WIDTH - 2.0 * M, 24.0), "No results", Font::Ui, pal.text, Align::Center);
-    if web_fallback(v.query, v.clip_mode).is_some() {
+    let text = match (v.mode, v.query.trim().is_empty()) {
+        (LauncherMode::Windows, true) => "No open windows",
+        (LauncherMode::Windows, false) => "No matching windows",
+        _ => "No results",
+    };
+    c.text(Rect::new(M, 228.0, WIDTH - 2.0 * M, 24.0), text, Font::Ui, pal.text, Align::Center);
+    if v.mode != LauncherMode::Windows && web_fallback(v.query, v.clip_mode).is_some() {
         let r = Rect::new(M + 120.0, 256.0, WIDTH - 2.0 * M - 240.0, 32.0);
         if c.hovered(&r) {
             let fill = hover_fill(&pal);
@@ -1580,10 +1672,77 @@ pub fn toggle() {
     toggle_mode(LauncherMode::Spotlight);
 }
 
-/// v5.1 seam (Win+W): the open-windows picker sharing the dock MRU.
-#[allow(dead_code)] // TODO(seam): W2C picker; W2A dispatches `ShellChord::WindowPicker`.
+/// One row of the Win+W picker, snapshotted when the picker opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerWindow {
+    pub hwnd: isize,
+    pub title: String,
+    /// App name (exe stem), never a path.
+    pub app: String,
+}
+
+/// Win+W: every top-level app window, most recently used first (the Dock's MRU), focused with
+/// Enter or a click. No `VK_TAB` anywhere: the chord router posts `ShellChord::WindowPicker`.
 pub fn open_windows_picker() {
-    open_mode(LauncherMode::Spotlight);
+    let windows = snapshot_windows();
+    with_app(|a| a.launcher.picker = windows);
+    if with_app(|a| a.launcher.visible && a.launcher.mode == LauncherMode::Windows) == Some(true) {
+        // Same chord while showing: a fresh list, kept open.
+        run_search();
+        paint();
+        claim_focus(app::windows().launcher);
+        return;
+    }
+    open_mode(LauncherMode::Windows);
+}
+
+fn snapshot_windows() -> Vec<PickerWindow> {
+    let mut wins = aether_system::windows_ctl::top_level_windows();
+    crate::dock::window::sort_by_mru(&mut wins);
+    wins.into_iter()
+        .filter(|w| !w.title.trim().is_empty())
+        .map(|w| PickerWindow { hwnd: w.hwnd, app: crate::dock::window::app_name_of(w.pid), title: w.title })
+        .collect()
+}
+
+/// Picker rows matching `query` (case-insensitive, title or app name), in MRU order.
+pub fn window_items(windows: &[PickerWindow], query: &str) -> Vec<LauncherItem> {
+    let q = query.trim().to_lowercase();
+    windows
+        .iter()
+        .filter(|w| q.is_empty() || w.title.to_lowercase().contains(&q) || w.app.to_lowercase().contains(&q))
+        .enumerate()
+        .map(|(i, w)| LauncherItem {
+            title: w.title.trim().to_string(),
+            subtitle: w.app.clone(),
+            category: LauncherCategory::WindowAction,
+            score: 10_000 - i.min(10_000) as i32,
+            action: LauncherAction::FocusWindow(w.hwnd),
+        })
+        .collect()
+}
+
+/// Brings the picked window forward: it becomes the window the launcher yields focus to.
+fn focus_window(raw: isize) {
+    let target = HWND(raw as *mut _);
+    // SAFETY: liveness / show-state queries of a user window; restoring while we still hold the
+    // foreground (a minimized window must come back before it can take the focus).
+    let alive = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, SW_RESTORE};
+        let alive = IsWindow(Some(target)).as_bool();
+        if alive && IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        alive
+    };
+    if !alive {
+        // Closed since the picker opened: refresh the list instead.
+        open_windows_picker();
+        return;
+    }
+    with_app(|a| a.launcher.previous = target);
+    hide();
+    crate::dock::window::activate_window(raw);
 }
 
 fn take_focus(hwnd: HWND) {
@@ -1623,11 +1782,10 @@ fn claim_focus(hwnd: HWND) -> bool {
     foreground()
 }
 
+/// Caret blink on the pausable timer registry: it stops while the session is locked or every
+/// display is off, and each blink commits only the caret's dirty rect.
 fn start_caret(hwnd: HWND) {
-    // SAFETY: own window; re-arming replaces the pending timer.
-    unsafe {
-        let _ = SetTimer(Some(hwnd), TIMER_CARET, CARET_BLINK_MS, None);
-    }
+    crate::frame::arm_timer(hwnd, TIMER_CARET, CARET_BLINK_MS, None);
 }
 
 /// Starts paced frames for `hwnd` (no-op while subscribed).
@@ -1662,6 +1820,7 @@ fn refresh_catalog() {
             l.az_layout = all_apps::layout(&catalog.apps);
             l.az_sel = l.az_sel.min(catalog.apps.len().saturating_sub(1));
             l.catalog = Some(catalog);
+            l.inputs_gen += 1;
         });
     }
 }
@@ -1729,6 +1888,10 @@ fn show_mode(mode: LauncherMode, prefix: &str) {
         l.confirm = None;
         l.live_for = None;
         l.fade_old.clear();
+        l.seg_pill.clear();
+        l.tile_fx = apps::TileFx::default();
+        l.set_animate(animate);
+        l.fling.reset();
         l.note_edit();
         l.reveal.show();
         if animate {
@@ -1874,6 +2037,7 @@ fn conceal(hwnd: HWND) {
         l.reveal.snap(false);
         l.shadow.hide();
         l.layered.reset();
+        l.diff.invalidate();
     });
 }
 
@@ -1924,6 +2088,21 @@ fn on_dismiss(hwnd: HWND) {
 }
 
 pub fn run_search() {
+    // The window picker filters its snapshot locally: no engine round trip, no stale results.
+    let picked = with_app(|a| {
+        let l = &mut a.launcher;
+        if l.mode != LauncherMode::Windows {
+            return false;
+        }
+        l.blank = false;
+        l.generation = u64::MAX;
+        let items = window_items(&l.picker, l.input.text());
+        l.apply_results(items, None, false);
+        true
+    });
+    if picked == Some(true) {
+        return;
+    }
     let query = with_app(|a| {
         let l = &mut a.launcher;
         l.blank = is_idle(l.input.text(), l.clip_mode);
@@ -1975,6 +2154,7 @@ pub fn search_ready() {
         if let Some(items) = res.items {
             if l.blank {
                 l.home = items.clone();
+                l.inputs_gen += 1;
             }
             l.apply_results(items, res.answer, res.patch);
         }
@@ -1991,7 +2171,7 @@ fn open_menu(model: MenuModel, anchor: (f32, f32), keyboard: bool) {
         return;
     }
     let hwnd = app::windows().launcher;
-    let tokens = DesignTokens::from_config(&app::config());
+    let tokens = app::tokens();
     with_app(|a| {
         let l = &mut a.launcher;
         let work = l.monitor.work;
@@ -2070,7 +2250,7 @@ fn reset_position() {
         let _ = state.save();
     }
     let hwnd = app::windows().launcher;
-    let tokens = DesignTokens::from_config(&app::config());
+    let tokens = app::tokens();
     with_app(|a| {
         let l = &mut a.launcher;
         l.saved_pos = None;
@@ -2114,7 +2294,7 @@ fn cursor_pos() -> POINT {
 
 /// Follows the pointer while a window move is armed; `true` when the gesture is a move.
 fn drag_window(hwnd: HWND) -> bool {
-    let tokens = DesignTokens::from_config(&app::config());
+    let tokens = app::tokens();
     let cursor = cursor_pos();
     let moved = with_app(|a| {
         let l = &mut a.launcher;
@@ -2187,7 +2367,7 @@ fn end_drag() -> bool {
 /// Pumps the launcher's context menu and runs the chosen command with nothing borrowed.
 pub fn pump_menu() {
     let hwnd = app::windows().launcher;
-    let tokens = DesignTokens::from_config(&app::config());
+    let tokens = app::tokens();
     let pumped = with_app(|a| {
         let l = &mut a.launcher;
         let cmd = match l.menu.pump(a.gfx.ui(), &tokens) {
@@ -2480,9 +2660,10 @@ pub fn paint() {
         return;
     }
     let cfg = app::config();
-    let tokens = DesignTokens::from_config(&cfg);
+    let tokens = app::tokens();
     refresh_live();
     let user = footer::user_name();
+    let companion = aether_types::OsSurfaceState::from_config(&cfg).all_off();
     with_app(|a| {
         let l = &mut a.launcher;
         if !l.visible && l.reveal.is_hidden() {
@@ -2501,19 +2682,22 @@ pub fn paint() {
         }
         let (idle, glance) = if view_kind == View::Deck {
             let sh = app::shared();
-            let (sched, ai) = (sh.schedule.lock().clone(), sh.ai.lock().clone());
             let now = chrono::Utc::now().timestamp();
-            (idle_entries(&cfg, &l.home), start_deck::glance(&sched, &ai, now))
+            // One lock at a time (never both held).
+            let (sched, ai) = (sh.schedule.lock().clone(), sh.ai.lock().clone());
+            let glance = start_deck::glance(&sched, &ai, now);
+            (l.idle_cached(&cfg), glance)
         } else {
-            (Vec::new(), None)
+            (std::sync::Arc::from(Vec::new()), None)
         };
-        let (pins, recents) = if view_kind == View::Pinned { l.grid(&cfg) } else { (Vec::new(), Vec::new()) };
+        let grid = if view_kind == View::Pinned { l.grid_cached(&cfg) } else { std::sync::Arc::default() };
+        let (pins, recents) = (&grid.0[..], &grid.1[..]);
         l.idle_selected = l.idle_selected.min(idle.len().saturating_sub(1));
         l.grid_sel = l.grid_sel.min((pins.len() + recents.len()).saturating_sub(1));
 
         let scale = l.monitor.scale();
         let mut icons = IconMap::new();
-        for (path, dip) in wanted_icons(l, view_kind, &idle, &pins, &recents) {
+        for (path, dip) in wanted_icons(l, view_kind, &idle, pins, recents) {
             if let Some(icon) = request_icon(&mut l.icons, &path, (dip * scale).round() as u32) {
                 icons.insert(path, icon_bitmap(&icon));
             }
@@ -2560,8 +2744,8 @@ pub fn paint() {
             pill: None,
             idle: &idle,
             idle_selected: l.idle_selected,
-            pins: &pins,
-            recents: &recents,
+            pins,
+            recents,
             grid_sel: l.grid_sel,
             drag: l.pin_drag,
             az,
@@ -2571,7 +2755,7 @@ pub fn paint() {
             locked: l.policy.0.locked,
             confirm: l.confirm.as_ref(),
             toast: l.toast.as_ref().and_then(|t| t.live().then_some((t.text.as_str(), t.ok))),
-            user: &user,
+            user,
             measure: &measure,
             measure_prefix: &measure_prefix,
             tokens: &tokens,
@@ -2584,7 +2768,18 @@ pub fn paint() {
                 in_alpha: fade.in_alpha(),
                 in_offset: fade.in_offset(),
             }),
+            tiles: Some(&l.tile_fx),
+            segment: None,
+            companion,
         };
+        let mut seg_pill = l.seg_pill;
+        if matches!(view_kind, View::Pinned | View::AllApps) {
+            let r = segment_rect(l.tab).inset(3.0, 3.0);
+            seg_pill.to(UiRect::new(r.x, r.y, r.w, r.h));
+            view.segment = seg_pill.rect().map(|r| Rect::new(r.x, r.y, r.w, r.h));
+        } else {
+            seg_pill.clear();
+        }
         let target = content_pill(&view);
         match target {
             Some(r) => pill.to(UiRect::new(r.x, r.y, r.w, r.h)),
@@ -2608,7 +2803,8 @@ pub fn paint() {
         view.pill = target.and_then(|_| pill.rect_at((0.0, view.scroll))).map(|r| Rect::new(r.x, r.y, r.w, r.h));
         let (canvas, tr, body) = build_full(&view, l.mouse);
 
-        let moving = pill.is_moving() || scroll.is_moving() || fade.is_moving();
+        let moving = pill.is_moving() || scroll.is_moving() || fade.is_moving() || seg_pill.is_moving() || l.tile_fx.is_moving();
+        l.seg_pill = seg_pill;
         l.pill = pill;
         l.scroll = scroll;
         l.follow = false;
@@ -2627,18 +2823,27 @@ pub fn paint() {
         let rx = l.rest.0;
         let alpha = l.reveal.alpha();
         let ui_cmds = compose_ui_cmds(&canvas.cmds, &icons);
-        let _ = l.layered.present_cmds(
-            ui,
-            hwnd,
+        // Only what changed since the last frame is rendered and committed (caret, pill, hover).
+        let dirty = l.diff.diff(&ui_cmds, (WIDTH, HEIGHT), dpi as f32 / 96.0).as_present();
+        let frame = aether_ui::present::Frame {
             phys_w,
             phys_h,
             dpi,
-            &tokens,
-            0x0000_0000,
-            &ui_cmds,
-            Some((rx, top)),
+            tokens: &tokens,
+            bg_clear: 0x0000_0000,
+            cmds: &ui_cmds,
+            pos: Some((rx, top)),
             alpha,
-        );
+            dirty,
+        };
+        match l.layered.present(ui, hwnd, &frame) {
+            Ok(p) => l.last_present = Some(p),
+            Err(_) => {
+                // The baseline the diff assumed was not committed.
+                l.diff.invalidate();
+                l.last_present = None;
+            }
+        }
         l.shadow.sync_behind(
             RECT { left: rx, top, right: rx + phys_w, bottom: top + phys_h },
             shadow_radius(&tokens, dpi),
@@ -2655,7 +2860,7 @@ fn on_frame(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
         let l = &mut a.launcher;
         let dt = info.dt;
         let reveal = l.reveal.step(dt);
-        let body = [l.pill.step(dt), l.scroll.step(dt), l.fade.step(dt)].contains(&true);
+        let body = l.step_body(dt);
         (reveal, body, !l.visible && l.reveal.is_hidden())
     }) else {
         return;
@@ -2667,7 +2872,7 @@ fn on_frame(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     if body {
         paint();
     } else if reveal {
-        let tokens = DesignTokens::from_config(&app::config());
+        let tokens = app::tokens();
         with_app(|a| place_cached(&mut a.launcher, hwnd, &tokens));
     }
     if !(reveal || body) {
@@ -2718,6 +2923,10 @@ fn request(title: &str, action: LauncherAction) {
 }
 
 fn dispatch_action(action: LauncherAction) {
+    if let LauncherAction::FocusWindow(raw) = action {
+        focus_window(raw);
+        return;
+    }
     if let LauncherAction::RunCommand(id) = &action {
         // Mode discovery: insert the mode's prefix instead of running anything.
         if let Some(prefix) = id.strip_prefix(QUERY_PREFIX) {
@@ -3114,8 +3323,13 @@ fn lbutton_down(hwnd: HWND, x: f32, y: f32, double_click: bool) {
         Some(LaunchHit::Pin(i)) => {
             // Click launches on release; dragging past the slop reorders instead.
             with_app(|a| {
-                a.launcher.pin_press = Some((i, (x, y)));
-                a.launcher.grid_sel = i;
+                let l = &mut a.launcher;
+                l.pin_press = Some((i, (x, y)));
+                l.grid_sel = i;
+                l.tile_fx.press.press(i);
+                if l.tile_fx.is_moving() {
+                    kick(l, hwnd);
+                }
             });
             // SAFETY: own window; released on button up or capture loss.
             unsafe {
@@ -3137,6 +3351,10 @@ fn lbutton_down(hwnd: HWND, x: f32, y: f32, double_click: bool) {
         Some(LaunchHit::FooterWindows) => open_menu_at_cursor(footer::windows_menu()),
         Some(LaunchHit::FooterAether) => dispatch_action(LauncherAction::OpenSettings),
         Some(LaunchHit::FooterPower) => open_menu_at_cursor(footer::power_menu(power_ui::caps())),
+        Some(LaunchHit::FooterDesktop) => {
+            leave();
+            crate::settings_window::open_section(crate::settings_window::SettingsSection::QuickSetup);
+        }
         Some(LaunchHit::ConfirmCancel) => {
             with_app(|a| a.launcher.confirm = None);
             paint();
@@ -3168,6 +3386,14 @@ fn lbutton_down(hwnd: HWND, x: f32, y: f32, double_click: bool) {
 
 /// Ends a pin press: a drag commits the new order, a click launches the pin.
 fn pin_release() {
+    let hwnd = app::windows().launcher;
+    with_app(|a| {
+        let l = &mut a.launcher;
+        l.tile_fx.press.release_all();
+        if l.tile_fx.is_moving() {
+            kick(l, hwnd);
+        }
+    });
     let state = with_app(|a| (a.launcher.pin_press.take(), a.launcher.pin_drag.take())).unwrap_or_default();
     match state {
         (_, Some((from, over))) => reorder_pin(from, over),
@@ -3235,6 +3461,13 @@ fn mouse_move(hwnd: HWND, x: f32, y: f32) {
     with_app(|a| {
         let l = &mut a.launcher;
         l.mouse = Some((x, y));
+        let over_pin = match hit_test(&l.hits, (x, y)) {
+            Some(LaunchHit::Pin(i)) if l.view() == View::Pinned && l.pin_drag.is_none() => Some(i),
+            _ => None,
+        };
+        if l.tile_fx.hover(over_pin) && l.tile_fx.is_moving() {
+            kick(l, hwnd);
+        }
         if let Some((from, (sx, sy))) = l.pin_press {
             let far = (x - sx).abs().max((y - sy).abs()) > apps::DRAG_SLOP;
             if far || l.pin_drag.is_some() {
@@ -3255,21 +3488,62 @@ fn mouse_move(hwnd: HWND, x: f32, y: f32) {
 
 fn on_wheel(delta: i32) {
     let hwnd = app::windows().launcher;
+    // Precision touchpads send sub-notch deltas: track them for an inertial fling on release.
+    let precise = delta.abs() < 120;
     let scrolled = with_app(|a| {
         let l = &mut a.launcher;
         if !matches!(l.view(), View::Results | View::AllApps) {
             return false;
+        }
+        if precise {
+            let now = Instant::now();
+            let dt = l.wheel_at.map_or(1.0, |t| now.duration_since(t).as_secs_f32());
+            l.wheel_at = Some(now);
+            l.fling.push(dt, -(delta as f32 / 120.0) * WHEEL_NOTCH);
+        } else {
+            l.fling.reset();
         }
         l.scroll.wheel(delta, WHEEL_NOTCH);
         kick(l, hwnd);
         true
     });
     if scrolled == Some(true) {
+        if precise {
+            crate::frame::arm_timer(hwnd, TIMER_FLING, FLING_IDLE_MS, None);
+        }
+        paint();
+    }
+}
+
+/// End of a precision-touchpad gesture: the list keeps going with the finger's speed and rubber
+/// bands at the ends ([`SmoothScroll::fling`]).
+fn fling_end(hwnd: HWND) {
+    crate::frame::disarm_timer(hwnd, TIMER_FLING);
+    let moving = with_app(|a| {
+        let l = &mut a.launcher;
+        let v = l.fling.velocity();
+        l.fling.reset();
+        l.wheel_at = None;
+        if !matches!(l.view(), View::Results | View::AllApps) {
+            return false;
+        }
+        l.scroll.fling(v);
+        let moving = l.scroll.is_moving();
+        if moving {
+            kick(l, hwnd);
+        }
+        moving
+    });
+    if moving == Some(true) {
         paint();
     }
 }
 
 fn on_timer(hwnd: HWND, id: usize) {
+    if id == TIMER_FLING {
+        fling_end(hwnd);
+        return;
+    }
     if id == TIMER_DISMISS {
         on_dismiss(hwnd);
         return;
@@ -3512,6 +3786,14 @@ mod tests {
         fade_old: Vec<Cmd>,
         /// `(out_alpha, in_alpha, in_offset)`.
         fade: Option<(f32, f32, f32)>,
+        /// Blink phase: the caret is hidden.
+        caret_off: bool,
+        /// Every OS replacement off (footer "Desktop: Companion ›").
+        companion: bool,
+        /// Selection pill in view space.
+        pill: Option<Rect>,
+        /// Pixel scroll of the list.
+        scroll: Option<f32>,
     }
 
     impl Fixture {
@@ -3546,7 +3828,7 @@ mod tests {
                 query: self.query,
                 cursor: self.query.len(),
                 selection: None,
-                caret_on: true,
+                caret_on: !self.caret_off,
                 scroll_x: 0.0,
                 clip_mode: false,
                 items: &self.items,
@@ -3581,6 +3863,9 @@ mod tests {
                     in_alpha,
                     in_offset,
                 }),
+                tiles: None,
+                segment: None,
+                companion: self.companion,
             };
             let target = content_pill(&view);
             if let Some((list, h)) = scroll_frame(&view) {
@@ -3593,7 +3878,129 @@ mod tests {
                 view.scroll = s.offset();
             }
             view.pill = target.map(|r| Rect { y: r.y - view.scroll, ..r });
+            if let Some(p) = self.pill {
+                view.pill = Some(p);
+            }
+            if let Some(y) = self.scroll {
+                view.scroll = y;
+            }
             build(&view, None)
+        }
+
+        /// The committed display list (icons spliced in), as `paint` presents it.
+        fn ui_cmds(&self) -> Vec<UiCmd> {
+            compose_ui_cmds(&self.build().0.cmds, &self.icons)
+        }
+    }
+
+    unsafe extern "system" fn test_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // SAFETY: default handling for a test window.
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    /// Hidden layered popup sized like the launcher at `dpi`, destroyed on drop.
+    struct TestLayered(HWND);
+
+    impl TestLayered {
+        fn new(dpi: u32) -> Self {
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, RegisterClassExW, WNDCLASSEXW, WS_POPUP};
+            // SAFETY: idempotent class registration and a hidden window owned by the test.
+            unsafe {
+                let hinst = GetModuleHandleW(None).unwrap();
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(test_wndproc),
+                    hInstance: hinst.into(),
+                    lpszClassName: w!("AetherLauncherTestLayered"),
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                    w!("AetherLauncherTestLayered"),
+                    w!("AetherLauncherTest"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    appbar::scale_px(WIDTH, dpi),
+                    appbar::scale_px(HEIGHT, dpi),
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                );
+                Self(hwnd.unwrap())
+            }
+        }
+    }
+
+    impl Drop for TestLayered {
+        fn drop(&mut self) {
+            // SAFETY: own window on this thread.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn caret_blink_presents_a_dirty_rect_never_a_full_frame() {
+        use aether_ui::dirty::Dirty;
+        let mut f = Fixture { query: "notes", ..Default::default() };
+        let on = f.ui_cmds();
+        f.caret_off = true;
+        let off = f.ui_cmds();
+        let full_px = i64::from(appbar::scale_px(WIDTH, 144)) * i64::from(appbar::scale_px(HEIGHT, 144));
+        let mut diff = crate::cmd_dirty::CmdDirty::default();
+        assert_eq!(diff.diff(&on, (WIDTH, HEIGHT), 1.5), Dirty::Full, "first frame");
+        assert_eq!(diff.diff(&on, (WIDTH, HEIGHT), 1.5), Dirty::None, "idle repaint renders nothing");
+        let Dirty::Rect(r) = diff.diff(&off, (WIDTH, HEIGHT), 1.5) else { panic!("blink must be a dirty rect") };
+        assert!(r.area() * 100 < full_px, "caret only: {r:?}");
+
+        // Real commits through `UpdateLayeredWindowIndirect`: blinks are never full 720x560 frames.
+        let tokens = DesignTokens::from_config(&f.cfg);
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let window = TestLayered::new(144);
+        let (w, h) = (appbar::scale_px(WIDTH, 144), appbar::scale_px(HEIGHT, 144));
+        let mut surface = LayeredSurface::default();
+        let mut diff = crate::cmd_dirty::CmdDirty::default();
+        let mut present = |cmds: &[UiCmd]| {
+            let dirty = diff.diff(cmds, (WIDTH, HEIGHT), 1.5).as_present();
+            let frame = aether_ui::present::Frame { dirty, alpha: 255, ..aether_ui::present::Frame::new(w, h, 144, &tokens, cmds) };
+            surface.present(&gfx, window.0, &frame).unwrap()
+        };
+        assert_eq!(present(&on), Presented::Full);
+        for i in 0..6 {
+            let out = present(if i % 2 == 0 { &off } else { &on });
+            match out {
+                Presented::Dirty(r) => assert!(r.area() * 100 < full_px, "blink {i}: {r:?}"),
+                Presented::Full => panic!("blink {i} committed a full frame"),
+            }
+        }
+    }
+
+    #[test]
+    fn pill_glide_and_list_scroll_stay_inside_their_regions() {
+        use aether_ui::dirty::Dirty;
+        let items: Vec<LauncherItem> = apps(30);
+        let mut f = Fixture::selecting(items, 0);
+        let list = results_rect(None, f.build().0.hits.iter().any(|_| false));
+        let row = |y: f32| Rect::new(list.x, y, list.w, ROW_H);
+        f.pill = Some(row(list.y + 30.0));
+        let mut diff = crate::cmd_dirty::CmdDirty::default();
+        diff.diff(&f.ui_cmds(), (WIDTH, HEIGHT), 1.0);
+        // A glide step moves the pill by a few DIPs: only around the pill is redrawn.
+        f.pill = Some(row(list.y + 36.0));
+        let Dirty::Rect(r) = diff.diff(&f.ui_cmds(), (WIDTH, HEIGHT), 1.0) else { panic!("pill step must be dirty") };
+        // The pill's old and new place, plus at most the one row drawn right after it.
+        assert!(r.height() <= (2.0 * ROW_H) as i32 && r.t >= list.y as i32 && r.b <= (list.y + 36.0 + ROW_H + 2.0) as i32, "{r:?}");
+        // Scrolling the list never dirties the search bar or the footer.
+        f.scroll = Some(20.0);
+        match diff.diff(&f.ui_cmds(), (WIDTH, HEIGHT), 1.0) {
+            Dirty::Rect(r) => assert!(r.t >= (BODY_Y - 2.0) as i32 && r.b <= (FOOTER_Y + 2.0) as i32, "{r:?}"),
+            Dirty::Full => {}
+            Dirty::None => panic!("scroll must redraw the list"),
         }
     }
 
@@ -3629,6 +4036,7 @@ mod tests {
                 | LaunchHit::FooterWindows
                 | LaunchHit::FooterAether
                 | LaunchHit::FooterPower
+                | LaunchHit::FooterDesktop
         )
     }
 
@@ -4145,6 +4553,84 @@ mod tests {
         let (c, _) = f.build();
         assert!(texts(&c).contains(&"Copied") && !c.hits.iter().any(|(_, h)| matches!(h, LaunchHit::Glance(_))));
         assert!(!texts(&c).contains(&USER), "the toast takes the name's place");
+    }
+
+    #[test]
+    fn companion_row_shows_only_with_every_replacement_off() {
+        let mut f = Fixture::default();
+        assert!(aether_types::OsSurfaceState::from_config(&Config::default()).all_off(), "fresh defaults are Companion");
+        f.companion = true;
+        let (c, _) = f.build();
+        assert!(texts(&c).contains(&footer::COMPANION_LABEL));
+        assert!(c.hits.iter().any(|(r, h)| *h == LaunchHit::FooterDesktop && r.y >= FOOTER_Y));
+        assert_clean_hits(&c);
+        f.companion = false;
+        let (c, _) = f.build();
+        assert!(!texts(&c).contains(&footer::COMPANION_LABEL) && !c.hits.iter().any(|(_, h)| *h == LaunchHit::FooterDesktop));
+        // A toast takes the footer over.
+        f.companion = true;
+        f.toast = Some(("Copied", true));
+        assert!(!texts(&f.build().0).contains(&footer::COMPANION_LABEL));
+    }
+
+    #[test]
+    fn window_picker_lists_every_window_and_filters_by_title_or_app() {
+        let wins = vec![
+            PickerWindow { hwnd: 11, title: "notes.txt - Notepad".into(), app: "notepad".into() },
+            PickerWindow { hwnd: 12, title: "Inbox".into(), app: "olk".into() },
+            PickerWindow { hwnd: 13, title: "Scene".into(), app: "obs64".into() },
+        ];
+        let all = window_items(&wins, "");
+        assert_eq!(all.iter().map(|i| i.action.clone()).collect::<Vec<_>>(), (11..=13).map(LauncherAction::FocusWindow).collect::<Vec<_>>(), "MRU order kept");
+        assert!(all.iter().all(|i| i.category == LauncherCategory::WindowAction && shell_owned(&i.action)));
+        assert_eq!(window_items(&wins, "NOTE")[0].action, LauncherAction::FocusWindow(11));
+        assert_eq!(window_items(&wins, "obs")[0].action, LauncherAction::FocusWindow(13), "app name matches");
+        assert!(window_items(&wins, "zzz").is_empty());
+        assert_eq!(view_of(LauncherMode::Windows, AppsTab::Pinned, "", false), View::Results, "listed before typing");
+        assert_eq!(primary_verb(&LauncherAction::FocusWindow(1)), "Switch to");
+        // Never persisted: the variant is skipped by serde.
+        assert!(serde_json::to_string(&LauncherAction::FocusWindow(1)).is_err());
+    }
+
+    #[test]
+    fn window_picker_shows_its_own_empty_state_and_no_web_search() {
+        let f = Fixture { mode: LauncherMode::Windows, ..Default::default() };
+        let (c, _) = f.build();
+        assert!(texts(&c).contains(&"No open windows"));
+        assert!(!c.hits.iter().any(|(_, h)| *h == LaunchHit::WebSearch));
+        let f = Fixture { mode: LauncherMode::Windows, query: "zzz", ..Default::default() };
+        let (c, _) = f.build();
+        assert!(texts(&c).contains(&"No matching windows") && !c.hits.iter().any(|(_, h)| *h == LaunchHit::WebSearch));
+    }
+
+    #[test]
+    fn launcher_springs_settle_and_release_paced_frames() {
+        let mut l = Launcher::default();
+        l.set_animate(true);
+        l.reveal.show();
+        l.pill.to(UiRect::new(8.0, 64.0, 700.0, 44.0));
+        l.pill.to(UiRect::new(8.0, 152.0, 700.0, 44.0));
+        l.seg_pill.to(UiRect::new(0.0, 0.0, 90.0, 24.0));
+        l.seg_pill.to(UiRect::new(90.0, 0.0, 90.0, 24.0));
+        l.scroll.set_max(400.0);
+        l.scroll.fling(1800.0);
+        l.fade.start();
+        l.tile_fx.hover(Some(2));
+        l.tile_fx.press.press(2);
+        l.tile_fx.press.release_all();
+        l.frames = Some(pacer::subscribe(HWND::default(), RateCap::Monitor));
+        let mut n = 0;
+        loop {
+            let reveal = l.reveal.step(1.0 / 60.0);
+            let body = l.step_body(1.0 / 60.0);
+            if !(reveal || body) {
+                l.frames = None;
+                break;
+            }
+            n += 1;
+            assert!(n < 180, "settles within 3 s (fling + rubber band included)");
+        }
+        crate::control_center::pop::test_util::assert_zero_subscribers();
     }
 
     #[test]

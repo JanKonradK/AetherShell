@@ -11,15 +11,16 @@
 
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use aether_types::{ActionId, Config, DesignTokens, PresetId, SettingValue, ThemePalette};
-use aether_ui::motion::{preset, Spring};
+use aether_types::{ActionId, BarLayoutConfig, Config, PresetId, SettingValue, ThemePalette, TrayState};
+use aether_ui::dirty::Dirty;
+use aether_ui::motion::{preset, FlingTracker, Spring};
 use aether_ui::pacer::{self, FrameToken, RateCap, WM_AETHER_FRAME};
 use aether_ui::overlay::{enum_monitors, monitor_index_at, ContextMenuHost, MenuEntry, MenuOutcome, MenuState};
-use aether_ui::present::OpaqueSurface;
+use aether_ui::present::{OpaqueSurface, RectPx, RetainedSurface};
 use aether_ui::scene::{hit_test, Canvas, FontRole, Rect};
 use aether_ui::widgets::{clamp_scroll, ListAction, ScrollArea};
 use parking_lot::Mutex;
@@ -30,7 +31,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -39,8 +40,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::app::{self, with_app};
 use crate::desktop_preset;
 use crate::hub_window::track_leave;
+use crate::cmd_dirty::CmdDirty;
+use crate::settings_ui::sections::{Health, TrayHealth};
 use crate::settings_ui::{
-    self, appearance, quick, schema, scrolled, Act, Disclosure, Drag, Effects, Field, Frame, SettingsState, TextSlot,
+    self, appearance, bar_composer, quick, schema, scrolled, Act, Disclosure, Drag, Effects, Field, Fix, Frame,
+    SettingsState, TextSlot,
 };
 use crate::window_move::{SavedPos, WindowState};
 use crate::worker::{WM_APP_SETTINGS, WM_APP_SETTINGS_MENU};
@@ -49,6 +53,10 @@ use crate::{appbar, overlay_window};
 const SIZE: (i32, i32) = (880, 640);
 const MIN_SIZE: (i32, i32) = (720, 480);
 const TIMER_GUARD: usize = 1;
+/// One-shot: a precision-touchpad gesture went quiet, so the finger is up and the list flings.
+const TIMER_FLING: usize = 2;
+/// Quiet time that ends a touchpad gesture.
+const FLING_QUIET_MS: u32 = 60;
 const WHEEL_STEP: f32 = 64.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// [`WM_APP_SETTINGS`] `wParam`: the config was replaced on a worker.
@@ -56,16 +64,67 @@ const RELOADED: usize = 1;
 /// Context menu entries.
 const MENU_RESET: ActionId = ActionId(1);
 const MENU_COPY: ActionId = ActionId(2);
+const MENU_RESET_BAR: ActionId = ActionId(3);
+/// `menu_spec` of the Top bar "…" menu (not a setting row).
+const BAR_MENU: usize = usize::MAX;
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Results of worker jobs, collected on [`WM_APP_SETTINGS`].
 static TOML: Mutex<Option<String>> = Mutex::new(None);
 static LEGACY: Mutex<Option<bool>> = Mutex::new(None);
 static NOTICE: Mutex<Option<(String, bool)>> = Mutex::new(None);
+static TRAY: Mutex<Option<TrayHealth>> = Mutex::new(None);
+static TRAY_PROBING: AtomicBool = AtomicBool::new(false);
+/// Pre-migration bar layout for the notice: `Some(None)` = nothing to offer.
+static BAR_NOTICE: Mutex<Option<Option<BarLayoutConfig>>> = Mutex::new(None);
+
+/// Software Direct2D target of the window. Retained by default: the frame lives in a DIB, only the
+/// part of the display list that changed is rendered, and `WM_PAINT` blits `rcPaint` from it
+/// (`BeginPaint` -> render -> `BitBlt` -> `EndPaint`). `AETHER_OPAQUE_SETTINGS=1` (or
+/// `AETHER_OPAQUE_BAR=1`) falls back to the full-frame HWND target.
+enum Surface {
+    Retained { surface: RetainedSurface, diff: CmdDirty },
+    Opaque(OpaqueSurface),
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        if opaque_fallback(|k| std::env::var(k).ok()) {
+            Surface::Opaque(OpaqueSurface::default())
+        } else {
+            Surface::Retained { surface: RetainedSurface::default(), diff: CmdDirty::default() }
+        }
+    }
+}
+
+impl Surface {
+    /// Size, DPI or device change: the next frame is complete.
+    fn reset(&mut self) {
+        match self {
+            Surface::Retained { surface, diff } => {
+                surface.reset();
+                diff.invalidate();
+            }
+            Surface::Opaque(s) => s.reset(),
+        }
+    }
+}
+
+fn opaque_fallback(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["AETHER_OPAQUE_SETTINGS", "AETHER_OPAQUE_BAR"].iter().any(|k| var(k).is_some_and(|v| v.trim() == "1"))
+}
+
+/// What [`RetainedSurface::render`] redraws for a display-list diff.
+fn render_region(d: Dirty) -> Option<RectPx> {
+    d.as_present()
+}
 
 #[derive(Default)]
 struct Win {
-    surface: OpaqueSurface,
+    surface: Surface,
+    /// Precision-touchpad deltas of the running gesture, for the fling when it goes quiet.
+    fling: FlingTracker,
+    last_wheel: Option<Instant>,
     st: SettingsState,
     hits: Vec<(Rect, Act)>,
     sliders: Vec<(usize, Rect)>,
@@ -121,7 +180,6 @@ pub fn open() {
 }
 
 /// Typed Settings sections for v5.1 entry points (Full Shell health row, Win+X menu, bar menus).
-#[allow(dead_code)] // TODO(seam): W2A/W2C callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     QuickSetup,
@@ -129,7 +187,6 @@ pub enum SettingsSection {
     TopBar,
 }
 
-#[allow(dead_code)] // TODO(seam): W2A/W2C callers.
 impl SettingsSection {
     /// The `schema::SECTIONS` id.
     pub const fn id(self) -> &'static str {
@@ -380,7 +437,8 @@ fn start_frames(h: HWND) {
     }
     with_win(|w| {
         if w.frames.is_none() {
-            w.frames = Some(pacer::subscribe(h, RateCap::Monitor));
+            // Settings redraws a display list per frame: capped like every full-redraw client.
+            w.frames = Some(pacer::subscribe(h, RateCap::FULL_REDRAW));
         }
     });
 }
@@ -435,12 +493,35 @@ fn client_dip(h: HWND) -> (f32, f32) {
     ((r.right - r.left) as f32 / s, (r.bottom - r.top) as f32 / s)
 }
 
+fn client_px(h: HWND) -> (i32, i32) {
+    let mut r = RECT::default();
+    // SAFETY: own window and a local rect.
+    unsafe {
+        let _ = GetClientRect(h, &mut r);
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// `WM_PAINT`. Retained: `BeginPaint` -> build -> render only what the display list changed ->
+/// blit `rcPaint` from the retained frame -> `EndPaint` (always paired, so no paint spin). Opaque
+/// fallback: validate, then a full frame on the HWND target.
 fn paint(h: HWND) {
-    app::ack_paint(h);
+    let retained = with_win(|w| matches!(w.surface, Surface::Retained { .. })).unwrap_or(false);
+    let mut ps = PAINTSTRUCT::default();
+    if retained {
+        // SAFETY: own window inside its WM_PAINT; paired with EndPaint below on every path.
+        unsafe {
+            BeginPaint(h, &mut ps);
+        }
+    } else {
+        app::ack_paint(h);
+    }
     let cfg = app::config();
-    let tokens = DesignTokens::from_config(&cfg);
+    let tokens = app::tokens();
     let size = client_dip(h);
-    let dpi = (scale(h) * 96.0).round() as u32;
+    let px = client_px(h);
+    let s = scale(h);
+    let dpi = (s * 96.0).round() as u32;
     let now = Instant::now();
     let pending = desktop_preset::pending_preset().zip(desktop_preset::remaining_secs(now));
     let stats = crate::frame::stats();
@@ -450,15 +531,16 @@ fn paint(h: HWND) {
     );
     let animate = app::animations();
     let mut glide = false;
+    let mut retry = false;
     let painted = with_win(|w| {
         w.st.preset_pending = pending;
         w.st.pacing = Some(pacing);
         w.st.motion.set_animate(animate);
-        with_app(|a| {
+        let drawn = with_app(|a| {
             let gfx = a.gfx.ui();
             let measure = |t: &str, role: FontRole| gfx.measure(&tokens, t, role);
             let draw = |w: &Win| {
-                settings_ui::build(&w.st, &cfg, tokens.clone(), size, w.mouse, &measure, Instant::now())
+                settings_ui::build(&w.st, &cfg, (*tokens).clone(), size, w.mouse, &measure, Instant::now())
             };
             let mut frame: Frame = draw(w);
             // Content shrank (or the window grew) under the scroll offset: lay out once more.
@@ -485,13 +567,36 @@ fn paint(h: HWND) {
                     cmds.push(aether_ui::scene::Cmd::FillRect { rect, radius: 0.0, color });
                 }
             }
-            w.surface.paint(gfx, h, dpi, &tokens, pal.panel_bg, &cmds);
+            match &mut w.surface {
+                Surface::Opaque(surface) => surface.paint(gfx, h, dpi, &tokens, pal.panel_bg, &cmds),
+                Surface::Retained { surface, diff } => {
+                    let region = render_region(diff.diff(&cmds, size, s));
+                    if surface.render(gfx, px, dpi, &tokens, pal.panel_bg, &cmds, region).is_err() {
+                        // The baseline the diff assumed was not drawn.
+                        diff.invalidate();
+                        retry = surface.should_retry();
+                    }
+                }
+            }
             (w.hits, w.sliders, w.texts, w.area, w.popup) = (hits, sliders, texts, Some(area), popup);
         })
-        .is_some()
+        .is_some();
+        if let Surface::Retained { surface, .. } = &w.surface {
+            if retained && !ps.hdc.is_invalid() {
+                // Busy or failed renders still show the last complete frame.
+                surface.blit(ps.hdc, ps.rcPaint);
+            }
+        }
+        drawn
     });
-    if painted == Some(false) {
-        // The app state was busy (re-entrant paint); try again once it is free.
+    if retained {
+        // SAFETY: pairs the BeginPaint above.
+        unsafe {
+            let _ = EndPaint(h, &ps);
+        }
+    }
+    if painted == Some(false) || retry {
+        // The app state was busy (re-entrant paint) or the target failed; try again once free.
         app::invalidate(h);
     }
     if glide {
@@ -557,10 +662,16 @@ fn apply(e: Effects) {
     if e.taskbar {
         app::sync_taskbar_with_confirm(true);
     }
+    if e.icons {
+        if let Err(err) = desktop_preset::sync_desktop_icons() {
+            with_win(|w| w.st.status = Some((err, false)));
+        }
+    }
     app::repaint_all();
     sync_caption(hwnd());
     app::invalidate(hwnd());
     load_toml();
+    refresh_section_data();
 }
 
 fn sync_guard_timer() {
@@ -699,7 +810,14 @@ fn reimport_legacy() {
 
 fn job_done(wp: WPARAM) {
     let (toml, legacy, notice) = (TOML.lock().take(), LEGACY.lock().take(), NOTICE.lock().take());
+    let (tray, bar_notice) = (TRAY.lock().take(), BAR_NOTICE.lock().take());
     with_win(|w| {
+        if let (Some(t), Some(h)) = (tray, w.st.health.as_mut()) {
+            h.tray = t;
+        }
+        if let Some(n) = bar_notice {
+            w.st.bar_notice = n;
+        }
         if toml.is_some() {
             w.st.toml = toml;
         }
@@ -721,7 +839,187 @@ fn job_done(wp: WPARAM) {
 
 fn section_shown(h: HWND) {
     load_toml();
+    refresh_section_data();
     app::invalidate(h);
+}
+
+/// Reads what the visible section shows about the live system: the Full Shell checklist (Desktop)
+/// or the resolved center action and the migration notice (Top bar). Slow probes (tray UIA, the
+/// backup file) run on threads and land through [`job_done`].
+fn refresh_section_data() {
+    if !is_open() {
+        return;
+    }
+    let Some((section, searching)) = with_win(|w| (w.st.section, w.st.searching())) else { return };
+    let id = schema::SECTIONS.get(section).map_or("", |s| s.id);
+    let cfg = app::config();
+    if id == "desktop" || searching {
+        let tray = with_win(|w| w.st.health.as_ref().map(|h| h.tray)).flatten().unwrap_or_default();
+        let health = Health { tray, ..probe_health(&cfg) };
+        with_win(|w| w.st.health = Some(health));
+        if cfg.desktop.taskbar_mode == aether_types::TaskbarMode::Replace && cfg.desktop.tray_uia {
+            probe_tray();
+        }
+    }
+    if id == "bar" || searching {
+        let now = crate::quick_action::Engine::load().current(&cfg.bar_layout.quick_action);
+        with_win(|w| w.st.quick_now = now);
+        probe_bar_notice(cfg.bar_layout.clone());
+    }
+}
+
+/// Quick, read-only checks of what Full Shell achieved (never the config bools).
+fn probe_health(cfg: &Config) -> Health {
+    let trays = taskbars();
+    let total = appbar::enumerate().len().max(1);
+    let bar = app::windows().bar;
+    // SAFETY: visibility query of our own bar window.
+    let bars = usize::from(!bar.is_invalid() && unsafe { IsWindowVisible(bar).as_bool() });
+    let game = app::shared().game.lock().active_game.is_some();
+    let win_key = crate::win_key::honest_status(crate::win_key::hook_wanted(cfg, game), crate::win_key::hook_installed());
+    let journal = crate::taskbar_ctl::default_journal_path();
+    let icons_hidden = crate::taskbar_ctl::journal_hides_icons(&journal, Some(std::process::id()))
+        || aether_system::desktop_icons::user_hides_icons();
+    Health {
+        trays: (trays.iter().filter(|v| !**v).count(), trays.len()),
+        bars: (bars, total),
+        win_key,
+        icons_hidden,
+        tray: TrayHealth::Unknown,
+        policy: aether_system::policy::win_keys_policy(),
+    }
+}
+
+/// Visibility of every Windows taskbar (`Shell_TrayWnd`, `Shell_SecondaryTrayWnd`). Read-only.
+fn taskbars() -> Vec<bool> {
+    let mut out = Vec::new();
+    // SAFETY: plain window lookups and visibility queries.
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+            out.push(IsWindowVisible(h).as_bool());
+        }
+        let mut after: Option<HWND> = None;
+        while let Ok(h) = FindWindowExW(None, after, w!("Shell_SecondaryTrayWnd"), None) {
+            if h.is_invalid() || out.len() > 16 {
+                break;
+            }
+            out.push(IsWindowVisible(h).as_bool());
+            after = Some(h);
+        }
+    }
+    out
+}
+
+/// Reads the tray through UI Automation (up to 500 ms) on a thread; one probe at a time.
+fn probe_tray() {
+    if TRAY_PROBING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let target = SETTINGS_HWND.load(Ordering::Acquire);
+    let spawned = std::thread::Builder::new().name("aether-settings-tray".into()).spawn(move || {
+        let state = match aether_system::tray_icons::snapshot() {
+            TrayState::Live(items) => TrayHealth::Live(items.len()),
+            TrayState::Unavailable => TrayHealth::Unavailable,
+        };
+        *TRAY.lock() = Some(state);
+        TRAY_PROBING.store(false, Ordering::Release);
+        post(target, 0);
+    });
+    if spawned.is_err() {
+        TRAY_PROBING.store(false, Ordering::Release);
+    }
+}
+
+/// Reads the pre-v5.1 backup on a thread and offers its bar layout as the notice's Undo when the
+/// v5.1 migration moved the clock and the notice was not dismissed.
+fn probe_bar_notice(current: BarLayoutConfig) {
+    let target = SETTINGS_HWND.load(Ordering::Acquire);
+    let _ = std::thread::Builder::new().name("aether-settings-notice".into()).spawn(move || {
+        let snapshot = (!WindowState::load().bar_notice_dismissed)
+            .then(pre_migration_layout)
+            .flatten()
+            .filter(|before| notice_applies(before, &current));
+        *BAR_NOTICE.lock() = Some(snapshot);
+        post(target, 0);
+    });
+}
+
+/// The bar layout of `config.v3.toml.pre-v5.1`, exactly as it was (no migration). Read-only: the
+/// pinned copy goes to a temp file that is removed right away.
+fn pre_migration_layout() -> Option<BarLayoutConfig> {
+    let text = std::fs::read_to_string(aether_config::pre_v51_path()).ok()?;
+    let dir = std::env::temp_dir();
+    let tmp = dir.join(format!("aether-bar-pre-v51-{}.toml", std::process::id()));
+    std::fs::write(&tmp, bar_composer::pin_bar_version(&text)).ok()?;
+    let report = aether_config::load_readonly_from(&tmp, &dir.join("aether-no-legacy.toml"));
+    let _ = std::fs::remove_file(&tmp);
+    if report.unparseable_file.is_some() {
+        return None;
+    }
+    Some(BarLayoutConfig { version: 6, ..report.config.bar_layout })
+}
+
+/// The notice shows while the live bar is still the migrated one: the old center was a default
+/// one (the clock moved), and the user has not customized the bar since.
+fn notice_applies(before: &BarLayoutConfig, now: &BarLayoutConfig) -> bool {
+    use aether_config::BarShape;
+    let moved = matches!(aether_config::classify_bar(before), BarShape::Pristine | BarShape::V4Center | BarShape::V50Center);
+    moved && before.modules != now.modules && schema::layout_preset(now) != "custom"
+}
+
+fn dismiss_bar_notice() {
+    with_win(|w| w.st.bar_notice = None);
+    let mut state = WindowState::load();
+    if !state.bar_notice_dismissed {
+        state.bar_notice_dismissed = true;
+        let _ = state.save();
+    }
+}
+
+/// Changes `bar_layout` under the Keep/Revert guard (layout presets, the notice's actions).
+fn change_layout(f: impl FnOnce(&mut Config) -> bool) -> bool {
+    let before = app::config();
+    commit(|c| {
+        if !f(c) || c.bar_layout == before.bar_layout {
+            return false;
+        }
+        with_win(|w| w.st.guard.arm_layout(&before, Instant::now()));
+        true
+    })
+}
+
+/// One Full Shell checklist fix. Every fix re-runs the owning sync; nothing writes the registry.
+fn fix(f: Fix) {
+    match f {
+        Fix::Trays => app::sync_taskbar(),
+        Fix::Bars => app::reposition_bar(),
+        Fix::WinKey => app::sync_win_key(),
+        Fix::Icons => {
+            if let Err(err) = desktop_preset::sync_desktop_icons() {
+                with_win(|w| w.st.status = Some((err, false)));
+            }
+        }
+        Fix::Tray => {
+            with_win(|w| {
+                if let Some(h) = w.st.health.as_mut() {
+                    h.tray = TrayHealth::Unknown;
+                }
+            });
+            probe_tray();
+        }
+    }
+    refresh_section_data();
+}
+
+/// Copies where the Windows-key policy lives, for the user to review themselves (never edited here).
+fn copy_policy_path() {
+    let policy = with_win(|w| w.st.health.as_ref().map(|h| h.policy.clone()))
+        .flatten()
+        .unwrap_or_else(aether_system::policy::win_keys_policy);
+    let path = aether_system::policy::diagnostic_path(&policy);
+    let copied = path.is_some();
+    copy(path);
+    with_win(|w| w.st.status = copied.then(|| ("Policy path copied".to_string(), true)));
 }
 
 fn go(section: usize) {
@@ -748,6 +1046,10 @@ fn act(a: Act) {
         Act::Dismiss => {
             with_win(|w| w.st.popup = None);
         }
+        Act::Pick(i, _) if Some(i) == schema::index_of("bar.layout_preset") => {
+            with_win(|w| w.st.popup = None);
+            change_layout(|c| settings_ui::edit(a, c));
+        }
         Act::Pick(..) => {
             with_win(|w| w.st.popup = None);
             commit(|c| settings_ui::edit(a, c));
@@ -764,9 +1066,33 @@ fn act(a: Act) {
             with_win(|w| w.st.module = if w.st.module == Some(i) { None } else { Some(i) });
         }
         Act::ResetBar => {
-            with_win(|w| w.st.module = None);
+            with_win(|w| {
+                w.st.module = None;
+                w.st.confirm_reset_bar = false;
+            });
             commit(|c| settings_ui::edit(a, c));
         }
+        Act::ResetBarCancel => {
+            with_win(|w| w.st.confirm_reset_bar = false);
+        }
+        Act::BarMore => open_bar_menu(hwnd()),
+        Act::NoticeUndo => {
+            if let Some(before) = with_win(|w| w.st.bar_notice.clone()).flatten() {
+                change_layout(|c| {
+                    let quick_action = c.bar_layout.quick_action.clone();
+                    c.bar_layout = BarLayoutConfig { quick_action, ..before };
+                    true
+                });
+            }
+            dismiss_bar_notice();
+        }
+        Act::NoticeMinimal => {
+            change_layout(|c| settings_ui::edit(a, c));
+            dismiss_bar_notice();
+        }
+        Act::NoticeDismiss => dismiss_bar_notice(),
+        Act::Fix(f) => fix(f),
+        Act::CopyPolicyPath => copy_policy_path(),
         Act::GameDirs(ListAction::Add) => add_game_dir(),
         // Clicking a folder loads it into the field to copy or adapt it.
         Act::GameDirs(ListAction::Select(i)) => {
@@ -781,10 +1107,6 @@ fn act(a: Act) {
         Act::Keep => keep_changes(),
         Act::Revert => revert_changes(false),
         Act::QuickPreset(id) => quick_preset(id),
-        Act::PresetApply => apply_preset(PresetId::CleanDesktop),
-        Act::PresetCancel => {
-            with_win(|w| w.st.confirm_preset = false);
-        }
         Act::PresetKeep => {
             desktop_preset::keep();
             preset_settled();
@@ -829,20 +1151,14 @@ fn toggle_on(a: Act) -> Option<bool> {
     }
 }
 
-/// A Quick setup card button: Companion and Gamer apply at once, Clean desktop first lists its
-/// changes for confirmation.
+/// A Quick setup card button. Every preset applies at once through `desktop_preset` and real OS
+/// changes open the 10 s Keep/Revert bar ("Hide Windows" = Full Shell, "Restore Windows" =
+/// Companion). Clean desktop is no longer offered; old callers get the same verified path.
 fn quick_preset(id: PresetId) {
-    match id {
-        PresetId::CleanDesktop => {
-            with_win(|w| w.st.confirm_preset = true);
-        }
-        PresetId::Gamer => {
-            commit(quick::apply_gamer);
-            apply_preset(id);
-        }
-        // TODO(seam): W2C shows Full Shell in Quick setup ("Hide Windows"); not reachable yet.
-        PresetId::Companion | PresetId::FullShell => apply_preset(id),
+    if id == PresetId::Gamer {
+        commit(quick::apply_gamer);
     }
+    apply_preset(id);
 }
 
 #[cfg(test)]
@@ -863,7 +1179,6 @@ fn apply_preset(id: PresetId) {
     let result = desktop_preset::apply(id);
     let pending = desktop_preset::remaining_secs(Instant::now()).is_some();
     with_win(|w| {
-        w.st.confirm_preset = false;
         w.st.status = match &result {
             Err(e) => Some((e.clone(), false)),
             Ok(()) if !pending => Some((format!("{} is in use", quick::title(id)), true)),
@@ -887,9 +1202,12 @@ fn button(id: &str) -> Act {
 fn press(id: &str) {
     match id {
         "bar.layout" => go(schema::section_index("bar").unwrap_or(0)),
+        // Search results reach the reset too, but only through the same confirmation.
         "bar.reset" => {
-            commit(|c| settings_ui::edit(Act::ResetBar, c));
+            go(schema::section_index("bar").unwrap_or(0));
+            with_win(|w| w.st.confirm_reset_bar = true);
         }
+        "bar.clear_usage" => clear_usage(),
         "gaming.extra_game_dirs" => go(schema::section_index("gaming").unwrap_or(0)),
         "launcher.quicklinks" | "launcher.snippets" | "advanced.open_config" => app::open_config(),
         "advanced.reimport" => reimport_legacy(),
@@ -900,6 +1218,18 @@ fn press(id: &str) {
             }
         }
     }
+}
+
+/// Deletes `usage.json` (the Auto center action's scores); it is rebuilt from scratch.
+fn clear_usage() {
+    let status = match std::fs::remove_file(aether_config::usage_path()) {
+        Ok(()) => ("Usage history cleared".to_string(), true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("No usage history yet".to_string(), true),
+        Err(e) => (format!("Could not clear usage history: {e}"), false),
+    };
+    with_win(|w| w.st.status = Some(status));
+    refresh_section_data();
+    app::repaint_all();
 }
 
 /// Adds the typed folder, or focuses the field when there is nothing to add.
@@ -966,13 +1296,17 @@ fn mouse_down(h: HWND, p: (f32, f32), double: bool) {
         }
         Some(a) => {
             let on = toggle_on(a);
+            let card = presses_card(a);
             with_win(|w| {
                 w.pressed = Some(a);
                 if let Some(on) = on {
                     w.st.motion.press(a, on, true);
                 }
+                if card {
+                    w.st.motion.press.press(a);
+                }
             });
-            if on.is_some() {
+            if on.is_some() || card {
                 start_frames(h);
             }
             capture(h);
@@ -989,7 +1323,7 @@ fn mouse_down(h: HWND, p: (f32, f32), double: bool) {
 
 fn place_caret(f: Field, x: f32, double: bool) {
     let cfg = app::config();
-    let tokens = DesignTokens::from_config(&cfg);
+    let tokens = app::tokens();
     with_win(|w| {
         w.st.popup = None;
         let fresh = w.st.focus != Some(f);
@@ -1009,7 +1343,7 @@ fn place_caret(f: Field, x: f32, double: bool) {
 
 fn mouse_move(h: HWND, p: (f32, f32)) {
     let mut track = false;
-    let tokens = DesignTokens::from_config(&app::config());
+    let tokens = app::tokens();
     let dirty = with_win(|w| {
         track = !std::mem::replace(&mut w.tracking, true);
         w.mouse = Some(p);
@@ -1057,10 +1391,19 @@ fn mouse_up(h: HWND, p: (f32, f32)) {
     app::invalidate(h);
 }
 
-/// Lets a pressed toggle thumb spring back.
+/// Actions whose whole card sinks under the pointer (fill only, never its text).
+fn presses_card(a: Act) -> bool {
+    matches!(a, Act::QuickPreset(_))
+}
+
+/// Lets a pressed toggle thumb or card spring back.
 fn release_press(a: Act) {
     if let Some(on) = toggle_on(a) {
         with_win(|w| w.st.motion.press(a, on, false));
+        start_frames(hwnd());
+    }
+    if presses_card(a) {
+        with_win(|w| w.st.motion.press.release(a));
         start_frames(hwnd());
     }
 }
@@ -1098,7 +1441,19 @@ fn scroll(delta: f32, raw_wheel: Option<i32>) {
             m.jump_to(w.st.scroll);
         }
         match raw_wheel {
-            Some(d) => m.wheel(d, WHEEL_STEP),
+            Some(d) => {
+                m.wheel(d, WHEEL_STEP);
+                // Precision-touchpad deltas are tracked for the fling once the gesture goes quiet.
+                let now = Instant::now();
+                if d.abs() < WHEEL_DELTA as i32 {
+                    let dt = w.last_wheel.map_or(1.0, |t| now.duration_since(t).as_secs_f32());
+                    w.fling.push(dt, -(d as f32 / WHEEL_DELTA as f32) * WHEEL_STEP);
+                    w.last_wheel = Some(now);
+                } else {
+                    w.fling.reset();
+                    w.last_wheel = None;
+                }
+            }
             None => m.scroll_by(delta),
         }
         // Without animations the jump is immediate.
@@ -1108,7 +1463,26 @@ fn scroll(delta: f32, raw_wheel: Option<i32>) {
     if glide == Some(true) {
         start_frames(hwnd());
     }
+    if with_win(|w| w.last_wheel.is_some()) == Some(true) {
+        crate::frame::arm_timer(hwnd(), TIMER_FLING, FLING_QUIET_MS, None);
+    }
     app::invalidate(hwnd());
+}
+
+/// The touchpad gesture went quiet (finger lifted): the content keeps its speed and decays,
+/// rubber-banding at an edge.
+fn fling(h: HWND) {
+    crate::frame::disarm_timer(h, TIMER_FLING);
+    let moving = with_win(|w| {
+        let v = w.fling.velocity();
+        w.fling.reset();
+        w.last_wheel = None;
+        w.st.motion.scroll.fling(v);
+        w.st.motion.scroll.is_moving()
+    });
+    if moving == Some(true) {
+        start_frames(h);
+    }
 }
 
 fn scroll_by(delta: f32) {
@@ -1154,8 +1528,29 @@ fn open_menu(h: HWND, spec: usize, p: (f32, f32)) {
     if with_win(|w| w.st.focus.is_some_and(|f| f != Field::Search)) == Some(true) {
         blur();
     }
-    let cfg = app::config();
-    let entries = menu_entries(&cfg, spec);
+    let entries = menu_entries(&app::config(), spec);
+    show_menu(h, entries, spec, p);
+}
+
+/// The Top bar "…" menu: the bar reset lives here, behind an inline confirmation.
+fn bar_menu_entries() -> Vec<MenuEntry> {
+    vec![MenuEntry::Action {
+        id: MENU_RESET_BAR,
+        label: "Reset bar layout\u{2026}".into(),
+        shortcut: None,
+        icon: None,
+        danger: true,
+        disabled: false,
+    }]
+}
+
+fn open_bar_menu(h: HWND) {
+    let anchor = with_win(|w| w.hits.iter().find(|x| x.1 == Act::BarMore).map(|x| x.0)).flatten();
+    let Some(r) = anchor else { return };
+    show_menu(h, bar_menu_entries(), BAR_MENU, (r.x, r.bottom()));
+}
+
+fn show_menu(h: HWND, entries: Vec<MenuEntry>, spec: usize, p: (f32, f32)) {
     if entries.is_empty() {
         return;
     }
@@ -1168,7 +1563,7 @@ fn open_menu(h: HWND, spec: usize, p: (f32, f32)) {
     let monitors = enum_monitors();
     let Some(mon) = monitor_index_at(&monitors, (pt.x, pt.y)).and_then(|i| monitors.get(i)) else { return };
     let state = MenuState::new(entries, (pt.x as f32, pt.y as f32), mon.rect(), mon.dpi);
-    let tokens = DesignTokens::from_config(&cfg);
+    let tokens = app::tokens();
     with_win(|w| {
         with_app(|a| {
             w.menu_spec = spec;
@@ -1195,7 +1590,7 @@ fn open_menu_from_keyboard(h: HWND) {
 }
 
 fn pump_menu(h: HWND) {
-    let tokens = DesignTokens::from_config(&app::config());
+    let tokens = app::tokens();
     let pumped = with_win(|w| with_app(|a| (w.menu.pump(a.gfx.ui(), &tokens), w.menu_spec))).flatten();
     let Some((outcome, spec)) = pumped else {
         // Busy (re-entrant message): the queued input is still there, so come back for it.
@@ -1205,12 +1600,15 @@ fn pump_menu(h: HWND) {
         }
         return;
     };
-    let id = schema::SPECS[spec].id;
-    match outcome {
-        Some(MenuOutcome::Activated(MENU_RESET)) => {
+    match (outcome, schema::SPECS.get(spec).map(|s| s.id)) {
+        (Some(MenuOutcome::Activated(MENU_RESET_BAR)), _) if spec == BAR_MENU => {
+            with_win(|w| w.st.confirm_reset_bar = true);
+            app::invalidate(h);
+        }
+        (Some(MenuOutcome::Activated(MENU_RESET)), Some(id)) => {
             commit(|c| schema::reset(c, id));
         }
-        Some(MenuOutcome::Activated(MENU_COPY)) => copy(schema::value_text(&app::config(), id)),
+        (Some(MenuOutcome::Activated(MENU_COPY)), Some(id)) => copy(schema::value_text(&app::config(), id)),
         _ => {}
     }
 }
@@ -1252,8 +1650,8 @@ fn escape(h: HWND) {
         } else if st.searching() {
             st.search.set("");
             st.set_scroll(0.0);
-        } else if st.confirm_preset {
-            st.confirm_preset = false;
+        } else if st.confirm_reset_bar {
+            st.confirm_reset_bar = false;
         } else if st.module.take().is_none() {
             return true;
         }
@@ -1367,7 +1765,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_PAINT => paint(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
             WM_SIZE => {
-                with_win(|w| w.st.popup = None);
+                with_win(|w| {
+                    w.st.popup = None;
+                    w.surface.reset();
+                });
                 app::invalidate(hwnd);
             }
             WM_GETMINMAXINFO => {
@@ -1387,6 +1788,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                with_win(|w| w.surface.reset());
                 app::invalidate(hwnd);
             }
             WM_ACTIVATE => {
@@ -1437,6 +1839,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 app::invalidate(hwnd);
             }
+            WM_TIMER if wp.0 == TIMER_FLING => fling(hwnd),
             WM_AETHER_FRAME => {
                 let info = pacer::receive(wp.0, lp.0);
                 on_frame(hwnd, info.dt);
@@ -1452,6 +1855,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     app::repaint_all();
                 }
                 app::stop_timer(hwnd, TIMER_GUARD);
+                crate::frame::disarm_timer(hwnd, TIMER_FLING);
                 with_win(|w| w.frames = None);
                 SETTINGS_HWND.store(0, Ordering::Release);
             }
@@ -1468,7 +1872,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_types::ThemeName;
+    use aether_types::{DesignTokens, ThemeName};
 
     fn labels(entries: &[MenuEntry]) -> Vec<(&str, bool)> {
         entries
@@ -1547,6 +1951,77 @@ mod tests {
         s.set(1.0);
         let frames = (0..120).take_while(|_| s.step(1.0 / 60.0)).count();
         assert!(frames < 60 && veil_alpha(s.value()) == 0, "{frames}");
+    }
+
+    #[test]
+    fn retained_surface_by_default_with_an_opaque_escape_hatch() {
+        assert!(!opaque_fallback(|_| None));
+        assert!(opaque_fallback(|k| (k == "AETHER_OPAQUE_SETTINGS").then(|| "1".into())));
+        assert!(opaque_fallback(|k| (k == "AETHER_OPAQUE_BAR").then(|| "1".into())));
+        assert!(!opaque_fallback(|_| Some("0".into())));
+        assert_eq!(render_region(Dirty::None), Some(RectPx::default()), "settled frames render nothing");
+        assert_eq!(render_region(Dirty::Full), None);
+        let r = RectPx::new(1, 2, 3, 4);
+        assert_eq!(render_region(Dirty::Rect(r)), Some(r));
+    }
+
+    #[test]
+    fn settled_settings_frames_render_nothing_and_a_hover_only_its_row() {
+        let cfg = Config::default();
+        let tokens = DesignTokens::from_config(&cfg);
+        let measure = |t: &str, _: FontRole| t.len() as f32 * 7.0;
+        let st = SettingsState::default();
+        let size = (SIZE.0 as f32, SIZE.1 as f32);
+        let cmds = |mouse| {
+            settings_ui::build(&st, &cfg, tokens.clone(), size, mouse, &measure, Instant::now()).canvas.cmds
+        };
+        let mut diff = CmdDirty::default();
+        assert_eq!(diff.diff(&cmds(None), size, 1.0), Dirty::Full);
+        assert_eq!(diff.diff(&cmds(None), size, 1.0), Dirty::None, "idle repaint: 0 px rendered");
+        let hits = settings_ui::build(&st, &cfg, tokens.clone(), size, None, &measure, Instant::now()).canvas.hits;
+        let (r, _) = hits.iter().find(|h| matches!(h.1, Act::Section(1))).copied().unwrap();
+        match diff.diff(&cmds(Some((r.x + 4.0, r.y + 4.0))), size, 1.0) {
+            Dirty::Rect(d) => assert!(d.area() * 4 < i64::from(SIZE.0 * SIZE.1), "{d:?}"),
+            other => panic!("hover should be a small dirty rect: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bar_notice_only_for_a_moved_default_center_and_reset_is_behind_a_menu() {
+        let now = BarLayoutConfig::v51_default();
+        assert!(notice_applies(&BarLayoutConfig::v5_0_default(), &now));
+        assert!(notice_applies(&BarLayoutConfig::v4_default(), &now));
+        assert!(!notice_applies(&now, &now), "nothing moved");
+        let mut custom = now.clone();
+        custom.modules[0].visible = !custom.modules[0].visible;
+        assert!(!notice_applies(&BarLayoutConfig::v5_0_default(), &custom), "user edited the bar since");
+        assert!(matches!(&bar_menu_entries()[..], [MenuEntry::Action { danger: true, id: MENU_RESET_BAR, .. }]));
+    }
+
+    #[test]
+    fn paced_frames_unsubscribe_once_the_veil_and_motion_settle() {
+        let mut win = Win::default();
+        let mut veil = preset::WINDOW.spring(0.0);
+        veil.set(1.0);
+        win.veil = Some(veil);
+        win.st.motion.set_animate(true);
+        win.frames = Some(pacer::subscribe(HWND::default(), RateCap::FULL_REDRAW));
+        WIN.with(|w| *w.borrow_mut() = Some(ManuallyDrop::new(win)));
+        let mut n = 0;
+        while with_win(|w| w.frames.is_some()) == Some(true) {
+            on_frame(HWND::default(), 1.0 / 60.0);
+            n += 1;
+            assert!(n < 120, "settles within 2 s");
+        }
+        assert!(with_win(|w| w.veil.is_none()) == Some(true));
+        release();
+        crate::control_center::pop::test_util::assert_zero_subscribers();
+    }
+
+    #[test]
+    fn only_quick_setup_cards_sink_when_pressed() {
+        assert!(presses_card(Act::QuickPreset(PresetId::FullShell)));
+        assert!(!presses_card(Act::Toggle(0)) && !presses_card(Act::Section(0)));
     }
 
     #[test]

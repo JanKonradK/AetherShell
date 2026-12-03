@@ -187,6 +187,8 @@ pub struct WindowState {
     pub hub: Option<SavedPos>,
     pub launcher: Option<SavedPos>,
     pub settings: Option<SavedPos>,
+    /// The v5.1 "Clock and date moved to the center" notice in Settings was dismissed.
+    pub bar_notice_dismissed: bool,
 }
 
 impl WindowState {
@@ -238,6 +240,9 @@ impl WindowState {
                 ));
             }
         }
+        if self.bar_notice_dismissed {
+            out.push_str("\n[notices]\nbar_v51 = true\n");
+        }
         out
     }
 
@@ -252,12 +257,22 @@ impl WindowState {
         let mut tables: [(&str, Partial); 3] =
             [("hub", Partial::default()), ("launcher", Partial::default()), ("settings", Partial::default())];
         let mut current: Option<usize> = None;
+        let (mut notices, mut bar_notice_dismissed) = (false, false);
         for line in s.lines().map(str::trim) {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 current = tables.iter().position(|(n, _)| *n == name.trim());
+                notices = name.trim() == "notices";
+                continue;
+            }
+            if notices {
+                if let Some((key, value)) = line.split_once('=') {
+                    if key.trim() == "bar_v51" {
+                        bar_notice_dismissed = value.trim() == "true";
+                    }
+                }
                 continue;
             }
             let (Some(i), Some((key, value))) = (current, line.split_once('=')) else { continue };
@@ -274,7 +289,7 @@ impl WindowState {
             (Some(monitor), Some(fx), Some(fy)) if fx.is_finite() && fy.is_finite() => Some(SavedPos { monitor, fx, fy }),
             _ => None,
         });
-        Self { hub, launcher, settings }
+        Self { hub, launcher, settings, bar_notice_dismissed }
     }
 }
 
@@ -378,8 +393,12 @@ mod tests {
             hub: Some(SavedPos { monitor: r#"\\.\DISPLAY1 "x""#.into(), fx: 0.25, fy: 0.125 }),
             launcher: None,
             settings: Some(SavedPos { monitor: r"\\.\DISPLAY2".into(), fx: -0.5, fy: 1.0 }),
+            bar_notice_dismissed: true,
         };
         assert_eq!(WindowState::from_toml(&s.to_toml()), s);
+        let kept = WindowState { bar_notice_dismissed: false, ..s.clone() };
+        assert!(!kept.to_toml().contains("notices") && WindowState::from_toml(&kept.to_toml()) == kept);
+        assert!(!WindowState::from_toml("[notices]\nbar_v51 = false\n").bar_notice_dismissed);
         assert_eq!(WindowState::from_toml("[hub]\nmonitor = 3\nfx = 1\nfy = 1\n[nope]\nfx = 2"), WindowState::default());
         assert!(WindowState::path().is_none_or(|p| p.ends_with(r"AetherShell\state.toml")));
         let dir = std::env::temp_dir().join(format!("aether-window-move-{}", std::process::id()));

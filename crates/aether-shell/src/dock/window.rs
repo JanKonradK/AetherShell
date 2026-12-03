@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use aether_types::{DesignTokens, DockAppItem, DockPosition, HubTab, LauncherMode, ThemePalette};
@@ -42,7 +42,7 @@ use super::layout::{self, DockGeom, Screen, LABEL_H, LABEL_PAD_X, LIFT};
 use super::menu::{self, DockMenu, DockMenuAction};
 use super::render::{self, LabelView, TileArt, TileView, GLYPH_APPS, GLYPH_MORE, GLYPH_TRASH};
 use super::stacks::{self, PopKind, Popover};
-use super::state::{build_groups, build_tiles, CycleRing, DockGroup, DockStack, Launching, StackKind, Tile, TileKey};
+use super::state::{build_groups, build_tiles, nth_app, CycleRing, DockGroup, DockStack, Launching, StackKind, Tile, TileKey};
 use super::drag::DragState;
 use crate::app;
 use crate::appbar::{self, Monitor};
@@ -113,7 +113,7 @@ fn window_cache() -> &'static Mutex<Option<Vec<DockAppItem>>> {
 #[derive(Default)]
 pub(super) struct LabelState {
     pub key: Option<TileKey>,
-    pub text: String,
+    pub text: Arc<str>,
     pub pill: SelectionPill,
     pub fade: Spring,
     /// Last time a label was visible (warm window).
@@ -122,13 +122,51 @@ pub(super) struct LabelState {
     pub pending: Option<TileKey>,
 }
 
-/// Paint signatures for dirty-rect presents.
+/// Paint signatures for dirty-rect presents, plus buffers reused across frames.
 #[derive(Default)]
 struct PaintCache {
     statics: u64,
     tiles: HashMap<TileKey, (u64, Rect)>,
+    /// Next frame's signatures (swapped with `tiles`, so neither map reallocates).
+    next: HashMap<TileKey, (u64, Rect)>,
     label: Option<(u64, Rect)>,
     full: bool,
+    /// Per-tile hover amounts (magnification input), reused.
+    hover: Vec<f32>,
+    /// Baked shadow commands for `(body, radius px, dpi)`.
+    shadow_cmds: Option<((i32, i32, i32, i32), i32, u32, Arc<[Cmd]>)>,
+}
+
+/// Icon-store identities of the stack art. Rebuilt only when the newest screenshot list, the
+/// newest downloads or the reported capture change (a pointer / hash check per frame).
+#[derive(Default)]
+struct StackArtKeys {
+    fingerprint: Option<u64>,
+    /// Newest screenshot `(path, "thumb:" identity)`.
+    shot: Option<(String, String)>,
+    /// Newest (up to 3) downloads `(path, "file:" identity)`, newest first.
+    files: Vec<(String, String)>,
+}
+
+impl StackArtKeys {
+    fn refresh(&mut self, reported_shot: Option<&String>) {
+        let fp = stacks::art_fingerprint(reported_shot);
+        if self.fingerprint == Some(fp) {
+            return;
+        }
+        self.fingerprint = Some(fp);
+        self.shot = stacks::latest_path(reported_shot, StackKind::Screenshots).map(|p| {
+            let ident = format!("thumb:{}", p.to_ascii_lowercase());
+            (p, ident)
+        });
+        self.files = stacks::newest_downloads(3)
+            .into_iter()
+            .map(|p| {
+                let ident = format!("file:{}", p.to_ascii_lowercase());
+                (p, ident)
+            })
+            .collect();
+    }
 }
 
 /// Everything the Dock owns (UI thread only).
@@ -143,8 +181,9 @@ pub(super) struct DockState {
     /// Reserved AppBar strip (locked Dock).
     reserved: Option<RECT>,
     appbar: bool,
-    pub groups: Vec<DockGroup>,
-    pub geom: Option<DockGeom>,
+    /// Shared snapshot: paint clones the `Arc`, never the groups.
+    pub groups: Arc<Vec<DockGroup>>,
+    pub geom: Option<Arc<DockGeom>>,
     /// Presented canvas origin (screen px, including the reveal offset).
     pub origin: (i32, i32),
     cap: usize,
@@ -172,6 +211,7 @@ pub(super) struct DockState {
     pub kb: Option<KbSession>,
     fs_hidden: bool,
     paint_cache: PaintCache,
+    stack_art: StackArtKeys,
     shadow: Option<(i32, u32, BakedShadow)>,
     holds: u32,
     recycle: Option<aether_system::recycle::RecycleWatch>,
@@ -190,7 +230,7 @@ impl Default for DockState {
             monitor: Monitor::default(),
             reserved: None,
             appbar: false,
-            groups: Vec::new(),
+            groups: Arc::default(),
             geom: None,
             origin: (0, 0),
             cap: 0,
@@ -218,6 +258,7 @@ impl Default for DockState {
             kb: None,
             fs_hidden: false,
             paint_cache: PaintCache::default(),
+            stack_art: StackArtKeys::default(),
             shadow: None,
             holds: 0,
             recycle: None,
@@ -366,8 +407,9 @@ pub fn show() {
         s.policy.locked = locked;
         s.fs_hidden = false;
         if s.groups.is_empty() {
-            s.groups = build_groups(&cfg.dock.pin_apps, cached.unwrap_or_default());
-            apply_names(&mut s.groups);
+            let mut groups = build_groups(&cfg.dock.pin_apps, cached.unwrap_or_default());
+            apply_names(&mut groups);
+            s.groups = Arc::new(groups);
         }
         s.paint_cache.full = true;
     });
@@ -473,8 +515,9 @@ pub fn refresh_config() {
             Some(v) => v.clone(),
             None => s.groups.iter().flat_map(|g| g.windows.clone()).collect(),
         };
-        s.groups = build_groups(&cfg.dock.pin_apps, mru_sorted(running));
-        apply_names(&mut s.groups);
+        let mut groups = build_groups(&cfg.dock.pin_apps, mru_sorted(running));
+        apply_names(&mut groups);
+        s.groups = Arc::new(groups);
         s.paint_cache.full = true;
         if moved {
             s.cap = 0;
@@ -689,7 +732,7 @@ fn aumid_fn() -> Option<GetAumidFn> {
     raw.map(|p| unsafe { std::mem::transmute::<usize, GetAumidFn>(p) })
 }
 
-fn query_exe(pid: u32) -> Option<String> {
+pub(crate) fn query_exe(pid: u32) -> Option<String> {
     // SAFETY: transient handle closed before returning.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -771,6 +814,19 @@ fn request_windows() {
     });
 }
 
+/// Sorts `windows` most-recently-used first with the Dock's MRU (shared with the Win+W picker);
+/// windows never activated keep their Z-order behind the known ones.
+pub(crate) fn sort_by_mru(windows: &mut [windows_ctl::TopWindow]) {
+    MRU.with(|m| m.borrow().sort(windows));
+}
+
+/// App name of `pid` for the window picker: the exe stem, never a path.
+pub(crate) fn app_name_of(pid: u32) -> String {
+    query_exe(pid)
+        .and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
 /// Orders windows most-recently-used first and marks the foreground one active.
 fn mru_sorted(mut items: Vec<DockAppItem>) -> Vec<DockAppItem> {
     // SAFETY: stateless query.
@@ -800,7 +856,7 @@ fn mru_sorted(mut items: Vec<DockAppItem>) -> Vec<DockAppItem> {
 
 fn apply_names(groups: &mut [DockGroup]) {
     for g in groups {
-        if let Some(n) = dock_icons::resolved_name(&g.identity()) {
+        if let Some(n) = dock_icons::resolved_name(g.ident()) {
             g.display_name = n;
         }
     }
@@ -817,8 +873,8 @@ fn on_windows_ready() {
             apply_names(&mut g);
             g
         };
-        let changed = groups != s.groups;
-        s.groups = groups;
+        let changed = groups != *s.groups;
+        s.groups = Arc::new(groups);
         let running: Vec<String> = s.groups.iter().filter(|g| g.is_running()).map(|g| g.identity()).collect();
         let settled = s.launching.settle(|id| running.iter().any(|r| r == id), now);
         s.flash.retain(|k| s.groups.iter().any(|g| g.key() == *k && g.is_running()));
@@ -856,7 +912,7 @@ fn on_foreground(fg: HWND) {
     }
     let changed = with_dock(|s| {
         let mut changed = false;
-        for g in &mut s.groups {
+        for g in Arc::make_mut(&mut s.groups).iter_mut() {
             let mut has = false;
             for w in &mut g.windows {
                 let a = w.hwnd == raw;
@@ -985,7 +1041,7 @@ pub(super) fn relayout() {
             groups.iter().find(|x| x.key() == k).is_some_and(|x| x.is_running() || x.open_with_exe().is_some())
         });
         s.drop_targets = targets;
-        s.geom = Some(g);
+        s.geom = Some(Arc::new(g));
         zones
     });
     if let Some(z) = zones {
@@ -1000,7 +1056,7 @@ fn indicator_target(s: &DockState, key: TileKey) -> Option<(f32, u32)> {
     if s.flash.contains(&key) {
         return Some((layout::IND_ACTIVE, pal.warn));
     }
-    if s.launching.is_launching(&g.identity(), Instant::now()) && !g.is_running() {
+    if s.launching.is_launching(g.ident(), Instant::now()) && !g.is_running() {
         return Some((layout::IND_INACTIVE, pal.muted));
     }
     if !g.is_running() {
@@ -1111,16 +1167,19 @@ fn is_dark(pal: &ThemePalette) -> bool {
 
 /// Art of an app tile; `true` when a timed placeholder needs a repaint later.
 fn app_art(s: &mut DockState, g: &DockGroup, px: u32, pal: &ThemePalette, now: Instant) -> (TileArt, bool, bool) {
-    let ident = g.identity();
+    let ident = g.ident();
     let dark_plate = |ident: &str| is_dark(pal) && dock_icons::icon_luma(ident).is_some_and(|l| l < 0.2);
     let monogram = || {
         let seed = dock_icons::monogram_seed(&g.display_name);
         TileArt::Monogram { initial: seed.initial, color: monogram_color(pal, seed.hue) }
     };
-    match s.icons.slot(&ident, px).cloned() {
-        Some(Slot::Ready(icon)) => (TileArt::Icon(icon), dark_plate(&ident), false),
+    match s.icons.slot(ident, px).cloned() {
+        Some(Slot::Ready(icon)) => (TileArt::Icon(icon), dark_plate(ident), false),
         Some(Slot::Pending) => {
-            let since = *s.icon_since.entry(ident).or_insert(now);
+            let since = match s.icon_since.get(ident) {
+                Some(t) => *t,
+                None => *s.icon_since.entry(ident.to_string()).or_insert(now),
+            };
             if now.saturating_duration_since(since) >= ICON_TIMEOUT {
                 (monogram(), false, false)
             } else {
@@ -1129,11 +1188,11 @@ fn app_art(s: &mut DockState, g: &DockGroup, px: u32, pal: &ThemePalette, now: I
         }
         Some(Slot::Failed(at)) if at.elapsed() < FAILED_RETRY => (monogram(), false, false),
         _ => {
-            let job = dock_icons::app_icon_job(ident.clone(), g.spec.clone(), g.windows.first().cloned());
-            match s.icons.request(&ident, px, job) {
-                Some(icon) => (TileArt::Icon(icon), dark_plate(&ident), false),
+            let job = dock_icons::app_icon_job(ident.to_string(), g.spec.clone(), g.windows.first().cloned());
+            match s.icons.request(ident, px, job) {
+                Some(icon) => (TileArt::Icon(icon), dark_plate(ident), false),
                 None => {
-                    s.icon_since.insert(ident, now);
+                    s.icon_since.insert(ident.to_string(), now);
                     (TileArt::Placeholder, false, true)
                 }
             }
@@ -1160,61 +1219,78 @@ pub(super) fn paint() {
     if hwnd.is_invalid() {
         return;
     }
-    let cfg = app::config();
-    let tokens = DesignTokens::from_config(&cfg);
-    let pal = cfg.theme.palette();
+    let tokens = app::tokens();
+    let pal = app::config().theme.palette();
     let now = Instant::now();
     let pending_icon = app::with_app(|a| {
         with_dock(|s| {
             if !s.visible && s.reveal.is_hidden() {
                 return false;
             }
+            // Snapshots: `Arc` clones, never the geometry, the tiles or the groups.
             let Some(g) = s.geom.clone() else { return false };
+            let groups = s.groups.clone();
             let scale = g.scale();
             let px = ui_icons::px_bucket((g.icon * scale).round() as u32);
             let mut waiting = false;
             let mut views: Vec<TileView> = Vec::with_capacity(g.tiles.len());
             let drop_hover = s.drop_hover;
             let kb_sel = s.kb.as_ref().map(|k| k.sel);
-            for (t, rest) in g.tiles.clone() {
+            let dragged = s.drag.as_ref().map(|d| d.key);
+            // Hover amounts feed the scale-only magnification (off with animations off).
+            let mut hover_amt = std::mem::take(&mut s.paint_cache.hover);
+            hover_amt.clear();
+            hover_amt.extend(g.tiles.iter().map(|(t, _)| {
+                let k = t.key;
+                if !s.motion.enabled || dragged.is_some() || s.pop.open.is_some() || s.menu_open {
+                    0.0
+                } else {
+                    s.motion.get((k, CH_HOVER))
+                }
+            }));
+            s.stack_art.refresh(s.stacks[StackKind::Screenshots.index()].latest.as_ref());
+            for (i, &(t, rest)) in g.tiles.iter().enumerate() {
                 let k = t.key;
                 let hover = s.motion.get((k, CH_HOVER)).max(if drop_hover == Some(k) { 1.0 } else { 0.0 });
                 let press = s.motion.get((k, CH_PRESS));
                 let bounce = s.motion.get((k, CH_BOUNCE));
                 let (mut lift, mut alpha) = (LIFT * hover + bounce.max(-2.0), 1.0);
                 let mut main = s.slots.get(k).unwrap_or(rest);
+                let mut magnify = render::magnification(&hover_amt, i);
                 if let Some(d) = s.drag.as_ref().filter(|d| d.key == k) {
                     (lift, alpha) = d.look();
                     main = d.main;
+                    magnify = 1.0;
                 }
                 let (art, plate) = match k {
-                    TileKey::App(_) => match s.groups.iter().find(|x| x.key() == k).cloned() {
-                        Some(grp) => {
-                            let (art, plate, w) = app_art(s, &grp, px, &pal, now);
-                            waiting |= w;
-                            (art, plate)
+                    TileKey::App(_) => {
+                        let grp = t.group.and_then(|gi| groups.get(gi)).filter(|x| x.key() == k).or_else(|| groups.iter().find(|x| x.key() == k));
+                        match grp {
+                            Some(grp) => {
+                                let (art, plate, w) = app_art(s, grp, px, &pal, now);
+                                waiting |= w;
+                                (art, plate)
+                            }
+                            None => (TileArt::Placeholder, false),
                         }
-                        None => (TileArt::Placeholder, false),
-                    },
+                    }
                     TileKey::Apps => (TileArt::Glyph { glyph: GLYPH_APPS, ink: pal.text }, false),
                     TileKey::More => (TileArt::Glyph { glyph: GLYPH_MORE, ink: pal.text }, false),
                     TileKey::Trash => (TileArt::Glyph { glyph: GLYPH_TRASH, ink: if s.trash_items > 0 { pal.text } else { pal.muted } }, false),
                     TileKey::Stack(StackKind::Screenshots) => {
-                        let latest = stacks::latest_path(s.stacks[StackKind::Screenshots.index()].latest.as_ref(), StackKind::Screenshots);
-                        let thumb = latest.and_then(|p| {
-                            let ident = format!("thumb:{}", p.to_ascii_lowercase());
-                            cached_icon(&mut s.icons, &ident, px, || dock_icons::thumb_job(p))
-                        });
+                        let thumb = match &s.stack_art.shot {
+                            Some((p, ident)) => cached_icon(&mut s.icons, ident, px, || dock_icons::thumb_job(p.clone())),
+                            None => None,
+                        };
                         (TileArt::Pile(thumb), false)
                     }
                     TileKey::Stack(StackKind::Downloads) => {
-                        let files: Vec<CachedIcon> = stacks::newest_downloads(3)
-                            .into_iter()
-                            .filter_map(|p| {
-                                let ident = format!("file:{}", p.to_ascii_lowercase());
-                                cached_icon(&mut s.icons, &ident, px, || dock_icons::file_icon_job(p))
-                            })
-                            .collect();
+                        let mut files: Vec<CachedIcon> = Vec::with_capacity(s.stack_art.files.len());
+                        for (p, ident) in &s.stack_art.files {
+                            if let Some(ic) = cached_icon(&mut s.icons, ident, px, || dock_icons::file_icon_job(p.clone())) {
+                                files.push(ic);
+                            }
+                        }
                         (TileArt::Files(files), false)
                     }
                 };
@@ -1229,6 +1305,7 @@ pub(super) fn paint() {
                     rest,
                     lift,
                     scale: 1.0 - render::PRESS_SQUISH * press,
+                    magnify,
                     alpha,
                     art,
                     plate,
@@ -1237,19 +1314,29 @@ pub(super) fn paint() {
                     selected: kb_sel == Some(k),
                 });
             }
+            s.paint_cache.hover = hover_amt;
             let label = s.label.pill.rect().filter(|_| s.label.fade.value() > 0.01 && !s.label.text.is_empty()).map(|rect| LabelView {
                 rect,
                 text: s.label.text.clone(),
                 alpha: s.label.fade.value().clamp(0.0, 1.0),
             });
-            // Baked shadow for the body (rebuilt on radius / DPI changes only).
+            // Baked shadow for the body (rebuilt on radius / DPI changes only; its commands on
+            // body moves only).
             let r = render::surface_radius(&tokens, &g);
             let radius_px = (r * scale).round() as i32;
             if s.shadow.as_ref().is_none_or(|(rp, dpi, _)| *rp != radius_px || *dpi != g.dpi) {
                 s.shadow = Some((radius_px, g.dpi, BakedShadow::new(radius_px, g.dpi, tokens.shadow_strength)));
+                s.paint_cache.shadow_cmds = None;
             }
-            let shadow: Vec<Cmd> = s.shadow.as_ref().map(|(_, _, b)| b.cmds(g.body)).unwrap_or_default();
-            let dragged = s.drag.as_ref().map(|d| d.key);
+            let body_key = |b: Rect| ((b.x * 64.0) as i32, (b.y * 64.0) as i32, (b.w * 64.0) as i32, (b.h * 64.0) as i32);
+            let shadow: Arc<[Cmd]> = match &s.paint_cache.shadow_cmds {
+                Some((bk, rp, dpi, cmds)) if *bk == body_key(g.body) && *rp == radius_px && *dpi == g.dpi => cmds.clone(),
+                _ => {
+                    let cmds: Arc<[Cmd]> = s.shadow.as_ref().map(|(_, _, b)| b.cmds(g.body)).unwrap_or_default().into();
+                    s.paint_cache.shadow_cmds = Some((body_key(g.body), radius_px, g.dpi, cmds.clone()));
+                    cmds
+                }
+            };
             let canvas = render::build(&tokens, &g, &views, dragged, label.as_ref(), &shadow);
 
             // Dirty region: static layer signature, then per-tile and label signatures.
@@ -1279,7 +1366,8 @@ pub(super) fn paint() {
                     None => r,
                 })
             };
-            let mut next_tiles = HashMap::with_capacity(views.len());
+            let mut next_tiles = std::mem::take(&mut cache.next);
+            next_tiles.clear();
             for v in &views {
                 let sig = v.sig();
                 let b = v.bounds(&g);
@@ -1307,7 +1395,7 @@ pub(super) fn paint() {
                     grow(r);
                 }
             }
-            cache.tiles = next_tiles;
+            cache.next = std::mem::replace(&mut cache.tiles, next_tiles);
             cache.label = next_label;
             cache.statics = statics;
             cache.full = false;
@@ -1426,7 +1514,7 @@ pub(super) fn show_label(key: TileKey, snap: bool) {
         s.label.pill.set_animate(animate);
         s.label.pill.to(rect);
         s.label.key = Some(key);
-        s.label.text = text;
+        s.label.text = text.into();
         s.label.pending = None;
         fade_label(s, 1.0);
         s.label.last_shown = Some(Instant::now());
@@ -1687,7 +1775,7 @@ fn run_action(action: DockMenuAction) {
             app::sync_hot_corners();
             refresh_config();
         }
-        DockMenuAction::Settings => crate::settings_window::open_section("dock"),
+        DockMenuAction::Settings => crate::settings_window::open_section(crate::settings_window::SettingsSection::Desktop),
         DockMenuAction::Group(i) => {
             if let Some(k) = with_dock(|s| s.groups.get(i).map(|g| g.key())).flatten() {
                 click_tile(k);
@@ -1711,7 +1799,7 @@ fn run_action(action: DockMenuAction) {
 
 // ---- Actions ---------------------------------------------------------------------------------
 
-pub(super) fn activate_window(raw: isize) {
+pub(crate) fn activate_window(raw: isize) {
     let target = HWND(raw as *mut _);
     // SAFETY: activating an existing user window.
     unsafe {
@@ -1827,6 +1915,42 @@ fn click_app(key: TileKey) {
                 activate_window(g.windows[0].hwnd);
             }
         }
+    }
+}
+
+/// Win+1..9 (`index` `0..=8` = the digit minus one): the n-th visible app tile, as on the Windows
+/// taskbar. Not running → launch; in front → minimize (one window) or the next window (several);
+/// otherwise its most recent window. Works while the Dock is hidden or off (pins + live windows).
+pub fn activate_index(index: u8) {
+    let cfg = app::config();
+    let key = with_dock(|s| {
+        if s.groups.is_empty() {
+            let running = window_cache().lock().clone().unwrap_or_else(enumerate_windows);
+            let mut groups = build_groups(&cfg.dock.pin_apps, mru_sorted(running));
+            apply_names(&mut groups);
+            s.groups = Arc::new(groups);
+        }
+        match &s.geom {
+            Some(g) => {
+                let tiles: Vec<Tile> = g.tiles.iter().map(|(t, _)| *t).collect();
+                nth_app(&tiles, usize::from(index))
+            }
+            None => nth_app(&build_tiles(&s.groups, &cfg.dock, false), usize::from(index)),
+        }
+    })
+    .flatten();
+    let Some(key) = key else { return };
+    let Some(g) = with_dock(|s| s.group(key).cloned()).flatten() else { return };
+    with_dock(|s| s.cycle.reset());
+    match (g.windows.len(), g.is_active()) {
+        (0, _) => {
+            if let Some(t) = g.launch_target() {
+                launch(key, t, g.identity());
+            }
+        }
+        (1, true) if !g.windows[0].is_minimized => minimize_window(g.windows[0].hwnd),
+        (n, true) if n > 1 => cycle(key, true),
+        _ => activate_window(g.windows[0].hwnd),
     }
 }
 
@@ -2007,7 +2131,7 @@ pub fn drain_icons() {
     let changed = with_dock(|s| {
         let changed = s.icons.drain();
         if changed {
-            apply_names(&mut s.groups);
+            apply_names(Arc::make_mut(&mut s.groups).as_mut_slice());
         }
         changed
     });
@@ -2149,6 +2273,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paced_frames_release_once_hover_label_and_magnification_settle() {
+        with_dock(|s| {
+            s.visible = true;
+            s.motion.enabled = true;
+            s.slots.set_animate(true);
+            s.label.pill.set_animate(true);
+            // Hover lift + magnification, a press, the label fade and pill glide all in flight.
+            s.motion.to((TileKey::Apps, CH_HOVER), 1.0, preset::HOVER);
+            s.motion.to((TileKey::Trash, CH_PRESS), 1.0, preset::PRESS);
+            s.label.fade.set(1.0);
+            s.label.pill.to(Rect::new(0.0, 0.0, 80.0, 28.0));
+            s.label.pill.to(Rect::new(60.0, 0.0, 80.0, 28.0));
+        });
+        FRAMES_ON.store(true, Ordering::Release);
+        frame::request(Client::Dock, RateCap::Monitor);
+        let mut n = 0;
+        while FRAMES_ON.load(Ordering::Acquire) {
+            on_frame(FrameInfo { dt: 1.0 / 60.0, hz: 60.0, frame: n });
+            n += 1;
+            assert!(n < 120, "settles within 2 s");
+        }
+        crate::control_center::pop::test_util::assert_zero_subscribers();
+    }
 
     fn mon(l: i32, t: i32, r: i32, b: i32) -> Monitor {
         Monitor { rect: RECT { left: l, top: t, right: r, bottom: b }, work: RECT { left: l, top: t, right: r, bottom: b - 48 }, dpi: 96, ..Monitor::default() }

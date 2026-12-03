@@ -1,8 +1,8 @@
 //! Searchable catalog of every setting and its binding onto [`Config`].
 
 use aether_types::{
-    BarEdge, Config, CornerAction, DesignTokens, DockPosition, SettingKind, SettingSpec,
-    SettingValue, SurfaceStyle, TaskbarMode, ThemeName,
+    BarEdge, BarLayoutConfig, Config, CornerAction, DesignTokens, DockPosition, QuickActionPref, SettingKind,
+    SettingSpec, SettingValue, SurfaceStyle, TaskbarMode, ThemeName,
 };
 
 use super::appearance;
@@ -29,7 +29,14 @@ pub static SECTIONS: &[Section] = &[
     section("advanced", "Advanced", "\u{E713}"),
 ];
 
+/// Index of a section by its id or an entry-point alias (`"quick_setup"`, `"top_bar"`).
 pub fn section_index(id: &str) -> Option<usize> {
+    let id = match id {
+        "quick_setup" => "quick",
+        "top_bar" => "bar",
+        "dock" => "desktop",
+        other => other,
+    };
     SECTIONS.iter().position(|s| s.id == id)
 }
 
@@ -80,6 +87,19 @@ const CORNER_VALUES: &[CornerAction] = &[
 ];
 const DOCK_POS: Choices = &[("bottom", "Bottom"), ("left", "Left"), ("right", "Right")];
 const DOCK_POS_VALUES: &[DockPosition] = &[DockPosition::Bottom, DockPosition::Left, DockPosition::Right];
+/// Center action (`[bar_layout] quick_action`).
+const QUICK: Choices = &[
+    ("auto", "Auto (most used)"),
+    ("captures", "Screenshots"),
+    ("lens", "Screen Lens"),
+    ("clipboard", "Clipboard"),
+    ("files", "Files"),
+    ("media", "Media"),
+    ("notes", "Notes"),
+    ("none", "None"),
+];
+/// Bar layout presets; `custom` is derived, never applied.
+const LAYOUTS: Choices = &[("minimal", "Minimal"), ("telemetry", "Telemetry"), ("custom", "Custom")];
 /// The v5 Dock icon grid.
 const DOCK_ICONS: Choices = &[("40", "40"), ("48", "48"), ("56", "56")];
 const DOCK_ICON_VALUES: &[f32] = &[40.0, 48.0, 56.0];
@@ -119,8 +139,8 @@ const TOGGLE: SettingKind = SettingKind::Toggle;
 /// Every setting, in display order within its section.
 pub static SPECS: &[SettingSpec] = &[
     // ---- Quick setup (drawn as preset cards) ----
-    spec("preset.companion", "quick", "Companion", "AetherShell next to Windows; every Windows replacement off", &["preset", "default", "safe", "untouched"], action("Use")),
-    spec("preset.clean_desktop", "quick", "Clean desktop", "Replaces the taskbar, Start and Search, with the App Dock", &["preset", "taskbar", "dock", "replace", "start"], action("Review")),
+    spec("preset.full_shell", "quick", "Full Shell", "Hides the taskbar, Start, Search, desktop icons and Windows pop-ups", &["preset", "taskbar", "dock", "replace", "start", "hide windows", "zero"], action("Hide Windows")),
+    spec("preset.companion", "quick", "Companion", "AetherShell next to Windows; every Windows replacement off", &["preset", "default", "safe", "untouched", "restore windows"], action("Restore Windows")),
     spec("preset.gamer", "quick", "Gamer", "Gaming and OBS on the bar; nothing in Windows changes", &["preset", "games", "obs", "fps"], action("Use")),
     // ---- Appearance ----
     spec("theme", "appearance", "Theme", "Color palette for every surface", &["color", "palette", "dark", "accent"], select(THEMES)),
@@ -139,8 +159,11 @@ pub static SPECS: &[SettingSpec] = &[
     spec("appearance.shadow_strength", "appearance", "Shadow strength", "", &["depth", "elevation"], slider(0.0, 1.5, 0.1, "x")),
     spec("animations_enabled", "appearance", "Animations", "", &["hover", "island", "motion", "reduce"], TOGGLE),
     // ---- Bar ----
+    spec("bar.quick_action", "bar", "Center action", "", &["quick action", "screenshots", "lens", "clipboard", "most used"], select(QUICK)),
+    spec("bar.layout_preset", "bar", "Layout", "", &["minimal", "telemetry", "cpu", "custom", "preset"], select(LAYOUTS)),
     spec("bar.layout", "bar", "Bar layout", "Reorder, move, hide and relabel modules", &["modules", "pills", "zone", "icon", "composer"], action("Open composer")),
-    spec("bar.reset", "bar", "Reset bar layout", "", &["default", "modules", "order", "restore"], action("Reset bar layout")),
+    spec("bar.reset", "bar", "Reset bar layout", "", &["default", "modules", "order", "restore"], action("Reset\u{2026}")),
+    spec("bar.clear_usage", "bar", "Clear usage history", "What the center action learned from your use", &["usage", "privacy", "history", "quick action"], action("Clear")),
     spec("edge", "bar", "Screen edge", "", &["dock", "position", "top", "bottom"], select(EDGES)),
     spec("show_seconds", "bar", "Show seconds", "", &["clock", "time"], TOGGLE),
     // ---- Launcher ----
@@ -180,6 +203,16 @@ pub static SPECS: &[SettingSpec] = &[
         elevated_note: ELEVATED,
         ..spec("desktop.replace_win_s", "desktop", "Replace Win+S", "Open the launcher instead of Search", &["search", "keyboard", "opt-in"], TOGGLE)
     },
+    SettingSpec {
+        elevated_note: ELEVATED,
+        ..spec("desktop.shell_chords", "desktop", "Windows shortcuts", "Win+A, Win+N, Win+V and Win+1\u{2026}9 open AetherShell", &["chords", "keyboard", "win+a", "win+w", "opt-in"], TOGGLE)
+    },
+    spec("desktop.hide_desktop_icons", "desktop", "Hide desktop icons", "", &["icons", "desktop", "clean", "opt-in"], TOGGLE),
+    SettingSpec {
+        elevated_note: ELEVATED,
+        ..spec("desktop.replace_osd", "desktop", "Volume indicator", "Volume and media keys show the AetherShell indicator", &["osd", "volume", "brightness", "media keys", "opt-in"], TOGGLE)
+    },
+    spec("desktop.pass_media_keys", "desktop", "Media keys reach Windows", "Play, pause and skip go to the Windows media controls", &["osd", "media keys", "smtc"], TOGGLE),
     spec("desktop.win_n_button", "desktop", "Win+N button", "Notification center button on the bar", &["notification", "opt-in"], TOGGLE),
     spec("hot_corners.enabled", "desktop", "Hot corners", "Run an action by pushing the pointer into a screen corner", &["edge", "mouse", "opt-in"], TOGGLE),
     spec("hot_corners.top_left", "desktop", "Top-left corner", "", &["edge", "hot corner", "action"], select(CORNERS)),
@@ -246,6 +279,8 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "appearance.shadow_strength" => Float(cfg.appearance.shadow_strength),
         "animations_enabled" => Bool(cfg.animations_enabled),
         "edge" => choice(EDGES, EDGE_VALUES, &cfg.edge),
+        "bar.quick_action" => SettingValue::Choice(cfg.bar_layout.quick_action.key().into()),
+        "bar.layout_preset" => SettingValue::Choice(layout_preset(&cfg.bar_layout).into()),
         "show_seconds" => Bool(cfg.show_seconds),
         "launcher_hotkey" => Text(cfg.launcher_hotkey.clone()),
         "lens_hotkey" => Text(cfg.lens_hotkey.clone()),
@@ -272,6 +307,10 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "replace_win_key" => Bool(cfg.replace_win_key),
         "desktop.replace_win_s" => Bool(cfg.desktop.replace_win_s),
         "desktop.win_n_button" => Bool(cfg.desktop.win_n_button),
+        "desktop.shell_chords" => Bool(cfg.desktop.shell_chords),
+        "desktop.hide_desktop_icons" => Bool(cfg.desktop.hide_desktop_icons),
+        "desktop.replace_osd" => Bool(cfg.desktop.replace_osd),
+        "desktop.pass_media_keys" => Bool(cfg.desktop.pass_media_keys),
         "hot_corners.enabled" => Bool(cfg.hot_corners.enabled),
         "hot_corners.top_left" => choice(CORNERS, CORNER_VALUES, &cfg.hot_corners.top_left),
         "hot_corners.top_right" => choice(CORNERS, CORNER_VALUES, &cfg.hot_corners.top_right),
@@ -285,6 +324,33 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "dock.trash" => Bool(cfg.dock.trash),
         _ => return None,
     })
+}
+
+/// Which layout preset `layout` matches: `"minimal"`, `"telemetry"` or `"custom"`. Module lists
+/// compare exactly; the center action choice is not part of a layout.
+pub fn layout_preset(layout: &BarLayoutConfig) -> &'static str {
+    if layout.modules == BarLayoutConfig::v51_default().modules {
+        "minimal"
+    } else if layout.modules == BarLayoutConfig::telemetry().modules {
+        "telemetry"
+    } else {
+        "custom"
+    }
+}
+
+/// Applies a layout preset's modules (keeping the center action); `custom` is never applied.
+pub fn apply_layout_preset(layout: &mut BarLayoutConfig, key: &str) -> bool {
+    let next = match key {
+        "minimal" => BarLayoutConfig::v51_default(),
+        "telemetry" => BarLayoutConfig::telemetry(),
+        _ => return false,
+    };
+    if layout.modules == next.modules {
+        return false;
+    }
+    layout.modules = next.modules;
+    layout.version = next.version;
+    true
 }
 
 /// Nearest step of the Dock icon grid (older configs store e.g. 44).
@@ -307,6 +373,7 @@ pub fn hidden_note(cfg: &Config, id: &str) -> Option<&'static str> {
             (cfg.dock.enabled, "Applies when App Dock is on")
         }
         "media.replay_toast_secs" => (cfg.media.replay_toast_enabled, "Applies when Replay toast is on"),
+        "desktop.pass_media_keys" => (cfg.desktop.replace_osd, "Applies when Volume indicator is on"),
         // Matches `ObsController::connect`.
         "obs.port" => {
             (!(cfg.obs.auto_read_ws_config && is_loopback(&cfg.obs.host)), "Read from the OBS config")
@@ -400,6 +467,10 @@ fn set_bool(cfg: &mut Config, id: &str, b: bool) -> bool {
         "replace_win_key" => &mut cfg.replace_win_key,
         "desktop.replace_win_s" => &mut cfg.desktop.replace_win_s,
         "desktop.win_n_button" => &mut cfg.desktop.win_n_button,
+        "desktop.shell_chords" => &mut cfg.desktop.shell_chords,
+        "desktop.hide_desktop_icons" => &mut cfg.desktop.hide_desktop_icons,
+        "desktop.replace_osd" => &mut cfg.desktop.replace_osd,
+        "desktop.pass_media_keys" => &mut cfg.desktop.pass_media_keys,
         "hot_corners.enabled" => &mut cfg.hot_corners.enabled,
         "dock.enabled" => &mut cfg.dock.enabled,
         "dock.stacks" => &mut cfg.dock.stacks,
@@ -423,6 +494,18 @@ fn set_choice(cfg: &mut Config, id: &str, v: &SettingValue) -> bool {
         "hot_corners.bottom_right" => assign(CORNERS, CORNER_VALUES, v, &mut hc.bottom_right),
         "dock.position" => assign(DOCK_POS, DOCK_POS_VALUES, v, &mut cfg.dock.position),
         "dock.icon_size" => assign(DOCK_ICONS, DOCK_ICON_VALUES, v, &mut cfg.dock.icon_size),
+        "bar.quick_action" => {
+            let SettingValue::Choice(key) = v else { return false };
+            if !QUICK.iter().any(|c| c.0 == key) {
+                return false;
+            }
+            let next = QuickActionPref::from_key(key);
+            std::mem::replace(&mut cfg.bar_layout.quick_action, next.clone()) != next
+        }
+        "bar.layout_preset" => match v {
+            SettingValue::Choice(key) => apply_layout_preset(&mut cfg.bar_layout, key),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -472,7 +555,11 @@ mod tests {
             ("rivatuner", "gaming.rtss_exe"),
             ("auto search", "lens_auto_search"),
             ("recycle", "dock.trash"),
-            ("taskbar preset", "preset.clean_desktop"),
+            ("taskbar preset", "preset.full_shell"),
+            ("hide windows", "preset.full_shell"),
+            ("screenshots", "bar.quick_action"),
+            ("telemetry", "bar.layout_preset"),
+            ("usage", "bar.clear_usage"),
             ("toml", "advanced.open_config"),
         ] {
             assert!(ids(query).contains(&id), "{query} should find {id}");
@@ -494,6 +581,13 @@ mod tests {
         }
         let ids: Vec<&str> = SECTIONS.iter().map(|s| s.id).collect();
         assert_eq!(ids, ["quick", "appearance", "bar", "launcher", "desktop", "media", "gaming", "advanced"]);
+        // v5.1 entry points (`settings_window::open_section`).
+        assert_eq!(section_index("top_bar"), section_index("bar"));
+        assert_eq!(section_index("quick_setup"), Some(0));
+        assert_eq!(section_index("desktop"), Some(4));
+        assert_eq!(section_index("dock"), Some(4), "Dock menu ▸ Settings lands on Dock & desktop");
+        // The deprecated Clean desktop preset is not offered (its serde name lives on in types).
+        assert_eq!(index_of("preset.clean_desktop"), None);
         assert!(SECTIONS.iter().all(|s| SPECS.iter().any(|x| x.section == s.id)));
     }
 
@@ -599,6 +693,7 @@ mod tests {
             ),
             (&["dock.position", "dock.hotkey", "dock.icon_size", "dock.stacks", "dock.trash"], "dock.enabled"),
             (&["media.replay_toast_secs"], "media.replay_toast_enabled"),
+            (&["desktop.pass_media_keys"], "desktop.replace_osd"),
         ] {
             for on in [false, true] {
                 let mut c = base.clone();

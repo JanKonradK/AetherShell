@@ -236,6 +236,21 @@ pub fn screenshots_nonempty() -> bool {
     !app::shared().shots.lock().is_empty()
 }
 
+/// Allocation-free fingerprint of everything the stack tiles draw from: the newest screenshot,
+/// the newest downloads and the newest reported capture.
+pub fn art_fingerprint(reported_shot: Option<&String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(newest) = app::shared().shots.lock().iter().max_by_key(|i| i.modified_epoch) {
+        (newest.modified_epoch, newest.path.as_str()).hash(&mut h);
+    }
+    for e in app::shared().files.lock().recent_downloads.iter().filter(|e| !e.is_dir).take(3) {
+        e.path.hash(&mut h);
+    }
+    reported_shot.hash(&mut h);
+    h.finish()
+}
+
 /// Newest (up to `n`) downloaded files, newest first.
 pub fn newest_downloads(n: usize) -> Vec<String> {
     app::shared().files.lock().recent_downloads.iter().filter(|e| !e.is_dir).take(n).map(|e| e.path.clone()).collect()

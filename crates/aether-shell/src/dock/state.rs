@@ -105,19 +105,34 @@ pub struct DockGroup {
     /// Running windows, most recently used first.
     pub windows: Vec<DockAppItem>,
     pub pinned: bool,
+    /// [`Self::identity`], computed once when the group is built (paint reads it every frame).
+    ident: std::sync::Arc<str>,
+    /// [`Self::key`], computed once with `ident`.
+    tile: TileKey,
 }
 
 impl DockGroup {
+    pub fn new(app_id: String, display_name: String, spec: Option<String>, windows: Vec<DockAppItem>, pinned: bool) -> Self {
+        let ident: std::sync::Arc<str> = match &spec {
+            Some(s) => format!("pin:{}", s.trim().to_ascii_lowercase()).into(),
+            None => app_id.as_str().into(),
+        };
+        let tile = TileKey::App(fnv64(&ident));
+        Self { app_id, display_name, spec, windows, pinned, ident, tile }
+    }
+
     /// Icon / name cache identity (stable across launches).
     pub fn identity(&self) -> String {
-        match &self.spec {
-            Some(s) => format!("pin:{}", s.trim().to_ascii_lowercase()),
-            None => self.app_id.clone(),
-        }
+        self.ident.to_string()
+    }
+
+    /// [`Self::identity`] without allocating.
+    pub fn ident(&self) -> &str {
+        &self.ident
     }
 
     pub fn key(&self) -> TileKey {
-        TileKey::App(fnv64(&self.identity()))
+        self.tile
     }
 
     pub fn is_running(&self) -> bool {
@@ -260,7 +275,7 @@ pub fn build_groups(pinned: &[String], running: Vec<DockAppItem>) -> Vec<DockGro
             None => spec_t.to_ascii_lowercase(),
         };
         let display_name = default_name(Some(spec_t), &windows);
-        groups.push(DockGroup { app_id, display_name, spec: Some(spec.clone()), windows, pinned: true });
+        groups.push(DockGroup::new(app_id, display_name, Some(spec.clone()), windows, true));
     }
     for (i, item) in running.into_iter().enumerate() {
         if used[i] {
@@ -270,7 +285,7 @@ pub fn build_groups(pinned: &[String], running: Vec<DockAppItem>) -> Vec<DockGro
             g.windows.push(item);
         } else {
             let display_name = default_name(None, std::slice::from_ref(&item));
-            groups.push(DockGroup { app_id: ids[i].clone(), display_name, spec: None, windows: vec![item], pinned: false });
+            groups.push(DockGroup::new(ids[i].clone(), display_name, None, vec![item], false));
         }
     }
     groups
@@ -317,6 +332,12 @@ pub fn build_tiles(groups: &[DockGroup], cfg: &DockConfig, screenshots_nonempty:
         out.push(Tile { key: TileKey::Trash, section: Section::Utility, group: None });
     }
     out
+}
+
+/// Win+1..9 target: the `index`-th (`0`-based) app tile, pinned then running, in display order.
+/// The Apps tile, stacks and Trash are not counted, as on the Windows taskbar.
+pub fn nth_app(tiles: &[Tile], index: usize) -> Option<TileKey> {
+    tiles.iter().filter(|t| t.key.is_app()).nth(index).map(|t| t.key)
 }
 
 /// B3: double-click debounce. One launch per app until its window appears (or [`LAUNCH_HOLD`]).
@@ -505,6 +526,28 @@ mod tests {
         assert_eq!(fresh[1].section, Section::Pinned);
         assert_eq!(fresh[2].section, Section::Running);
         assert_eq!(fresh[3].section, Section::Utility);
+    }
+
+    #[test]
+    fn win_digit_targets_the_nth_app_tile_only() {
+        let groups = build_groups(&["a.exe".into()], vec![win(7, 1, r"C:\b\b.exe", "b", None), win(8, 2, r"C:\c\c.exe", "c", None)]);
+        let tiles = build_tiles(&groups, &cfg(true, true), true);
+        assert_eq!(nth_app(&tiles, 0), Some(groups[0].key()), "Win+1 = first pinned app, never the Apps tile");
+        assert_eq!(nth_app(&tiles, 1), Some(groups[1].key()));
+        assert_eq!(nth_app(&tiles, 2), Some(groups[2].key()));
+        assert_eq!(nth_app(&tiles, 3), None, "stacks and Trash are not counted");
+        assert_eq!(nth_app(&[], 0), None);
+    }
+
+    #[test]
+    fn group_identity_and_key_are_computed_once_and_stable() {
+        let g = build_groups(&["  OBS64.exe ".into()], vec![win(1, 10, r"C:\x\obs64.exe", "Scene", None)]);
+        assert_eq!(g[0].ident(), "pin:obs64.exe");
+        assert_eq!(g[0].identity(), g[0].ident());
+        assert_eq!(g[0].key(), TileKey::App(fnv64("pin:obs64.exe")));
+        let mut renamed = g[0].clone();
+        renamed.display_name = "OBS Studio".into();
+        assert_eq!(renamed.key(), g[0].key(), "a resolved name never changes the tile key");
     }
 
     #[test]

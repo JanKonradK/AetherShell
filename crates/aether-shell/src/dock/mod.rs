@@ -31,9 +31,3 @@ pub fn on_drop(_hwnd: HWND, _wp: WPARAM, lp: LPARAM) {
         window::handle_drop(p);
     }
 }
-
-/// v5.1 seam (Win+1..9): activates or launches the dock item at `index` (`0..=8`).
-#[allow(dead_code)] // TODO(seam): W2C activates via the dock MRU; W2A dispatches `ShellChord::DockItemN`.
-pub fn activate_index(index: u8) {
-    let _ = index;
-}

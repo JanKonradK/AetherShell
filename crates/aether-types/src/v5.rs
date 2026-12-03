@@ -305,6 +305,9 @@ pub enum LauncherMode {
     /// Search-first Spotlight mode.
     #[default]
     Spotlight,
+    /// Win+W open-windows picker (session only: never written to disk).
+    #[serde(skip)]
+    Windows,
 }
 
 /// How an app is launched; stored in `[app_menu] pinned`.

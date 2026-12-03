@@ -1,18 +1,20 @@
-//! Quick setup: three one-click presets and the 10 s Keep/Revert bar of an applied one.
+//! Quick setup: the Full Shell hero ("Hide Windows"), Companion ("Restore Windows") and Gamer, and
+//! the 10 s Keep/Revert bar of an applied one.
 //!
 //! Applying runs through `desktop_preset` (crash-safe, verified, reversible); this module only
 //! describes the presets, lists what they would change and applies the pure config part of Gamer.
 
 use aether_types::{
-    BarDisplayMode, BarModuleConfig, BarModuleId, BarZone, Config, OsChange, PresetId, TaskbarMode,
+    BarDisplayMode, BarModuleConfig, BarModuleId, BarZone, Config, OsChange, PresetId,
 };
 use aether_ui::scene::{Align, FontRole, Rect};
 use aether_ui::widgets::{Badge, Button, ButtonStyle, Tone};
 
 use super::{Act, Ui, ROW_PAD};
 
-/// Card order.
-pub const PRESETS: [PresetId; 3] = [PresetId::Companion, PresetId::CleanDesktop, PresetId::Gamer];
+/// Card order: the Full Shell hero, then Companion and Gamer. The deprecated Clean desktop keeps its
+/// serde name and plan (old pending files) but is never offered.
+pub const PRESETS: [PresetId; 3] = [PresetId::FullShell, PresetId::Companion, PresetId::Gamer];
 
 pub fn title(id: PresetId) -> &'static str {
     match id {
@@ -46,34 +48,6 @@ pub fn of_spec(id: &str) -> Option<PresetId> {
     PRESETS.into_iter().find(|p| spec_id(*p) == id)
 }
 
-/// One plain sentence per OS change, as listed in the Clean desktop confirmation.
-pub fn change_label(change: OsChange) -> &'static str {
-    match change {
-        OsChange::ReplaceWinKey(true) => "Win opens the App Menu instead of Start",
-        OsChange::ReplaceWinKey(false) => "Win opens Start again",
-        OsChange::ReplaceWinS(true) => "Win+S opens AetherShell search instead of Windows Search",
-        OsChange::ReplaceWinS(false) => "Win+S opens Windows Search again",
-        OsChange::TaskbarMode(TaskbarMode::Replace) => "The Windows taskbar is hidden; the top bar replaces it",
-        OsChange::TaskbarMode(TaskbarMode::AutoHide) => "The Windows taskbar hides until you point at it",
-        OsChange::TaskbarMode(TaskbarMode::Untouched) => "The Windows taskbar comes back",
-        OsChange::Dock(true) => "The App Dock turns on",
-        OsChange::Dock(false) => "The App Dock turns off",
-        OsChange::HotCorners(true) => "Hot corners turn on",
-        OsChange::HotCorners(false) => "Hot corners turn off",
-        OsChange::WinNButton(true) => "The notification button appears on the bar",
-        OsChange::WinNButton(false) => "The notification button leaves the bar",
-        OsChange::ClipboardDiskCache(true) => "Clipboard history is kept on disk",
-        OsChange::ClipboardDiskCache(false) => "Clipboard history stays in memory",
-        OsChange::ShellChords(true) => "Win+A, Win+N, Win+V and similar shortcuts open AetherShell",
-        OsChange::ShellChords(false) => "Windows shortcuts open Windows again",
-        OsChange::ReplaceOsd(true) => "Volume and media keys show the AetherShell indicator",
-        OsChange::ReplaceOsd(false) => "Volume and media keys show the Windows indicator again",
-        OsChange::HideDesktopIcons(true) => "Desktop icons are hidden",
-        OsChange::HideDesktopIcons(false) => "Desktop icons come back",
-        OsChange::BarAllMonitors(true) => "The top bar appears on every display",
-        OsChange::BarAllMonitors(false) => "The top bar returns to one display",
-    }
-}
 
 /// What applying `id` to `cfg` changes in Windows (empty: nothing).
 pub fn os_changes(id: PresetId, cfg: &Config) -> Vec<OsChange> {
@@ -128,20 +102,29 @@ pub(super) fn draw(ui: &mut Ui<'_>) {
     }
 }
 
+/// Button of a card that is not in use: the hero's single primary, else a secondary.
+pub fn button_label(id: PresetId) -> (&'static str, ButtonStyle) {
+    match id {
+        PresetId::FullShell => ("Hide Windows", ButtonStyle::Primary),
+        PresetId::Companion => ("Restore Windows", ButtonStyle::Secondary),
+        PresetId::Gamer | PresetId::CleanDesktop => ("Use", ButtonStyle::Secondary),
+    }
+}
+
 fn card(ui: &mut Ui<'_>, id: PresetId) {
     let s = ui.s();
-    let confirming = id == PresetId::CleanDesktop && ui.st.confirm_preset;
-    let changes = if confirming { os_changes(id, ui.cfg) } else { Vec::new() };
-    let line_h = (ui.c.tokens.body_size * 1.6).round();
-    let head = ui.row_h(true);
-    let list_h = if confirming { (changes.len().max(1) as f32) * line_h + ui.control_h() + 24.0 * s } else { 0.0 };
+    let hero = id == PresetId::FullShell;
+    let head = if hero { ui.row_h(true) + 24.0 * s } else { ui.row_h(true) };
     ui.y += 12.0 * s;
-    let r = ui.take(head + list_h, 0.0);
+    let r = ui.take(head, 0.0);
     let (pal, radius) = (ui.c.pal, ui.c.tokens.corner_radius);
-    ui.c.fill(r, radius, pal.pill_bg);
+    // A pressed card sinks a little: its fill only, never the text (`PressFeedback`).
+    let press = ui.st.motion.press.scale(Act::QuickPreset(id));
+    let fill = if press < 1.0 { scaled(r, press) } else { r };
+    ui.c.fill(fill, radius.min(0.4 * fill.w.min(fill.h)), pal.pill_bg);
     let i = super::schema::index_of(spec_id(id));
     if let Some(i) = i {
-        ui.c.hit(Rect { h: head, ..r }, Act::Row(i));
+        ui.c.hit(r, Act::Row(i));
     }
 
     let pad = ROW_PAD * s;
@@ -155,47 +138,26 @@ fn card(ui: &mut Ui<'_>, id: PresetId) {
         let b = Rect::new(inner.right() - bw, r.y + (head - bh) * 0.5, bw, bh);
         Badge::new(text, Tone::Neutral).draw(&mut ui.c, b);
         b.x
-    } else if confirming {
-        inner.right()
     } else {
-        let label = if id == PresetId::CleanDesktop { "Review" } else { "Use" };
+        let (label, style) = button_label(id);
         let w = (ui.measure)(label, FontRole::Body) + 28.0 * s;
         let b = Rect::new(inner.right() - w, y, w, btn_h);
-        Button::new(label, ButtonStyle::Secondary).draw(&mut ui.c, b, Some(Act::QuickPreset(id)));
+        Button::new(label, style).draw(&mut ui.c, b, Some(Act::QuickPreset(id)));
         b.x
     };
     let (body, small) = (ui.c.tokens.body_size, ui.c.tokens.small_size);
     let text_w = (right - inner.x - 12.0 * s).max(0.0);
+    let title_role = if hero { FontRole::BodyBold } else { FontRole::Body };
     let top = r.y + (head - body * 1.5 - small * 1.5) * 0.5;
-    ui.c.text(Rect::new(inner.x, top, text_w, body * 1.5), title(id), FontRole::Body, pal.text, Align::Left);
+    ui.c.text(Rect::new(inner.x, top, text_w, body * 1.5), title(id), title_role, pal.text, Align::Left);
     let detail = Rect::new(inner.x, top + body * 1.5, text_w, small * 1.5);
     ui.c.text(detail, description(id), FontRole::Small, pal.muted, Align::Left);
-    if !confirming {
-        return;
-    }
+}
 
-    // Inline confirm: the exact changes, then Apply / Cancel.
-    let hairline = aether_types::ThemePalette::with_alpha(pal.border, (pal.border & 0xFF) as u8 / 2);
-    ui.c.fill(Rect::new(inner.x, (r.y + head).round(), r.right() - inner.x, 1.0), 0.0, hairline);
-    let mut ly = r.y + head + 8.0 * s;
-    if changes.is_empty() {
-        let t = Rect::new(inner.x, ly, inner.w, line_h);
-        ui.c.text(t, "Nothing to change: this setup is already in use.", FontRole::Small, pal.muted, Align::Left);
-        ly += line_h;
-    }
-    for c in &changes {
-        let t = Rect::new(inner.x, ly, inner.w, line_h);
-        ui.c.text(t, format!("\u{2022} {}", change_label(*c)), FontRole::Body, pal.text, Align::Left);
-        ly += line_h;
-    }
-    let by = ly + 8.0 * s;
-    let apply_w = (ui.measure)("Apply", FontRole::Body) + 28.0 * s;
-    let cancel_w = (ui.measure)("Cancel", FontRole::Body) + 28.0 * s;
-    let apply = Rect::new(inner.right() - apply_w, by, apply_w, ui.control_h());
-    let cancel = Rect::new(apply.x - 8.0 * s - cancel_w, by, cancel_w, ui.control_h());
-    Button::new("Cancel", ButtonStyle::Secondary).draw(&mut ui.c, cancel, Some(Act::PresetCancel));
-    let can = !changes.is_empty();
-    Button::new("Apply", ButtonStyle::Primary).draw(&mut ui.c, apply, can.then_some(Act::PresetApply));
+/// `r` scaled about its centre (press feedback on a fill).
+fn scaled(r: Rect, k: f32) -> Rect {
+    let (w, h) = (r.w * k, r.h * k);
+    Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h)
 }
 
 /// Bottom bar while an applied preset waits for Keep: countdown, Revert and Keep.
@@ -224,7 +186,37 @@ pub(super) fn strip(ui: &mut Ui<'_>, r: Rect, preset: PresetId, secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_types::OsSurfaceState;
+    use aether_types::{OsSurfaceState, TaskbarMode};
+
+    /// One plain sentence per OS change. The inline Clean desktop list is gone from the UI; the
+    /// wording stays pinned by tests for the Keep/Revert summary that will reuse it.
+    fn change_label(change: OsChange) -> &'static str {
+        match change {
+            OsChange::ReplaceWinKey(true) => "Win opens the App Menu instead of Start",
+            OsChange::ReplaceWinKey(false) => "Win opens Start again",
+            OsChange::ReplaceWinS(true) => "Win+S opens AetherShell search instead of Windows Search",
+            OsChange::ReplaceWinS(false) => "Win+S opens Windows Search again",
+            OsChange::TaskbarMode(TaskbarMode::Replace) => "The Windows taskbar is hidden; the top bar replaces it",
+            OsChange::TaskbarMode(TaskbarMode::AutoHide) => "The Windows taskbar hides until you point at it",
+            OsChange::TaskbarMode(TaskbarMode::Untouched) => "The Windows taskbar comes back",
+            OsChange::Dock(true) => "The App Dock turns on",
+            OsChange::Dock(false) => "The App Dock turns off",
+            OsChange::HotCorners(true) => "Hot corners turn on",
+            OsChange::HotCorners(false) => "Hot corners turn off",
+            OsChange::WinNButton(true) => "The notification button appears on the bar",
+            OsChange::WinNButton(false) => "The notification button leaves the bar",
+            OsChange::ClipboardDiskCache(true) => "Clipboard history is kept on disk",
+            OsChange::ClipboardDiskCache(false) => "Clipboard history stays in memory",
+            OsChange::ShellChords(true) => "Win+A, Win+N, Win+V and similar shortcuts open AetherShell",
+            OsChange::ShellChords(false) => "Windows shortcuts open Windows again",
+            OsChange::ReplaceOsd(true) => "Volume and media keys show the AetherShell indicator",
+            OsChange::ReplaceOsd(false) => "Volume and media keys show the Windows indicator again",
+            OsChange::HideDesktopIcons(true) => "Desktop icons are hidden",
+            OsChange::HideDesktopIcons(false) => "Desktop icons come back",
+            OsChange::BarAllMonitors(true) => "The top bar appears on every display",
+            OsChange::BarAllMonitors(false) => "The top bar returns to one display",
+        }
+    }
 
     #[test]
     fn companion_is_current_by_default_and_turns_every_replacement_off() {
@@ -279,6 +271,22 @@ mod tests {
         assert!(OsSurfaceState::from_config(&cfg).all_off());
         assert!(!apply_gamer(&mut cfg), "idempotent");
         assert!(is_current(PresetId::Gamer, &cfg));
+    }
+
+    #[test]
+    fn full_shell_is_the_hero_and_clean_desktop_is_not_offered() {
+        assert_eq!(PRESETS[0], PresetId::FullShell);
+        assert!(!PRESETS.contains(&PresetId::CleanDesktop));
+        assert_eq!(button_label(PresetId::FullShell), ("Hide Windows", ButtonStyle::Primary));
+        assert_eq!(button_label(PresetId::Companion).0, "Restore Windows");
+        // Exactly one primary button among the cards.
+        assert_eq!(PRESETS.iter().filter(|p| button_label(**p).1 == ButtonStyle::Primary).count(), 1);
+        let cfg = Config::default();
+        let changes = os_changes(PresetId::FullShell, &cfg);
+        for want in [OsChange::HideDesktopIcons(true), OsChange::ShellChords(true), OsChange::BarAllMonitors(true)] {
+            assert!(changes.contains(&want), "{want:?}");
+        }
+        assert!(!is_current(PresetId::FullShell, &cfg) && is_current(PresetId::Companion, &cfg));
     }
 
     #[test]

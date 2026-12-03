@@ -2156,6 +2156,9 @@ pub enum LauncherAction {
     ToggleDock,
     ConvertMedia { path: String, format: String },
     CopyMediaFile(String),
+    /// Win+W picker row: bring this top-level window (raw `HWND`) to the front. Session only.
+    #[serde(skip)]
+    FocusWindow(isize),
 }
 
 /// Ranked launcher result row rendered inside the launcher overlay.

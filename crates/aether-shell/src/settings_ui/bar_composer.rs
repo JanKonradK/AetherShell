@@ -4,10 +4,19 @@ use aether_types::{BarDisplayMode, BarLayoutConfig, BarModuleId, BarZone, ThemeP
 use aether_ui::scene::{Align, FontRole, Rect};
 use aether_ui::widgets::{
     is_valid_custom_glyph, Badge, Button, ButtonStyle, IconPicker, TabItem, TabStripMode, Tabs, Toggle, Tone,
-    GLYPH_DOWN, GLYPH_UP,
+    GLYPH_DOWN, GLYPH_REMOVE, GLYPH_UP,
 };
 
-use super::{Act, Field, Ui};
+use super::{Act, Disclosure, Field, Item, Ui, GROUP_GAP, ROW_PAD};
+
+/// Copy of the one-row v5.1 notice.
+pub const NOTICE_TEXT: &str = "Clock and date moved to the center";
+pub const NOTICE_CLEAN: &str = "Use clean layout";
+pub const NOTICE_UNDO: &str = "Undo";
+/// Ids drawn by dedicated controls, not by the trailing "Bar" rows.
+const CUSTOM_ROWS: [&str; 5] = ["bar.layout", "bar.reset", "bar.quick_action", "bar.layout_preset", "bar.clear_usage"];
+/// Segoe Fluent "More" (`…`).
+const GLYPH_MORE: &str = "\u{E712}";
 
 pub const ZONES: [BarZone; 3] = [BarZone::Left, BarZone::Center, BarZone::Right];
 
@@ -144,19 +153,25 @@ pub fn reset(layout: &mut BarLayoutConfig) {
 }
 
 pub(super) fn draw(ui: &mut Ui<'_>) {
+    migration_notice(ui);
+    ui.card("", &[Item::Spec("bar.quick_action"), Item::Spec("bar.layout_preset")]);
     let s = ui.s();
     let h = ui.control_h();
+    ui.y += GROUP_GAP * s;
     let strip = ui.take(h, 4.0 * s);
-    let reset_w = (140.0 * s).min(strip.w * 0.4);
     let items = ["All", "Left", "Center", "Right"].map(|label| TabItem { label, icon: None });
     let selected = ui.st.zone.and_then(|z| ZONES.iter().position(|x| *x == z)).map_or(0, |i| i + 1);
     Tabs { items: &items, selected, mode: TabStripMode::Horizontal }.draw(
         &mut ui.c,
-        Rect { w: strip.w - reset_w - 10.0 * s, ..strip },
+        Rect { w: strip.w - h - 10.0 * s, ..strip },
         |i| Act::Zone(i.checked_sub(1).map(|z| ZONES[z])),
     );
-    let button = Rect::new(strip.right() - reset_w, strip.y, reset_w, h);
-    Button::new("Reset bar layout", ButtonStyle::Danger).draw(&mut ui.c, button, Some(Act::ResetBar));
+    // Destructive actions never rest on screen: Reset lives in this menu and asks first.
+    let more = Rect::new(strip.right() - h, strip.y, h, h);
+    Button::new("", ButtonStyle::Ghost).icon(GLYPH_MORE).draw(&mut ui.c, more, Some(Act::BarMore));
+    if ui.st.confirm_reset_bar {
+        confirm_reset(ui);
+    }
 
     for zone in ZONES {
         if ui.st.zone.is_some_and(|z| z != zone) {
@@ -175,7 +190,64 @@ pub(super) fn draw(ui: &mut Ui<'_>) {
         }
     }
     ui.group("Bar");
-    ui.section_rows("bar", &["bar.layout", "bar.reset"]);
+    ui.section_rows("bar", &CUSTOM_ROWS);
+    ui.card("", &[Item::More(Disclosure::Usage, "Usage history", &[Item::Spec("bar.clear_usage")])]);
+}
+
+/// Right-aligned buttons inside `r` (in reading order); returns the x left of them.
+fn buttons(ui: &mut Ui<'_>, r: Rect, list: &[(&str, ButtonStyle, Act)]) -> f32 {
+    let s = ui.s();
+    let h = ui.control_h().min(r.h - 4.0);
+    let mut x = r.right() - ROW_PAD * s;
+    for (label, style, act) in list.iter().rev() {
+        let w = (ui.measure)(label, FontRole::Body) + 28.0 * s;
+        let b = Rect::new(x - w, r.y + (r.h - h) * 0.5, w, h);
+        Button::new(label, *style).draw(&mut ui.c, b, Some(*act));
+        x = b.x - 8.0 * s;
+    }
+    x
+}
+
+/// Second step of "Reset bar layout" (opened from the "…" menu).
+fn confirm_reset(ui: &mut Ui<'_>) {
+    let s = ui.s();
+    let row = ui.row_h(false);
+    let r = ui.take(row, 4.0 * s);
+    let (pal, radius) = (ui.c.pal, ui.c.tokens.corner_radius);
+    ui.c.fill(r, radius, pal.pill_bg);
+    let x = buttons(
+        ui,
+        r,
+        &[("Cancel", ButtonStyle::Secondary, Act::ResetBarCancel), ("Reset", ButtonStyle::Danger, Act::ResetBar)],
+    );
+    let t = Rect::new(r.x + ROW_PAD * s, r.y, (x - r.x - ROW_PAD * s).max(0.0), r.h);
+    ui.c.text(t, "Reset the bar to the Minimal layout?", FontRole::Body, pal.text, Align::Left);
+}
+
+/// One row, once after the v5.1 upgrade moved the clock: "Use clean layout", "Undo", dismiss.
+fn migration_notice(ui: &mut Ui<'_>) {
+    if ui.st.bar_notice.is_none() {
+        return;
+    }
+    let s = ui.s();
+    let row = ui.row_h(false);
+    let r = ui.take(row, 8.0 * s);
+    let (pal, radius) = (ui.c.pal, ui.c.tokens.corner_radius);
+    ui.c.fill(r, radius, pal.pill_bg);
+    let h = ui.control_h().min(r.h - 4.0);
+    let close = Rect::new(r.right() - 8.0 * s - h, r.y + (r.h - h) * 0.5, h, h);
+    Button::new("", ButtonStyle::Ghost).icon(GLYPH_REMOVE).draw(&mut ui.c, close, Some(Act::NoticeDismiss));
+    let inner = Rect { w: close.x - r.x + ROW_PAD * s - 4.0 * s, ..r };
+    let x = buttons(
+        ui,
+        inner,
+        &[
+            (NOTICE_CLEAN, ButtonStyle::Secondary, Act::NoticeMinimal),
+            (NOTICE_UNDO, ButtonStyle::Secondary, Act::NoticeUndo),
+        ],
+    );
+    let t = Rect::new(r.x + ROW_PAD * s, r.y, (x - r.x - ROW_PAD * s).max(0.0), r.h);
+    ui.c.text(t, NOTICE_TEXT, FontRole::Body, pal.text, Align::Left);
 }
 
 fn module_row(ui: &mut Ui<'_>, i: usize, can_up: bool, can_down: bool) {
@@ -276,9 +348,52 @@ fn editor(ui: &mut Ui<'_>, i: usize) {
     picker.draw(&mut ui.c, Rect::new(x, y_grid, grid_w, grid_h), |preset| Act::Preset(i, preset));
 }
 
+/// The pre-v5.1 backup text with its `[bar_layout] version` forced to `6`, so loading it keeps the
+/// layout exactly as it was before the migration (the notice's Undo). Line-based: `toml` edits
+/// happen in `aether-config`, and the backup is only ever read, never written back.
+pub fn pin_bar_version(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let (mut in_bar, mut pinned) = (false, false);
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            if in_bar && !pinned {
+                out.push_str("version = 6\n");
+                pinned = true;
+            }
+            in_bar = t.trim_start_matches('[').trim_end_matches(']').trim() == "bar_layout";
+        } else if in_bar && t.split('=').next().is_some_and(|k| k.trim() == "version") {
+            out.push_str("version = 6\n");
+            pinned = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if in_bar && !pinned {
+        out.push_str("version = 6\n");
+    } else if !pinned {
+        out.push_str("\n[bar_layout]\nversion = 6\n");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_backup_keeps_its_bar_layout_version_at_6() {
+        let src = "config_version = 5\n[bar_layout]\nversion = 5\n[[bar_layout.modules]]\nid = \"clock\"\n";
+        let out = pin_bar_version(src);
+        assert_eq!(out.matches("version = 6").count(), 1);
+        assert!(out.contains("config_version = 5") && out.contains("id = \"clock\"") && !out.contains("\nversion = 5"));
+        let modules_only = pin_bar_version("[[bar_layout.modules]]\nid = \"clock\"\n");
+        assert!(modules_only.ends_with("\n[bar_layout]\nversion = 6\n"), "{modules_only}");
+        let bare = pin_bar_version("[bar_layout]\n[[bar_layout.modules]]\nid = \"clock\"\n");
+        assert!(bare.starts_with("[bar_layout]\nversion = 6\n"), "{bare}");
+        assert!(pin_bar_version("opacity = 0.9\n").ends_with("[bar_layout]\nversion = 6\n"));
+    }
 
     fn layout() -> BarLayoutConfig {
         BarLayoutConfig::v4_default()

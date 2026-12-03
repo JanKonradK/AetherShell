@@ -412,6 +412,7 @@ pub fn action_glyph(action: &LauncherAction) -> &'static str {
         A::SetDisplayRefresh { .. } => "\u{E7F4}",
         A::ToggleDock => "\u{E737}",
         A::ConvertMedia { .. } | A::CopyMediaFile(_) => "\u{EB9F}",
+        A::FocusWindow(_) => "\u{E8A7}",
     }
 }
 
