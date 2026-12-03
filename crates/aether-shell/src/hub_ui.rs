@@ -63,6 +63,8 @@ pub enum MediaFilter {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HubAction {
     Close,
+    /// Screen Lens region capture (`app::launch_lens("--lens")`).
+    Lens,
     Tab(HubTab),
     Kill { pid: u32, name: String },
     // AI usage

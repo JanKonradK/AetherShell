@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use aether_ai::AiUsageCollector;
 use aether_audio::AudioMixer;
 use aether_config::{ConfigStore, FlushStatus};
-use aether_connectivity::{scan_devices, scan_vpns, LocalSendListener};
+use aether_connectivity::{scan_devices, scan_vpns, scan_vpns_with, EthernetInfo, IpChangeWatcher, LocalSendListener};
 use aether_launcher::fx::{self, FxTable};
 use aether_launcher::translate::{self, TranslateLru, TranslateRequest};
 use aether_launcher::{score_match, LauncherEngine};
@@ -39,6 +39,7 @@ use aether_types::{
     ObsSnapshot, PomodoroPhase, PomodoroSnapshot, RtssLive, ScheduleSnapshot, ScreenshotItem, SystemSnapshot,
     VpnSnapshot,
 };
+use aether_types::{BtDevice, CcPage, PowerMode, PowerPlan, QuickActionKind, TrayState, WifiListState, WifiNetwork};
 use parking_lot::{Condvar, Mutex};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
@@ -145,7 +146,15 @@ pub struct Net {
     listener: LocalSendListener,
     vpn_at: Instant,
     devices_at: Instant,
+    /// v5.1: `NotifyIpInterfaceChange` / `NotifyUnicastIpAddressChange` subscription; while it
+    /// lives, VPN rescans are event-driven and the idle scan is only a 5-minute safety net.
+    ip: Option<IpChangeWatcher>,
+    /// An IP change is queued on the lane (coalesces bursts into one rescan).
+    ip_pending: Arc<AtomicBool>,
 }
+
+/// VPN safety rescan while the IP change watcher is live and nothing shows VPNs.
+const VPN_SAFETY_EVERY: u64 = 300;
 
 /// Calendar lane state.
 pub struct Calendars {
@@ -159,6 +168,56 @@ pub enum VolTarget {
     Device { id: String, flow: aether_types::AudioFlow },
     Session(String),
 }
+
+/// v5.1 Control Center drill-down data, loaded only for the page being shown.
+///
+/// Wi-Fi keys never reach this struct (they travel in `ControlCommand::WifiConnect` only).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CcDetail {
+    pub wifi_state: WifiListState,
+    pub networks: Vec<WifiNetwork>,
+    /// A scan is running (the Wi-Fi page shows a muted "Searching…").
+    pub wifi_scanning: bool,
+    /// SSID a connect is in flight for.
+    pub wifi_connecting: Option<Box<str>>,
+    /// The Wi-Fi list was read at least once since the page opened.
+    pub wifi_loaded: bool,
+    pub bt: Vec<BtDevice>,
+    pub bt_loaded: bool,
+    /// Device id a Bluetooth connect / disconnect is in flight for.
+    pub bt_busy: Option<Box<str>>,
+    pub ethernet: Option<EthernetInfo>,
+    pub plans: Vec<PowerPlan>,
+    /// `None` when the power mode overlay is unsupported (the selector is hidden).
+    pub power_mode: Option<PowerMode>,
+}
+
+/// `CcPage` as a stable code for the atomic page slot.
+fn page_code(page: CcPage) -> u8 {
+    match page {
+        CcPage::Main => 0,
+        CcPage::WiFi => 1,
+        CcPage::Bluetooth => 2,
+        CcPage::Sound => 3,
+        CcPage::Display => 4,
+        CcPage::Power => 5,
+    }
+}
+
+fn page_of(code: u8) -> CcPage {
+    match code {
+        1 => CcPage::WiFi,
+        2 => CcPage::Bluetooth,
+        3 => CcPage::Sound,
+        4 => CcPage::Display,
+        5 => CcPage::Power,
+        _ => CcPage::Main,
+    }
+}
+
+/// `wParam` codes of [`crate::control_center::pop::MSG_DATA`] (popover data wakeups).
+pub const POP_DATA_QUICK_THUMBS: usize = 1;
+pub const POP_DATA_TRAY: usize = 2;
 
 /// Launcher results tagged with the query generation that produced them.
 pub struct SearchResults {
@@ -277,6 +336,23 @@ pub struct Shared {
     cc_notify: Mutex<Option<(isize, u32)>>,
     /// v5: Control Center sampler and commands.
     v5_lane: Lane<V5>,
+    /// v5.1: Control Center drill-down data (Wi-Fi list, Bluetooth, Ethernet, power plans).
+    pub cc_detail: Mutex<Arc<CcDetail>>,
+    /// v5.1: Control Center page shown ([`page_code`]); only its data is loaded.
+    cc_page: AtomicU8,
+    /// v5.1: tray UIA snapshot for Background apps (`None` until first read).
+    pub tray: Mutex<Option<Arc<TrayState>>>,
+    /// v5.1: someone shows tray icons (Background apps open): the Explorer event hook runs.
+    tray_wanted: AtomicBool,
+    /// v5.1: thread id of `aether-tray` (0 = not running).
+    tray_tid: AtomicU32,
+    /// v5.1: popover owner window woken with `MSG_DATA` (Quick Captures, Background apps).
+    pop_owner: Mutex<Option<(isize, u32)>>,
+    /// v5.1: Quick Captures thumbnails at `ThumbSize::Quick`.
+    pub quick_thumbs: Mutex<Arc<Vec<ScreenshotItem>>>,
+    /// v5.1: QuickAction usage signals raised by popovers (copy / drag of a capture), drained by
+    /// the bar's `quick_action::Engine` (the popovers never own the engine).
+    quick_signals: Mutex<Vec<(QuickActionKind, f32)>>,
     /// A watched folder changed: `aether-slow` rescans the media library (debounced).
     pub media_dirty: AtomicBool,
     /// Wakes `aether-slow` before its deadline.
@@ -384,6 +460,14 @@ impl Shared {
             aether_quiet: AtomicBool::new(false),
             cc_notify: Mutex::new(None),
             v5_lane: Lane::default(),
+            cc_detail: Mutex::default(),
+            cc_page: AtomicU8::new(0),
+            tray: Mutex::new(None),
+            tray_wanted: AtomicBool::new(false),
+            tray_tid: AtomicU32::new(0),
+            pop_owner: Mutex::new(None),
+            quick_thumbs: Mutex::default(),
+            quick_signals: Mutex::default(),
             media_dirty: AtomicBool::new(false),
             slow_kick: AtomicBool::new(false),
             refresh_hz: AtomicU32::new(0),
@@ -448,6 +532,8 @@ impl Shared {
         if store.is_dirty() {
             self.config_kick.store(true, Ordering::Release);
             self.kick_fast();
+            // `desktop.replace_osd` may have changed: the v5 lane (re)starts or drops the watchers.
+            self.v5_lane.send(|_, _| None);
         }
     }
 
@@ -524,13 +610,115 @@ impl Shared {
     pub fn set_cc_open(&self, open: bool, notify: Option<(isize, u32)>) {
         *self.cc_notify.lock() = notify.filter(|_| open);
         if self.cc_open.swap(open, Ordering::AcqRel) != open && open {
-            self.v5_lane.send(|v, _| {
+            self.v5_lane.send(|v, s| {
                 v.status_at = Instant::now();
                 v.brightness_due = true;
+                load_page(s, s.cc_page());
                 None
             });
             self.audio_lane.send(|_, _| None);
             self.rescan_network();
+        }
+    }
+
+    /// v5.1: the Control Center page shown; the v5 lane loads only that page's data.
+    pub fn set_cc_page(&self, page: CcPage) {
+        let before = self.cc_page.swap(page_code(page), Ordering::AcqRel);
+        if before != page_code(page) && self.cc_is_open() {
+            self.v5_lane.send(move |_, s| {
+                load_page(s, page);
+                None
+            });
+        }
+    }
+
+    pub fn cc_page(&self) -> CcPage {
+        page_of(self.cc_page.load(Ordering::Acquire))
+    }
+
+    /// v5.1: the popover owner window woken with `(msg, wParam = POP_DATA_*)` on popover data.
+    pub fn set_pop_owner(&self, owner: Option<(isize, u32)>) {
+        *self.pop_owner.lock() = owner;
+    }
+
+    fn notify_pop(&self, code: usize) {
+        if let Some((raw, msg)) = *self.pop_owner.lock() {
+            // SAFETY: posting to a (possibly already destroyed) window handle is harmless.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), msg, WPARAM(code), LPARAM(0));
+            }
+        }
+    }
+
+    /// v5.1: a popover saw a QuickAction usage signal (capture copied / dragged).
+    pub fn record_quick(&self, kind: QuickActionKind, weight: f32) {
+        let mut q = self.quick_signals.lock();
+        // Bounded: the bar drains it; a stuck bar never grows memory.
+        if q.len() < 64 {
+            q.push((kind, weight));
+        }
+    }
+
+    /// v5.1: QuickAction signals since the last call (the bar credits its engine with them).
+    #[allow(dead_code)] // TODO(seam): W2A drains this into `quick_action::Engine::record_for`.
+    pub fn take_quick_signals(&self) -> Vec<(QuickActionKind, f32)> {
+        std::mem::take(&mut *self.quick_signals.lock())
+    }
+
+    /// v5.1: decodes `ThumbSize::Quick` thumbnails of `items` (`(path, mtime)`) on the files lane
+    /// and wakes the popover owner when they are ready.
+    pub fn request_quick_thumbs(&self, items: Vec<(String, u64)>, dpi_scale: f32) {
+        self.files_lane.send(move |_, s| {
+            let thumbs = quick_thumbs(&items, dpi_scale);
+            // ScreenshotItem has no PartialEq: compare (path, mtime, decoded size) instead.
+            let sig = |v: &[ScreenshotItem]| -> Vec<(String, u64, u32)> {
+                v.iter().map(|t| (t.path.clone(), t.modified_epoch, t.thumb_width)).collect()
+            };
+            let changed = {
+                let mut g = s.quick_thumbs.lock();
+                let changed = sig(&g) != sig(&thumbs);
+                if changed {
+                    *g = Arc::new(thumbs);
+                }
+                changed
+            };
+            if changed {
+                s.notify_pop(POP_DATA_QUICK_THUMBS);
+            }
+            None
+        });
+    }
+
+    /// v5.1: Background apps is (not) showing tray icons. While wanted, `aether-tray` hooks
+    /// Explorer's `EVENT_OBJECT_NAMECHANGE` / `REORDER` and re-reads the tray (debounced 500 ms);
+    /// closed, nothing runs (no polling). Without `desktop.tray_uia` it publishes `Unavailable`.
+    pub fn set_tray_wanted(self: &Arc<Self>, on: bool) {
+        let was = self.tray_wanted.swap(on, Ordering::SeqCst);
+        if !self.config.lock().desktop.tray_uia {
+            if on {
+                *self.tray.lock() = Some(Arc::new(TrayState::Unavailable));
+                self.notify_pop(POP_DATA_TRAY);
+                self.post(WM_APP_TRAY_STATE);
+            }
+            return;
+        }
+        match (was, on) {
+            (false, true) => start_tray_watch(self),
+            (true, false) => {
+                let tid = self.tray_tid.load(Ordering::SeqCst);
+                if tid != 0 {
+                    // SAFETY: posting WM_QUIT to our own worker thread.
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                            tid,
+                            windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -547,6 +735,18 @@ impl Shared {
     pub fn control_command(&self, cmd: ControlCommand) {
         match cmd {
             ControlCommand::SetAetherQuiet(on) => self.set_aether_quiet(on),
+            // Input device writes run on the audio lane (tagged with `AETHER_AUDIO_CONTEXT`).
+            ControlCommand::SetDefaultInput(id) => self.audio_lane.quiet(move |m, _| m.set_default_input(&id)),
+            ControlCommand::InputVolume(pct) => {
+                self.set_volume(VolTarget::Device { id: String::new(), flow: aether_types::AudioFlow::Capture }, pct)
+            }
+            ControlCommand::InputMute(want) => self.audio_lane.quiet(move |m, s| {
+                let muted = s.mixer.lock().inputs.iter().find(|d| d.is_default).map(|d| d.muted);
+                if muted == Some(want) {
+                    return Ok(());
+                }
+                m.toggle_device_mute("", aether_types::AudioFlow::Capture).map(drop)
+            }),
             cmd => self.v5_lane.send(move |v, s| run_control(v, s, cmd)),
         }
     }
@@ -1460,7 +1660,42 @@ fn schedule_tick(c: &mut Calendars, s: &Arc<Shared>) -> Option<Duration> {
 fn new_net(s: &Arc<Shared>) -> Net {
     let cfg = s.config.lock().clone();
     let now = Instant::now();
-    Net { listener: LocalSendListener::start(&cfg), vpn_at: now, devices_at: now }
+    let pending = Arc::new(AtomicBool::new(false));
+    let (weak, flag) = (Arc::downgrade(s), pending.clone());
+    // Callbacks run on an IP Helper pool thread: only flag + queue, never scan there.
+    let ip = IpChangeWatcher::start(move || {
+        let Some(s) = weak.upgrade() else { return };
+        if !flag.swap(true, Ordering::AcqRel) {
+            s.net_lane.send(|n, s| {
+                on_ip_change(n, s);
+                None
+            });
+        }
+    });
+    Net { listener: LocalSendListener::start(&cfg), vpn_at: now, devices_at: now, ip, ip_pending: pending }
+}
+
+/// An IP interface / address changed: VPN tunnels come and go with it. Rescans VPNs now (cached
+/// slow facts unless the adapters changed) and refreshes the link state and Ethernet detail.
+fn on_ip_change(n: &mut Net, s: &Arc<Shared>) {
+    n.ip_pending.store(false, Ordering::Release);
+    if s.game_focus() != GAME_FOCUS_NONE && !s.hub_is(HubTab::Network) {
+        // Picked up by the next tick once the game loses focus.
+        n.vpn_at = Instant::now();
+        return;
+    }
+    let cfg = s.config.lock().clone();
+    if publish(&s.vpn, scan_vpns_with(&cfg.vpn, false)) {
+        s.post(WM_APP_NET);
+    }
+    n.vpn_at = Instant::now() + Duration::from_secs(if s.cc_is_open() || s.hub_is(HubTab::Network) { 6 } else { VPN_SAFETY_EVERY });
+    s.v5_lane.send(|v, s| {
+        v.status_at = Instant::now();
+        if s.cc_is_open() && s.cc_page() == CcPage::Display {
+            update_detail(s, |d| d.ethernet = aether_connectivity::ethernet::details());
+        }
+        None
+    });
 }
 
 fn net_tick(n: &mut Net, s: &Arc<Shared>) -> Option<Duration> {
@@ -1483,7 +1718,8 @@ fn net_tick(n: &mut Net, s: &Arc<Shared>) -> Option<Duration> {
     if Instant::now() >= n.vpn_at {
         let cfg = s.config.lock().clone();
         changed |= publish(&s.vpn, scan_vpns(&cfg.vpn));
-        n.vpn_at = Instant::now() + pace(6, 45);
+        // With the IP change watcher live, closed rescans are only a safety net.
+        n.vpn_at = Instant::now() + pace(6, if n.ip.is_some() { VPN_SAFETY_EVERY } else { 45 });
     }
     if Instant::now() >= n.devices_at {
         let mixer = AudioMixer::new().snapshot();
@@ -1510,12 +1746,19 @@ const CC_IDLE_EVERY: Duration = Duration::from_secs(30);
 
 /// `aether-v5` lane state: live listeners and sampling deadlines.
 pub struct V5 {
-    /// WLAN notification subscription (connect, disconnect, signal); `None` without WLAN service.
+    /// WLAN notification subscription (connect, disconnect, signal, scan done); `None` without
+    /// WLAN service.
     _wifi: Option<aether_connectivity::wifi::WifiWatcher>,
     /// Radios, link, battery and Windows quiet are re-read at this deadline.
     status_at: Instant,
     /// Brightness is listed once per Control Center opening (and after a write fails).
     brightness_due: bool,
+    /// v5.1 (`desktop.replace_osd`): external volume / mute changes post `WM_APP_VOLUME_EXT`.
+    volume: Option<aether_audio::VolumeWatcher>,
+    /// v5.1 (`desktop.replace_osd`): WMI panel brightness events post `WM_APP_OSD`.
+    brightness: Option<aether_system::brightness::WatchHandle>,
+    /// The OSD watchers were attempted for the current `replace_osd` state (no retry storm).
+    osd_tried: bool,
 }
 
 fn new_v5(s: &Arc<Shared>) -> V5 {
@@ -1528,16 +1771,118 @@ fn new_v5(s: &Arc<Shared>) -> V5 {
             });
         }
     });
-    let weak = Arc::downgrade(s);
-    let wifi = aether_connectivity::wifi::WifiWatcher::start(move || {
-        if let Some(s) = weak.upgrade() {
-            s.v5_lane.send(|v, _| {
-                v.status_at = Instant::now();
-                None
-            });
+    let (weak, weak_scan) = (Arc::downgrade(s), Arc::downgrade(s));
+    // Both callbacks run on a WLAN thread: they only queue work on the v5 lane.
+    let wifi = aether_connectivity::wifi::WifiWatcher::start_with_scans(
+        move || {
+            if let Some(s) = weak.upgrade() {
+                s.v5_lane.send(|v, s| {
+                    v.status_at = Instant::now();
+                    if s.cc_is_open() && s.cc_page() == CcPage::WiFi {
+                        load_wifi(s, false);
+                    }
+                    None
+                });
+            }
+        },
+        move || {
+            if let Some(s) = weak_scan.upgrade() {
+                s.v5_lane.send(|_, s| {
+                    load_wifi(s, true);
+                    // The Hub Network tab shows the same radios.
+                    s.post(WM_APP_NET);
+                    None
+                });
+            }
+        },
+    );
+    V5 { _wifi: wifi, status_at: Instant::now(), brightness_due: false, volume: None, brightness: None, osd_tried: false }
+}
+
+/// Publishes `f(detail)` and wakes the open Control Center on change.
+fn update_detail(s: &Shared, f: impl FnOnce(&mut CcDetail)) {
+    let mut d = s.cc_detail.lock().as_ref().clone();
+    f(&mut d);
+    if publish(&s.cc_detail, d) {
+        s.notify_cc();
+    }
+}
+
+/// Re-reads the visible networks; `scan_done` ends the "Searching…" state.
+fn load_wifi(s: &Shared, scan_done: bool) {
+    let (state, networks) = aether_connectivity::wifi::networks();
+    update_detail(s, |d| {
+        d.wifi_state = state;
+        d.networks = networks;
+        d.wifi_loaded = true;
+        if scan_done {
+            d.wifi_scanning = false;
         }
     });
-    V5 { _wifi: wifi, status_at: Instant::now(), brightness_due: false }
+}
+
+/// Starts a Wi-Fi scan; the result arrives through the watcher's scan callback.
+fn start_wifi_scan(s: &Shared) -> Result<(), String> {
+    let r = aether_connectivity::wifi::scan();
+    update_detail(s, |d| d.wifi_scanning = r.is_ok());
+    r
+}
+
+/// Re-lists paired Bluetooth devices off the lane (WinRT may take up to 4 s).
+fn load_bt(s: &Arc<Shared>) {
+    spawn("aether-bt", s, |s| {
+        let _com = Com::new(COINIT_MULTITHREADED);
+        let devices = aether_connectivity::bluetooth::paired();
+        update_detail(&s, |d| {
+            d.bt = devices;
+            d.bt_loaded = true;
+        });
+    });
+}
+
+fn load_power(s: &Shared) {
+    let (plans, mode) = (aether_system::power::plans(), aether_system::power::power_mode());
+    update_detail(s, |d| {
+        d.plans = plans;
+        d.power_mode = mode;
+    });
+}
+
+/// Loads what `page` shows (only while the Control Center is open).
+fn load_page(s: &Arc<Shared>, page: CcPage) {
+    match page {
+        CcPage::WiFi => {
+            load_wifi(s, false);
+            let _ = start_wifi_scan(s);
+        }
+        CcPage::Bluetooth => load_bt(s),
+        CcPage::Display => update_detail(s, |d| d.ethernet = aether_connectivity::ethernet::details()),
+        CcPage::Power => load_power(s),
+        CcPage::Sound => s.audio_lane.send(|_, _| None),
+        CcPage::Main => {}
+    }
+}
+
+/// Starts or drops the external volume / brightness watchers to follow `desktop.replace_osd`.
+/// Both are event-driven (0 CPU between changes) and only post to the bar window.
+fn sync_osd_watchers(v: &mut V5, s: &Shared) {
+    let raw = s.bar_hwnd.load(Ordering::Acquire);
+    let want = raw != 0 && s.config.lock().desktop.replace_osd;
+    if !want {
+        if v.osd_tried {
+            v.volume = None;
+            v.brightness = None;
+            v.osd_tried = false;
+        }
+        return;
+    }
+    if v.osd_tried {
+        return;
+    }
+    v.osd_tried = true;
+    let bar = HWND(raw as *mut _);
+    v.volume = aether_audio::VolumeWatcher::start(bar, WM_APP_VOLUME_EXT);
+    v.brightness = aether_system::brightness::watch(bar, WM_APP_OSD);
 }
 
 /// Publishes `f(snapshot)` (plus the network summaries) and wakes the bar / Control Center on change.
@@ -1556,6 +1901,7 @@ fn refresh_control(s: &Shared, f: impl FnOnce(&mut ControlCenterSnapshot)) {
 /// Event-driven sampler: idle it re-reads cheap state every 30 s; open it refreshes every 2 s and
 /// lists brightness once. Nothing that touches DDC/WMI runs while a game has the focus.
 fn v5_tick(v: &mut V5, s: &Arc<Shared>) -> Option<Duration> {
+    sync_osd_watchers(v, s);
     let open = s.cc_is_open();
     let gaming = s.game_focus() != GAME_FOCUS_NONE;
     let now = Instant::now();
@@ -1618,20 +1964,235 @@ fn run_control(v: &mut V5, s: &Arc<Shared>, cmd: ControlCommand) -> Option<Outco
             crate::app::open_target(uri.to_string());
             Ok(())
         }
-        // TODO(seam): W2B wires these to the W1B backends; nothing sends them yet.
-        ControlCommand::WifiScan
-        | ControlCommand::WifiConnect { .. }
-        | ControlCommand::WifiDisconnect
-        | ControlCommand::WifiForget(_)
-        | ControlCommand::BtConnect(_)
-        | ControlCommand::BtDisconnect(_)
-        | ControlCommand::SetDefaultInput(_)
-        | ControlCommand::InputVolume(_)
-        | ControlCommand::InputMute(_)
-        | ControlCommand::SetPowerPlan(_)
-        | ControlCommand::SetPowerMode(_) => Err("Not available yet".to_string()),
+        ControlCommand::WifiScan => start_wifi_scan(s),
+        ControlCommand::WifiConnect { ssid, key } => {
+            update_detail(s, |d| d.wifi_connecting = Some(ssid.clone()));
+            // The key lives only in this `SecretString` (wiped on drop below); errors never echo it.
+            let r = aether_connectivity::wifi::connect(&ssid, key.as_ref());
+            drop(key);
+            update_detail(s, |d| d.wifi_connecting = None);
+            load_wifi(s, false);
+            v.status_at = Instant::now();
+            r
+        }
+        ControlCommand::WifiDisconnect => {
+            let r = aether_connectivity::wifi::disconnect();
+            load_wifi(s, false);
+            v.status_at = Instant::now();
+            r
+        }
+        ControlCommand::WifiForget(ssid) => {
+            let r = aether_connectivity::wifi::forget(&ssid);
+            load_wifi(s, false);
+            r
+        }
+        ControlCommand::BtConnect(id) | ControlCommand::BtDisconnect(id) if s.cc_detail.lock().bt_busy.is_some() => {
+            let _ = id;
+            Err("Bluetooth is busy".to_string())
+        }
+        ControlCommand::BtConnect(id) => {
+            run_bt(s, id, true);
+            Ok(())
+        }
+        ControlCommand::BtDisconnect(id) => {
+            run_bt(s, id, false);
+            Ok(())
+        }
+        ControlCommand::SetPowerPlan(guid) => {
+            let r = aether_system::power::set_plan(guid);
+            load_power(s);
+            r
+        }
+        ControlCommand::SetPowerMode(mode) => {
+            let r = aether_system::power::set_power_mode(mode);
+            load_power(s);
+            r
+        }
+        // Routed to the audio lane by `Shared::control_command`; kept for direct lane callers.
+        ControlCommand::SetDefaultInput(id) => AudioMixer::new().set_default_input(&id),
+        ControlCommand::InputVolume(pct) => AudioMixer::new().set_device_volume("", aether_types::AudioFlow::Capture, pct),
+        ControlCommand::InputMute(want) => {
+            let muted = s.mixer.lock().inputs.iter().find(|d| d.is_default).map(|d| d.muted);
+            if muted == Some(want) {
+                Ok(())
+            } else {
+                AudioMixer::new().toggle_device_mute("", aether_types::AudioFlow::Capture).map(drop)
+            }
+        }
     };
     result.err().map(|e| Outcome { result: Err(e), loud: false })
+}
+
+/// Bluetooth audio connect / disconnect on its own thread (KS IOCTL + WinRT re-list).
+fn run_bt(s: &Arc<Shared>, id: Box<str>, connect: bool) {
+    update_detail(s, |d| d.bt_busy = Some(id.clone()));
+    spawn("aether-bt", s, move |s| {
+        let _com = Com::new(COINIT_MULTITHREADED);
+        let r = if connect {
+            aether_connectivity::bluetooth::connect_audio(&id)
+        } else {
+            aether_connectivity::bluetooth::disconnect_audio(&id)
+        };
+        let devices = aether_connectivity::bluetooth::paired();
+        update_detail(&s, |d| {
+            d.bt_busy = None;
+            d.bt = devices;
+            d.bt_loaded = true;
+        });
+        // Audio endpoints appear / vanish with the connection.
+        s.audio_lane.send(|_, _| None);
+        if let Err(e) = r {
+            s.finish(Outcome { result: Err(e), loud: false });
+        }
+    });
+}
+
+thread_local! {
+    /// Files-lane decoder of Quick Captures thumbnails (bounded LRU).
+    static QUICK_STORE: std::cell::RefCell<ScreenshotStore> = std::cell::RefCell::new(ScreenshotStore::new());
+}
+
+/// `ThumbSize::Quick` thumbnails of `(path, mtime)` items, decoded on the files lane.
+fn quick_thumbs(items: &[(String, u64)], dpi_scale: f32) -> Vec<ScreenshotItem> {
+    QUICK_STORE.with(|st| {
+        let mut st = st.borrow_mut();
+        items
+            .iter()
+            .filter_map(|(path, mtime)| {
+                let p = Path::new(path);
+                let (w, h, bgra) = st.thumbnail(p, *mtime, ThumbSize::Quick, dpi_scale)?;
+                Some(ScreenshotItem {
+                    path: path.clone(),
+                    name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    modified_epoch: *mtime,
+                    size_bytes: 0,
+                    thumb_width: w,
+                    thumb_height: h,
+                    thumb_bgra: bgra,
+                })
+            })
+            .collect()
+    })
+}
+
+// ---- v5.1: tray UIA watch (Background apps) -----------------------------------------------
+
+/// Debounce between an Explorer tray event and the UIA re-read.
+const TRAY_DEBOUNCE_MS: u32 = 500;
+const EVENT_OBJECT_REORDER: u32 = 0x8004;
+const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
+
+thread_local! {
+    /// `aether-tray` state: shared handle and the armed debounce timer id (0 = none).
+    static TRAY_CTX: std::cell::RefCell<Option<(Arc<Shared>, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reads the tray through UIA (<= 500 ms) and publishes it on change. Names and tooltips stay in
+/// memory only: never logged, never persisted.
+fn publish_tray(s: &Shared) {
+    let state = aether_system::tray_icons::snapshot();
+    let changed = {
+        let mut slot = s.tray.lock();
+        let same = slot.as_deref() == Some(&state);
+        if !same {
+            *slot = Some(Arc::new(state));
+        }
+        !same
+    };
+    if changed {
+        s.notify_pop(POP_DATA_TRAY);
+        s.post(WM_APP_TRAY_STATE);
+    }
+}
+
+/// `aether-tray`: out-of-context `EVENT_OBJECT_NAMECHANGE` / `REORDER` hooks on Explorer's
+/// process, debounced into one UIA snapshot. Runs only while [`Shared::set_tray_wanted`] holds.
+fn start_tray_watch(shared: &Arc<Shared>) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, FindWindowW, GetMessageW, GetWindowThreadProcessId, KillTimer, MSG, WM_TIMER,
+    };
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    spawn("aether-tray", shared, |s| {
+        // SAFETY: plain thread id query.
+        let tid = unsafe { GetCurrentThreadId() };
+        s.tray_tid.store(tid, Ordering::SeqCst);
+        // Paired with `set_tray_wanted`: either it sees our id or we see `wanted == false`.
+        if !s.tray_wanted.load(Ordering::SeqCst) {
+            let _ = s.tray_tid.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
+            return;
+        }
+        publish_tray(&s);
+        let mut pid = 0u32;
+        // SAFETY: read-only window lookups.
+        unsafe {
+            if let Ok(tray) = FindWindowW(windows::core::w!("Shell_TrayWnd"), None) {
+                GetWindowThreadProcessId(tray, Some(&mut pid));
+            }
+        }
+        TRAY_CTX.with(|c| *c.borrow_mut() = Some((s.clone(), 0)));
+        // No Explorer (isolated desktop): nothing to hook; the snapshot above said Unavailable.
+        let hooks: Vec<_> = if pid == 0 {
+            Vec::new()
+        } else {
+            [EVENT_OBJECT_REORDER, EVENT_OBJECT_NAMECHANGE]
+                .into_iter()
+                // SAFETY: out-of-context hooks serviced by this thread's message loop.
+                .map(|ev| unsafe { SetWinEventHook(ev, ev, None, Some(tray_event), pid, 0, WINEVENT_OUTOFCONTEXT) })
+                .filter(|h| !h.is_invalid())
+                .collect()
+        };
+        let mut msg = MSG::default();
+        // SAFETY: standard message loop; WM_QUIT from `set_tray_wanted(false)` ends it.
+        unsafe {
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_TIMER && msg.hwnd.is_invalid() {
+                    let armed = TRAY_CTX.with(|c| c.borrow_mut().as_mut().map(|(_, t)| std::mem::take(t))).unwrap_or(0);
+                    if armed != 0 && msg.wParam.0 == armed {
+                        let _ = KillTimer(None, armed);
+                        if s.tray_wanted.load(Ordering::SeqCst) {
+                            publish_tray(&s);
+                        }
+                    }
+                    continue;
+                }
+                DispatchMessageW(&msg);
+            }
+            for h in hooks {
+                let _ = UnhookWinEvent(h);
+            }
+            let armed = TRAY_CTX.with(|c| c.borrow_mut().take().map_or(0, |(_, t)| t));
+            if armed != 0 {
+                let _ = KillTimer(None, armed);
+            }
+        }
+        let _ = s.tray_tid.compare_exchange(tid, 0, Ordering::SeqCst, Ordering::SeqCst);
+        // Re-wanted while we were shutting down: start over.
+        if s.tray_wanted.load(Ordering::SeqCst) && s.tray_tid.load(Ordering::SeqCst) == 0 {
+            start_tray_watch(&s);
+        }
+    });
+}
+
+unsafe extern "system" fn tray_event(
+    _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+    TRAY_CTX.with(|c| {
+        if let Some((_, armed)) = c.borrow_mut().as_mut() {
+            if *armed == 0 {
+                // SAFETY: thread timer on this hook thread (delivered to its message loop).
+                *armed = unsafe { SetTimer(None, 0, TRAY_DEBOUNCE_MS, None) };
+            }
+        }
+    });
 }
 
 thread_local! {
