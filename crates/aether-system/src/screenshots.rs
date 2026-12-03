@@ -49,6 +49,8 @@ pub enum ThumbSize {
     Pill,
     /// Capture pop-up (256×144).
     Popup,
+    /// Quick Captures popover tile (152×86).
+    Quick,
     /// Legacy 160×90.
     Legacy,
 }
@@ -61,6 +63,7 @@ impl ThumbSize {
             Self::Dock => (48, 48),
             Self::Pill => (28, 18),
             Self::Popup => (256, 144),
+            Self::Quick => (152, 86),
             Self::Legacy => (THUMB_W, THUMB_H),
         }
     }
@@ -662,6 +665,8 @@ mod tests {
         assert_eq!(ThumbSize::Dock.px(2.0), (96, 96));
         assert_eq!(ThumbSize::Pill.px(1.25), (35, 23));
         assert_eq!(ThumbSize::Popup.px(f32::NAN), (256, 144));
+        assert_eq!(ThumbSize::Quick.px(1.0), (152, 86));
+        assert_eq!(ThumbSize::Quick.px(1.5), (228, 129));
     }
 
     #[test]

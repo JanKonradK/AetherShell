@@ -3,13 +3,14 @@
 use aether_types::AudioSnapshot;
 use std::ffi::c_void;
 use windows::core::{Interface, GUID, HRESULT};
-use windows::Win32::Foundation::{LPARAM, RPC_E_CHANGED_MODE, WPARAM};
+use windows::Win32::Foundation::{LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -18,6 +19,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
 };
+
+/// Event context tagged on every volume/mute write, so the volume watcher (and the OSD) can tell
+/// AetherShell's own changes from external ones. Must equal `aether_audio::AETHER_AUDIO_CONTEXT`
+/// (this crate does not depend on `aether-audio`).
+pub const AETHER_AUDIO_CONTEXT: GUID = GUID::from_u128(AETHER_AUDIO_CONTEXT_U128);
+/// Raw value of [`AETHER_AUDIO_CONTEXT`].
+pub const AETHER_AUDIO_CONTEXT_U128: u128 = 0x5a3e7c41_9b2d_4f86_a1c7_3e9d52b80f14;
 
 /// RAII COM initialisation guard. Only uninitialises if this call initialised.
 struct ComGuard {
@@ -49,19 +57,56 @@ impl Drop for ComGuard {
     }
 }
 
-fn endpoint() -> Result<(ComGuard, IAudioEndpointVolume), String> {
-    let guard = ComGuard::new()?;
-    // SAFETY: COM initialised by guard; interfaces are ref-counted wrappers.
-    let vol = unsafe {
-        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-            .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+thread_local! {
+    /// Per-thread enumerator, created once on threads that already run COM (the shell's worker
+    /// threads), so polling `get_audio` never allocates a new `MMDeviceEnumerator`. Never dropped:
+    /// a thread-exit destructor would run COM under the loader lock, so the reference is left to
+    /// the OS at thread exit.
+    static ENUMERATOR: std::mem::ManuallyDrop<std::cell::RefCell<Option<IMMDeviceEnumerator>>> =
+        const { std::mem::ManuallyDrop::new(std::cell::RefCell::new(None)) };
+}
+
+/// Takes one apartment reference (kept for the thread's lifetime) when this thread already has
+/// COM; a fresh thread is left untouched (`false`), so its apartment model stays the caller's choice.
+fn pin_existing_apartment() -> bool {
+    // SAFETY: plain COM init calls; the probe init on a fresh thread is balanced immediately.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr == S_FALSE {
+            return true;
+        }
+        if hr == S_OK {
+            CoUninitialize();
+            return false;
+        }
+        hr == RPC_E_CHANGED_MODE && CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()
+    }
+}
+
+/// The cached enumerator for this thread, if the thread runs COM.
+fn cached_enumerator() -> Option<IMMDeviceEnumerator> {
+    ENUMERATOR.with(|cell| {
+        if let Some(en) = cell.borrow().as_ref() {
+            return Some(en.clone());
+        }
+        if !pin_existing_apartment() {
+            return None;
+        }
+        // SAFETY: COM is initialised on this thread (pinned above).
+        let en: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+        *cell.borrow_mut() = Some(en.clone());
+        Some(en)
+    })
+}
+
+fn default_volume(en: &IMMDeviceEnumerator) -> Result<IAudioEndpointVolume, String> {
+    // SAFETY: COM is initialised on this thread; interfaces are ref-counted wrappers.
+    unsafe {
         let dev = en
             .GetDefaultAudioEndpoint(eRender, eConsole)
             .map_err(|e| format!("no default render endpoint: {e}"))?;
-        activate_endpoint_volume(&dev)?
-    };
-    // `with_endpoint` drops `vol` explicitly before the guard uninitialises COM.
-    Ok((guard, vol))
+        activate_endpoint_volume(&dev)
+    }
 }
 
 /// Calls `IMMDevice::Activate` (vtable slot 3) directly. The typed wrapper is
@@ -88,9 +133,19 @@ unsafe fn activate_endpoint_volume(dev: &IMMDevice) -> Result<IAudioEndpointVolu
 }
 
 fn with_endpoint<T>(f: impl FnOnce(&IAudioEndpointVolume) -> Result<T, String>) -> Result<T, String> {
-    let (guard, vol) = endpoint()?;
+    if let Some(en) = cached_enumerator() {
+        return f(&default_volume(&en)?);
+    }
+    // Fresh thread without COM: initialise for this call only (balanced by the guard).
+    let guard = ComGuard::new()?;
+    // SAFETY: COM initialised by `guard`.
+    let en: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+    let vol = default_volume(&en)?;
     let r = f(&vol);
+    // Interfaces are released before the guard uninitialises COM.
     drop(vol);
+    drop(en);
     drop(guard);
     r
 }
@@ -115,7 +170,7 @@ pub fn get_audio() -> AudioSnapshot {
 pub fn set_volume(pct: u8) -> Result<(), String> {
     let level = pct.min(100) as f32 / 100.0;
     with_endpoint(|v| unsafe {
-        v.SetMasterVolumeLevelScalar(level, std::ptr::null())
+        v.SetMasterVolumeLevelScalar(level, &AETHER_AUDIO_CONTEXT)
             .map_err(|e| format!("SetMasterVolumeLevelScalar: {e}"))
     })
 }
@@ -124,7 +179,7 @@ pub fn set_volume(pct: u8) -> Result<(), String> {
 pub fn toggle_mute() -> Result<bool, String> {
     with_endpoint(|v| unsafe {
         let now = v.GetMute().map_err(|e| format!("GetMute: {e}"))?.as_bool();
-        v.SetMute(!now, std::ptr::null())
+        v.SetMute(!now, &AETHER_AUDIO_CONTEXT)
             .map_err(|e| format!("SetMute: {e}"))?;
         Ok(!now)
     })
@@ -231,5 +286,28 @@ mod tests {
         assert_eq!(langid_label(0x0415), "PL");
         assert_eq!(langid_label(0x0407), "DE");
         assert_eq!(langid_label(0x1C09), "EN");
+    }
+
+    #[test]
+    fn enumerator_is_cached_only_on_com_threads() {
+        // Fresh thread: no cache, COM left uninitialised after the call.
+        std::thread::spawn(|| {
+            let _ = get_audio();
+            assert!(ENUMERATOR.with(|c| c.borrow().is_none()));
+        })
+        .join()
+        .unwrap();
+        // MTA worker thread (like the shell's pollers): one enumerator, reused by every poll.
+        std::thread::spawn(|| unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            let _ = get_audio();
+            let first = ENUMERATOR.with(|c| c.borrow().as_ref().map(|e| e.as_raw() as usize));
+            assert!(first.is_some());
+            let _ = get_audio();
+            let again = ENUMERATOR.with(|c| c.borrow().as_ref().map(|e| e.as_raw() as usize));
+            assert_eq!(first, again);
+        })
+        .join()
+        .unwrap();
     }
 }

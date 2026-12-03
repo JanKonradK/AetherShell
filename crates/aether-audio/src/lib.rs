@@ -1,10 +1,14 @@
 //! Hardware and per-app Core Audio mixer controller for AetherShell.
+//!
+//! Every volume / mute write passes [`AETHER_AUDIO_CONTEXT`] as its event context, so
+//! [`VolumeWatcher`] (and the OSD) can ignore AetherShell's own changes.
 
 mod labels;
 mod media;
 mod policy;
 mod sessions;
 pub mod smtc;
+pub mod watch;
 mod win;
 
 use aether_types::{AudioDeviceItem, AudioFlow, AudioMixerSnapshot, AudioSnapshot};
@@ -20,6 +24,7 @@ use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{CLSCTX_ALL, STGM_READ};
 
 pub use media::{media_next, media_play_pause, media_prev};
+pub use watch::{VolumeWatcher, AETHER_AUDIO_CONTEXT};
 
 const NO_DEVICE: &str = "No audio device";
 
@@ -73,7 +78,7 @@ impl AudioMixer {
             // SAFETY: live interface on a COM-initialised thread.
             unsafe {
                 let muted = !vol.GetMute().map_err(|e| format!("GetMute: {e}"))?.as_bool();
-                vol.SetMute(muted, std::ptr::null()).map_err(|e| format!("SetMute: {e}"))?;
+                vol.SetMute(muted, &AETHER_AUDIO_CONTEXT).map_err(|e| format!("SetMute: {e}"))?;
                 Ok(muted)
             }
         })
@@ -97,7 +102,29 @@ impl AudioMixer {
         self.toggle_device_mute("", AudioFlow::Render)
     }
 
-    /// Makes an active endpoint the default for the console, multimedia and
+    /// Makes an active endpoint of `flow` (output or input) the default for the console,
+    /// multimedia and communications roles. Refuses an id of the other flow.
+    pub fn set_default_device_for(&self, device_id: &str, flow: AudioFlow) -> Result<(), String> {
+        if device_id.is_empty() {
+            return Err("audio device id is empty".into());
+        }
+        win::with_enumerator(|en| {
+            let dev = resolve_device(en, device_id, flow)?;
+            // SAFETY: live interface on a COM-initialised thread.
+            let state = unsafe { dev.GetState() }.map_err(|e| format!("GetState: {e}"))?;
+            if state != DEVICE_STATE_ACTIVE {
+                return Err(format!("audio device is not active: {device_id}"));
+            }
+            policy::set_default_roles(device_id, &policy::ROLES)
+        })
+    }
+
+    /// Makes an active input endpoint the default (Control Center input picker).
+    pub fn set_default_input(&self, device_id: &str) -> Result<(), String> {
+        self.set_default_device_for(device_id, AudioFlow::Capture)
+    }
+
+    /// Makes an active endpoint (output or input) the default for the console, multimedia and
     /// communications roles.
     pub fn set_default_device(&self, device_id: &str) -> Result<(), String> {
         win::with_enumerator(|en| {
@@ -166,8 +193,8 @@ fn endpoint_volume(dev: &IMMDevice) -> Result<IAudioEndpointVolume, String> {
 }
 
 fn write_volume(vol: &IAudioEndpointVolume, pct: u8) -> Result<(), String> {
-    // SAFETY: live interface; a null event context is allowed.
-    unsafe { vol.SetMasterVolumeLevelScalar(pct_to_scalar(pct), std::ptr::null()) }
+    // SAFETY: live interface; the context GUID is a static.
+    unsafe { vol.SetMasterVolumeLevelScalar(pct_to_scalar(pct), &AETHER_AUDIO_CONTEXT) }
         .map_err(|e| format!("SetMasterVolumeLevelScalar: {e}"))
 }
 

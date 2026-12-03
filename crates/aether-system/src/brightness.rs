@@ -7,15 +7,16 @@
 //! display while a game has focus ([`set_game_focus`]).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use aether_types::{BrightnessBackend, DisplayBrightness};
+use aether_types::{BrightnessBackend, DisplayBrightness, OsdKind, OsdMsg};
 use parking_lot::Mutex;
 use windows::core::{w, Interface, BOOL, BSTR, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Devices::Display::{
     DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
@@ -25,6 +26,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE,
     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::System::Wmi::{
     IEnumWbemClassObject, IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
     WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
@@ -171,6 +173,7 @@ fn run(rx: Receiver<Req>) {
                     wmi = Wmi::connect();
                 }
                 if let Some(w) = &wmi {
+                    note_own_write();
                     w.set(name, pct);
                 }
             } else if let Some(&(lo, hi)) = ddc_range.get(&key) {
@@ -178,6 +181,120 @@ fn run(rx: Receiver<Req>) {
             }
         }
         deadline = next;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Brightness events (internal panels; DDC/CI has no events)
+
+/// Events this soon after one of our own WMI writes are reported as not external.
+const OWN_WRITE_WINDOW_MS: u64 = 1500;
+/// `Next` wait per loop turn, so a dropped [`WatchHandle`] ends the thread within this time.
+const WATCH_POLL_MS: i32 = 500;
+
+/// Milliseconds since `epoch()` of our last WMI brightness write (0 = never).
+static LAST_OWN_WRITE: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static E: OnceLock<Instant> = OnceLock::new();
+    *E.get_or_init(Instant::now)
+}
+
+fn now_ms() -> u64 {
+    epoch().elapsed().as_millis() as u64 + 1
+}
+
+fn note_own_write() {
+    LAST_OWN_WRITE.store(now_ms(), Ordering::Relaxed);
+}
+
+/// Whether an event at `now` follows our own write at `last` (`0` = never wrote).
+fn is_external(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) > OWN_WRITE_WINDOW_MS
+}
+
+/// The `wparam` posted for a brightness event: a packed [`OsdMsg`] of kind `Brightness`.
+pub fn event_wparam(pct: u8, external: bool) -> usize {
+    OsdMsg { kind: OsdKind::Brightness, pct: pct.min(100), muted: false, external }.pack()
+}
+
+/// Live `WmiMonitorBrightnessEvent` subscription; the thread stops within 0.5 s after drop.
+pub struct WatchHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for WatchHandle {
+    fn drop(&mut self) {
+        // Never joins: the UI thread must not wait on WMI.
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Subscribes to panel brightness changes on a background MTA thread and posts
+/// `msg(wparam = event_wparam(pct, external), lparam = 0)` to `hwnd` for each one (post-only).
+/// `None` when this PC has no WMI-controllable panel (desktops) or WMI refuses.
+pub fn watch(hwnd: HWND, msg: u32) -> Option<WatchHandle> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+    let flag = stop.clone();
+    let target = hwnd.0 as isize;
+    std::thread::Builder::new()
+        .name("aether-brightness-watch".into())
+        .spawn(move || watch_thread(target, msg, flag, ready_tx))
+        .ok()?;
+    match ready_rx.recv_timeout(LIST_TIMEOUT) {
+        Ok(true) => Some(WatchHandle { stop }),
+        _ => {
+            stop.store(true, Ordering::Relaxed);
+            None
+        }
+    }
+}
+
+fn watch_thread(hwnd: isize, msg: u32, stop: Arc<AtomicBool>, ready: Sender<bool>) {
+    // SAFETY: dedicated thread, MTA for its whole life.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let Some(wmi) = Wmi::connect() else {
+        let _ = ready.send(false);
+        return;
+    };
+    // SAFETY: COM on the owning thread.
+    let events = unsafe {
+        let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);
+        wmi.svc.ExecNotificationQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from("SELECT Brightness FROM WmiMonitorBrightnessEvent"),
+            flags,
+            None,
+        )
+    };
+    let Ok(events) = events else {
+        let _ = ready.send(false);
+        return;
+    };
+    let _ = ready.send(true);
+    while !stop.load(Ordering::Relaxed) {
+        let mut row = [None];
+        let mut n = 0u32;
+        // SAFETY: COM on the owning thread; WBEM_S_TIMEDOUT is a success code with n == 0.
+        let hr = unsafe { events.Next(WATCH_POLL_MS, &mut row, &mut n) };
+        if hr.is_err() {
+            return;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(obj) = row[0].take().filter(|_| n == 1) else { continue };
+        if GAME_FOCUS.load(Ordering::Relaxed) {
+            continue;
+        }
+        let Some(pct) = get_prop(&obj, w!("Brightness")).and_then(Prop::as_u32) else { continue };
+        let pct = pct.min(100) as u8;
+        let external = is_external(LAST_OWN_WRITE.load(Ordering::Relaxed), now_ms());
+        // SAFETY: posting to a window handle; a destroyed window only makes the post fail.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(event_wparam(pct, external)), LPARAM(0));
+        }
     }
 }
 
@@ -543,6 +660,24 @@ mod tests {
         assert_eq!(next, Some(t0 + WRITE_INTERVAL));
         let (w, _) = c.due(t0 + WRITE_INTERVAL);
         assert_eq!(w, vec![("a".into(), 45)]);
+    }
+
+    #[test]
+    fn brightness_events_pack_and_classify() {
+        let m = OsdMsg::unpack(event_wparam(150, true)).unwrap();
+        assert_eq!((m.kind, m.pct, m.muted, m.external), (OsdKind::Brightness, 100, false, true));
+        assert!(is_external(0, 10));
+        assert!(!is_external(1000, 1000 + OWN_WRITE_WINDOW_MS));
+        assert!(is_external(1000, 1001 + OWN_WRITE_WINDOW_MS));
+    }
+
+    #[test]
+    fn watch_without_panel_or_window_is_clean() {
+        // Desktops (and the CI harness) have no panel event class: `None`. With a panel, the
+        // handle drops without blocking.
+        if let Some(h) = watch(HWND::default(), 0x8000 + 77) {
+            drop(h);
+        }
     }
 
     #[test]

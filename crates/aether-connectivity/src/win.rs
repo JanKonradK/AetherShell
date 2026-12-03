@@ -50,7 +50,7 @@ pub(crate) unsafe fn pwstr(p: PWSTR) -> String {
 }
 
 /// Calls `f` for every adapter `GetAdaptersAddresses(flags)` reports; nothing on failure.
-fn for_each_adapter(flags: GET_ADAPTERS_ADDRESSES_FLAGS, mut f: impl FnMut(&IP_ADAPTER_ADDRESSES_LH)) {
+pub(crate) fn for_each_adapter(flags: GET_ADAPTERS_ADDRESSES_FLAGS, mut f: impl FnMut(&IP_ADAPTER_ADDRESSES_LH)) {
     let mut size: u32 = 16 * 1024;
     // u64 storage keeps the returned structures 8-byte aligned.
     let mut buf: Vec<u64> = Vec::new();
@@ -87,30 +87,39 @@ pub(crate) fn up_adapters() -> Vec<Adapter> {
         if a.OperStatus != IfOperStatusUp {
             return;
         }
-        let mut ipv4 = Vec::new();
-        // SAFETY: the unicast list belongs to the adapter record being visited.
+        let ipv4 = ipv4_of(a);
+        // SAFETY: the strings belong to the adapter record being visited.
         unsafe {
-            let mut uni = a.FirstUnicastAddress;
-            while !uni.is_null() {
-                let sa = (*uni).Address.lpSockaddr;
-                if !sa.is_null() && (*sa).sa_family == AF_INET {
-                    let sin = std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN>());
-                    // S_addr is stored in network byte order.
-                    ipv4.push(Ipv4Addr::from(sin.sin_addr.S_un.S_addr.to_ne_bytes()));
-                }
-                uni = (*uni).Next;
-            }
             out.push(Adapter { friendly: pwstr(a.FriendlyName), description: pwstr(a.Description), ipv4 });
         }
     });
     out
 }
 
+/// Unicast IPv4 addresses of an adapter record.
+pub(crate) fn ipv4_of(a: &IP_ADAPTER_ADDRESSES_LH) -> Vec<Ipv4Addr> {
+    let mut ipv4 = Vec::new();
+    // SAFETY: the unicast list belongs to the adapter record being visited.
+    unsafe {
+        let mut uni = a.FirstUnicastAddress;
+        while !uni.is_null() {
+            let sa = (*uni).Address.lpSockaddr;
+            if !sa.is_null() && (*sa).sa_family == AF_INET {
+                let sin = std::ptr::read_unaligned(sa.cast::<SOCKADDR_IN>());
+                // S_addr is stored in network byte order.
+                ipv4.push(Ipv4Addr::from(sin.sin_addr.S_un.S_addr.to_ne_bytes()));
+            }
+            uni = (*uni).Next;
+        }
+    }
+    ipv4
+}
+
 /// `IF_TYPE_ETHERNET_CSMACD`.
-const IF_TYPE_ETHERNET: u32 = 6;
+pub(crate) const IF_TYPE_ETHERNET: u32 = 6;
 
 /// Tunnel / VPN drivers that present themselves as Ethernet.
-fn is_tunnel_description(desc: &str) -> bool {
+pub(crate) fn is_tunnel_description(desc: &str) -> bool {
     let d = desc.to_ascii_lowercase();
     ["tap-windows", "wintun", "wireguard", "vpn", "tunnel", "zerotier", "tailscale", "openvpn", "loopback"]
         .iter()
