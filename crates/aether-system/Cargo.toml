@@ -13,6 +13,7 @@ image = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }
+windows-core = { workspace = true }
 windows = { workspace = true, features = [
     "Wdk_Graphics_Direct3D",
     "Wdk_System_SystemInformation",
@@ -27,6 +28,7 @@ windows = { workspace = true, features = [
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
+    "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Power",

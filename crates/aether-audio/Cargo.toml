@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 aether-types = { path = "../aether-types" }
+windows-core = { workspace = true }
 windows = { workspace = true, features = [
     "Foundation",
     "Graphics_Imaging",
@@ -24,4 +25,5 @@ windows = { workspace = true, features = [
     "Win32_System_Variant",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ] }
