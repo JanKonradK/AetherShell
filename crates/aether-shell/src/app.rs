@@ -2069,10 +2069,33 @@ pub fn image_route(internal: bool, path: &std::path::Path, edit: bool) -> OpenRo
     OpenRoute::Role(aether_types::AppRole::Photos, args)
 }
 
-/// An arbitrary launcher / Hub path: folders go to Files, images to Photos, the rest stays external.
+// ---- v6.0-M3: Aether Video routing (`apps.files_internal`) ----------------------------------
+
+/// Video extensions AetherShell hands to Aether Video, and the set "Register Aether Video" offers
+/// Windows (System ▸ About & defaults). The same list Aether Video's playlist uses.
+pub const VIDEO_EXTENSIONS: [&str; 10] = aether_video::playlist::VIDEO_EXTENSIONS;
+
+/// Whether Aether Video opens `path` (by extension, any case).
+pub fn is_video_path(path: &std::path::Path) -> bool {
+    aether_video::playlist::is_video_path(path)
+}
+
+/// A video: Aether Video when `internal` and it plays the extension; anything else keeps its
+/// Windows handler.
+pub fn video_route(path: &std::path::Path, internal: bool) -> OpenRoute {
+    if !internal || !is_video_path(path) {
+        return OpenRoute::External;
+    }
+    OpenRoute::Role(aether_types::AppRole::Video, vec![path.as_os_str().to_os_string()])
+}
+
+/// An arbitrary launcher / Hub path: folders go to Files, images to Photos, videos to Video, the
+/// rest stays external.
 pub fn path_route(internal: bool, path: &std::path::Path) -> OpenRoute {
     if path.is_dir() {
         folder_route(internal, path)
+    } else if is_video_path(path) {
+        video_route(path, internal)
     } else {
         image_route(internal, path, false)
     }
@@ -2125,6 +2148,24 @@ pub fn open_image_or_photos(path: &std::path::Path, edit: bool) {
     let route = image_route(config().apps.files_internal, path, edit);
     let target = path.to_string_lossy().into_owned();
     open_via(route, move || sys::open_file(&target));
+}
+
+/// Opens video `path` in Aether Video when `apps.files_internal`, else with its Windows handler
+/// (also the fallback when the role fails to start).
+pub fn open_video_or_player(path: &std::path::Path) {
+    let route = video_route(path, config().apps.files_internal);
+    let target = path.to_string_lossy().into_owned();
+    open_via(route, move || sys::open_file(&target));
+}
+
+/// A capture / stack / Hub media file: videos to [`open_video_or_player`], everything else to
+/// [`open_image_or_photos`] (which keeps non-images on their Windows handler).
+pub fn open_media(path: &std::path::Path) {
+    if is_video_path(path) {
+        open_video_or_player(path);
+    } else {
+        open_image_or_photos(path, false);
+    }
 }
 
 /// After a successful config flush: role windows re-load `ConfigStore` and tokens.
@@ -3200,7 +3241,7 @@ mod tests {
             image_route(true, shot, true),
             OpenRoute::Role(AppRole::Photos, vec![shot.as_os_str().to_os_string(), OsString::from("--edit")])
         );
-        // Videos and documents keep their Windows handler until Aether Video (M3).
+        // Videos are not images (they route through `video_route`); documents stay external.
         for other in [r"C:\rec.mp4", r"C:\notes.txt", r"C:\noext"] {
             assert_eq!(image_route(true, Path::new(other), false), OpenRoute::External, "{other}");
         }
@@ -3209,6 +3250,28 @@ mod tests {
         for ext in PHOTOS_EXTENSIONS {
             assert!(ext.starts_with('.') && is_photo_path(Path::new(&format!("x{}", ext.to_uppercase()))), "{ext}");
         }
+    }
+
+    #[test]
+    fn videos_route_to_aether_video_only_with_files_internal() {
+        use aether_types::AppRole;
+        use std::path::Path;
+        let rec = Path::new(r"C:\Captures\OBS 2026-12-04 & clip.MKV");
+        assert_eq!(video_route(rec, true), OpenRoute::Role(AppRole::Video, vec![rec.as_os_str().to_os_string()]));
+        assert_eq!(video_route(rec, false), OpenRoute::External, "off by default: Windows' player");
+        assert_eq!(path_route(true, rec), video_route(rec, true));
+        assert_eq!(path_route(false, rec), OpenRoute::External);
+        for other in [r"C:\a.png", r"C:\a.srt", r"C:\noext", r"C:\a.mp4.txt"] {
+            assert_eq!(video_route(Path::new(other), true), OpenRoute::External, "{other}");
+        }
+        let shot = Path::new(r"C:\shot.png");
+        assert_eq!(path_route(true, shot), image_route(true, shot, false), "images still go to Photos");
+        assert_eq!(VIDEO_EXTENSIONS, [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".asf", ".ts", ".m2ts"]);
+        for ext in VIDEO_EXTENSIONS {
+            assert!(is_video_path(Path::new(&format!("x{}", ext.to_uppercase()))), "{ext}");
+            assert!(!PHOTOS_EXTENSIONS.contains(&ext), "{ext} is not a photo type");
+        }
+        assert!(!aether_types::Config::default().apps.files_internal);
     }
 
     #[test]

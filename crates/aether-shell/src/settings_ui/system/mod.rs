@@ -181,6 +181,8 @@ pub enum SysAct {
     Startup(u16),
     /// About & defaults: register / unregister Aether Photos.
     PhotosDefault,
+    /// About & defaults: register / unregister Aether Video.
+    VideoDefault,
     ConfirmYes,
     ConfirmNo,
 }
@@ -346,6 +348,7 @@ pub fn plan(st: &mut SettingsState, a: SysAct) -> Step {
         SysAct::Browse => Step::Browse,
         SysAct::Startup(i) => apps::startup_job(sys, i).map_or(Step::Redraw, Step::Job),
         SysAct::PhotosDefault => about::photos_job(sys).map_or(Step::Redraw, Step::Job),
+        SysAct::VideoDefault => about::video_job(sys).map_or(Step::Redraw, Step::Job),
         SysAct::ConfirmNo => {
             sys.confirm = None;
             Step::Redraw
@@ -885,6 +888,7 @@ pub(crate) mod tests {
             },
             policy: WinKeysPolicy { hkcu_no_win_keys: true, ..Default::default() },
             photos: aether_system::assoc::AssocStatus::default(),
+            video: aether_system::assoc::AssocStatus::default(),
         };
         SysState {
             display: Some(Box::new(display::Data { displays, brightness })),

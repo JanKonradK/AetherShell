@@ -1569,8 +1569,9 @@ fn execute_host_launcher_action(s: &Arc<Shared>, action: &LauncherAction) -> Opt
         LauncherAction::LaunchGame(uri) => {
             Some(sys::open_file(uri).map(|_| "Game launched".into()))
         }
-        // v6.0-M2: with `apps.files_internal`, folders and "Open file location" go to Aether Files
-        // and image files to Aether Photos; a role that fails to start falls back to the engine.
+        // v6.0-M2/M3: with `apps.files_internal`, folders and "Open file location" go to Aether
+        // Files, image files to Aether Photos and video files to Aether Video (`path_route`); a
+        // role that fails to start falls back to the engine.
         LauncherAction::OpenPath(path) | LauncherAction::RevealPath(path) if s.config.lock().apps.files_internal => {
             let p = std::path::Path::new(path);
             let route = match action {

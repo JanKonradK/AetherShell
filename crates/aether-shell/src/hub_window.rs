@@ -1533,14 +1533,14 @@ fn kill(pid: u32, name: String) {
     }
 }
 
-/// Hub "open": folders in Aether Files and images in Aether Photos (`apps.files_internal`),
-/// anything else (and `shell:` targets) with its Windows handler.
+/// Hub "open": folders in Aether Files, images in Aether Photos and videos in Aether Video
+/// (`apps.files_internal`), anything else (and `shell:` targets) with its Windows handler.
 fn open_path(path: String) {
     let p = std::path::Path::new(&path);
     match app::path_route(app::config().apps.files_internal, p) {
         app::OpenRoute::External => app::open_target(path),
         _ if p.is_dir() => app::open_folder_or_files(p),
-        _ => app::open_image_or_photos(p, false),
+        _ => app::open_media(p),
     }
 }
 
@@ -1549,9 +1549,10 @@ pub(crate) fn shot(op: ShotOp, path: String) {
     match op {
         ShotOp::Copy => shared.run(move || sys::copy_image_to_clipboard(&path).map(|_| "Image copied".into())),
         ShotOp::Path => shared.run(move || sys::copy_path_to_clipboard(&path).map(|_| "Path copied".into())),
-        // v6.0-M2: images go to Aether Photos and folders to Aether Files when
-        // `apps.files_internal`; recordings keep their Windows player until Aether Video (M3).
+        // v6.0-M2/M3: images go to Aether Photos, recordings to Aether Video and folders to Aether
+        // Files when `apps.files_internal`; otherwise (or if the role fails) Windows' handlers.
         ShotOp::Open if app::is_photo_path(std::path::Path::new(&path)) => app::open_image_or_photos(std::path::Path::new(&path), false),
+        ShotOp::Open if app::is_video_path(std::path::Path::new(&path)) => app::open_video_or_player(std::path::Path::new(&path)),
         ShotOp::Open => shared.run_shell(move || sys::open_file(&path).map(|_| "Opened".into())),
         ShotOp::Reveal if app::config().apps.files_internal => app::open_folder_or_files(std::path::Path::new(&path)),
         ShotOp::Reveal => shared.run_shell(move || sys::reveal_in_file_pilot(&path).map(|_| "Revealed".into())),

@@ -1939,11 +1939,14 @@ pub(super) fn shell_open(target: String, args: Option<String>) {
     });
 }
 
-/// A stack item: images in Aether Photos (`apps.files_internal`), anything else with its
-/// Windows handler.
+/// A stack item: images in Aether Photos and videos in Aether Video (`apps.files_internal`),
+/// anything else with its Windows handler.
 pub(super) fn open_item(path: String) {
-    if app::is_photo_path(std::path::Path::new(&path)) {
-        app::open_image_or_photos(std::path::Path::new(&path), false);
+    let p = std::path::Path::new(&path);
+    if app::is_photo_path(p) {
+        app::open_image_or_photos(p, false);
+    } else if app::is_video_path(p) {
+        app::open_video_or_player(p);
     } else {
         shell_open(path, None);
     }

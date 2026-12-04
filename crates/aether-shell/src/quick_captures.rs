@@ -498,10 +498,11 @@ pub fn pump_menu() {
     .flatten();
     let Some(path) = path else { return };
     match outcome {
-        // v6.0-M2: Aether Photos / Aether Files with `apps.files_internal`, else Windows' handlers.
+        // v6.0-M2/M3: Aether Photos (images), Aether Video (recordings) and Aether Files with
+        // `apps.files_internal`, else Windows' handlers.
         MenuOutcome::Activated(ActionId(MENU_OPEN)) => {
             hide();
-            crate::app::open_image_or_photos(std::path::Path::new(&path), false);
+            crate::app::open_media(std::path::Path::new(&path));
         }
         MenuOutcome::Activated(ActionId(MENU_REVEAL)) => {
             hide();

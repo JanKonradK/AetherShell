@@ -106,6 +106,44 @@ const M_SELECT_ALL: u32 = 19;
 const M_SORT_BASE: u32 = 100;
 const M_SORT_ASC: u32 = 110;
 const M_SORT_DESC: u32 = 111;
+const M_OPEN_VIDEO: u32 = 20;
+
+/// Extensions Aether Video plays. Mirrors `aether_video::playlist::VIDEO_EXTENSIONS` (this
+/// crate's manifest is frozen and does not depend on `aether-video`).
+const VIDEO_ROLE_EXTS: [&str; 10] = ["mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf", "ts", "m2ts"];
+
+/// Whether Aether Video plays `path` (by extension, any case).
+fn is_video_role_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_ROLE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+}
+
+/// How opening a file (Enter / double-click) runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileOpen {
+    /// `aether-shell.exe --video <path>` (with `apps.files_internal`).
+    Video,
+    /// The file's Windows handler.
+    Default,
+}
+
+fn file_open_route(path: &Path, files_internal: bool) -> FileOpen {
+    if files_internal && is_video_role_path(path) {
+        FileOpen::Video
+    } else {
+        FileOpen::Default
+    }
+}
+
+/// Opens a file: videos in Aether Video with `apps.files_internal` (its Windows handler when the
+/// role fails to start), everything else with its Windows handler.
+fn open_file(sh: &Shared, path: &Path) -> Result<(), String> {
+    if file_open_route(path, sh.cfg.apps.files_internal) == FileOpen::Video
+        && aether_system::process::spawn_self_role(AppRole::Video, &[path.as_os_str().to_os_string()]).is_ok()
+    {
+        return Ok(());
+    }
+    shell::open_default(path)
+}
 
 /// Which field has the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -944,7 +982,7 @@ fn open_entry(sh: &mut Shared, w: &mut Win, i: usize) {
     let Some(e) = w.ts().folder.row(i).cloned() else { return };
     if e.is_dir && !matches!(w.ts().tab.location(), Location::RecycleBin) {
         navigate(sh, w, Location::Folder(e.path));
-    } else if let Err(err) = shell::open_default(&e.path) {
+    } else if let Err(err) = open_file(sh, &e.path) {
         w.set_status(err);
     }
 }
@@ -962,7 +1000,7 @@ fn open_selection(sh: &mut Shared, w: &mut Win) {
                     if e.is_dir {
                         nav.get_or_insert(e.path);
                     } else {
-                        let _ = shell::open_default(&e.path);
+                        let _ = open_file(sh, &e.path);
                     }
                 }
             }
@@ -1351,6 +1389,9 @@ fn open_menu(sh: &mut Shared, w: &mut Win, pt: (i32, i32), background: bool) {
         if !in_bin && paths.iter().all(|p| preview::kind_of(&aether_files::listing::extension_of(&display_name(p)), false) == Kind::Image) {
             items.push(action(M_OPEN_PHOTOS, "Open with Aether Photos", Some('\u{EB9F}'), None));
         }
+        if !in_bin && paths.iter().all(|p| is_video_role_path(p)) {
+            items.push(action(M_OPEN_VIDEO, "Open with Aether Video", Some('\u{E714}'), None));
+        }
         let _ = ext;
         if is_dir {
             items.push(action(M_TERMINAL, "Open in Terminal", Some('\u{E756}'), None));
@@ -1406,6 +1447,15 @@ fn menu_action(sh: &mut Shared, w: &mut Win, id: u32, ctx: MenuCtx) {
             let args: Vec<OsString> = paths.iter().take(1).map(|p| p.as_os_str().to_os_string()).collect();
             if let Err(e) = aether_system::process::spawn_self_role(AppRole::Photos, &args) {
                 w.set_status(e);
+            }
+        }
+        M_OPEN_VIDEO => {
+            // One window per video (Aether Video runs a process per window).
+            for p in paths.iter().take(4) {
+                if let Err(e) = aether_system::process::spawn_self_role(AppRole::Video, &[p.as_os_str().to_os_string()]) {
+                    w.set_status(e);
+                    break;
+                }
             }
         }
         M_TERMINAL => {
@@ -2591,6 +2641,24 @@ fn restore_window(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn videos_open_in_aether_video_only_with_files_internal() {
+        let rec = Path::new(r"C:\Videos\Clip 01.MKV");
+        assert_eq!(file_open_route(rec, true), FileOpen::Video);
+        assert_eq!(file_open_route(rec, false), FileOpen::Default, "off by default: Windows' handler");
+        for other in [r"C:\a.png", r"C:\a.srt", r"C:\a.txt", r"C:\noext", r"C:\a.flv"] {
+            assert_eq!(file_open_route(Path::new(other), true), FileOpen::Default, "{other}");
+        }
+        for ext in VIDEO_ROLE_EXTS {
+            assert!(is_video_role_path(Path::new(&format!(r"C:\v\a.{}", ext.to_uppercase()))), "{ext}");
+        }
+        let ids = [
+            M_OPEN, M_OPEN_PHOTOS, M_TERMINAL, M_CUT, M_COPY, M_PASTE, M_COPY_PATH, M_RENAME, M_DELETE, M_PROPERTIES, M_MORE, M_NEW_FOLDER, M_PIN,
+            M_UNPIN, M_NEW_TAB, M_NEW_WINDOW, M_EMPTY_BIN, M_REFRESH, M_SELECT_ALL,
+        ];
+        assert!(!ids.contains(&M_OPEN_VIDEO), "menu id is unique");
+    }
 
     #[test]
     fn env_expansion_keeps_unknown_vars() {

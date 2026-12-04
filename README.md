@@ -24,6 +24,39 @@ No Electron, no WebView2, no GPU driver DLLs loaded into the UI process, and < 1
 - **Screen Lens**: Region capture with OCR, color picker, pin-to-screen, instant visual search, and **Edit** (saves a lossless PNG to your Screenshots folder and opens it in the Aether Photos editor) running in-process inside `aether-shell.exe`.
 - **Aether Files** (`aether-shell.exe --files [path]`, `Win+E` with `apps.files_win_e`): a native multi-tab, multi-window explorer in one host process — sidebar, breadcrumb path bar, list / grid views over a virtualized 10k-item list, recursive search through Everything (with a bounded `walkdir` fallback), copy / move / rename / delete through `IFileOperation` with `Ctrl+Z` undo, OLE drag and drop, preview pane, Recycle Bin view (`--recycle-bin`), and session restore.
 - **Aether Photos** (`aether-shell.exe --photos <image> [--edit]`): a viewer with 10%–1600% zoom and pan over a mip pyramid, folder navigation with filmstrip, and an EXIF info panel, plus a non-destructive editor (**Crop**, **Adjust**, **Markup**, **Resize**). Exports are PNG, JPEG or lossless WebP, and always strip EXIF / GPS / XMP / ICC metadata.
+- **Aether Video** (`aether-shell.exe --video <file>`): a native player on Media Foundation (loaded at runtime only) and WASAPI, one window per video, drawn with software Direct2D — see [Aether Video](#aether-video).
+
+## Aether Video
+
+`aether-shell.exe --video <file>` opens one borderless, Snap-friendly window per video (`.mp4`, `.m4v`, `.mov`, `.mkv`, `.webm`, `.avi`, `.wmv`, `.asf`, `.ts`, `.m2ts`). Drop a video on the window to play it there.
+
+- **HUD**: elapsed / remaining time, a scrub bar (hover shows the time; dragging previews keyframes up to 10 times a second and lands exactly on release), play / pause, back / forward 10 s, previous / next, volume and mute, speed (0.25×–2×), A-B loop, captions, capture, playlist and full screen. It hides after 2 s without input while playing, along with the pointer.
+- **Subtitles**: a sidecar `.srt` with the same name as the video is picked up automatically (UTF-8, UTF-16 or ANSI; formatting tags are stripped) and shown as a pill above the HUD.
+- **Playlist**: the drawer lists the other videos in the same folder in natural order (`Clip 2` before `Clip 10`); previous / next walk it.
+- **Capture**: `C` saves the current frame as a PNG to your Screenshots folder; `Shift+C` also opens it in Aether Photos.
+- **Media keys and the Windows media flyout**: play / pause / stop / previous / next work through System Media Transport Controls, with the video's title shown.
+- **Power**: the display stays on only while a video plays; a paused window with its HUD hidden redraws nothing (0 Hz).
+- **Codecs**: Aether Video plays what Media Foundation can decode on your PC. HEVC (H.265), AV1, VP9, MPEG-2 and Vorbis / Opus need their Microsoft Store extensions (*HEVC Video Extensions*, *AV1 Video Extension*, *VP9 Video Extensions*, *MPEG-2 Video Extension*, *Web Media Extensions*); when one is missing the window says so and offers a **Get it from Microsoft Store** button instead of a black picture.
+- **Register Aether Video** (Settings → System → About & defaults) lets Windows *offer* Aether Video for those file types (HKCU only); you pick it on Windows' Default apps page, because Windows owns the `UserChoice` hash. AetherShell's own video opens (Hub, Quick Captures, Dock, Aether Files) use Aether Video only with `apps.files_internal` (Full Shell); otherwise they open in your Windows player.
+
+| Keys (in the video window) | Action |
+|---|---|
+| `Space` / `K` | Play / pause (also a click on the picture) |
+| `J` / `L` | Back / forward 10 s; pressed again quickly they step the speed |
+| `Left` / `Right` | Back / forward 5 s |
+| `Home` / `End` | Start / end |
+| `,` / `.` | Previous / next frame |
+| `[` / `]` | Slower / faster |
+| `Up` / `Down`, mouse wheel | Volume |
+| `M` | Mute |
+| `A` / `B` | Set A-B loop start / end |
+| `S` | Subtitles on / off |
+| `P` | Playlist drawer |
+| `C` / `Shift+C` | Capture frame / capture and open in Aether Photos |
+| `F`, double-click | Full screen |
+| `Esc` | Leave full screen / close the drawer |
+
+These keys belong to the video window only: no global hotkey is registered and `Tab` is never bound.
 
 ## Companion (default) vs. Full Shell
 
@@ -33,7 +66,7 @@ On a fresh install AetherShell is a **Companion**: **every OS-level replacement 
 - AetherShell runs strictly at **Medium integrity** (`TokenIsElevated = 0`) and never kills `explorer.exe`, terminates shell hosts, injects into processes, or modifies `Winlogon\Shell`.
 - The launcher footer shows a muted **Desktop: Companion ›** link that opens Quick setup.
 
-When you want AetherShell to be your desktop, open **Settings → Quick setup** and press **Hide Windows** on the **Full Shell** card (or run `aether-shell.exe --preset full-shell`). Full Shell hides the taskbar, desktop icons and Windows pop-ups, locks Explorer's tray (`hard_lock`) and pauses Start / Search / Widgets hosts (`NtSuspendProcess` + working-set trim guarded by a 2 s hang watchdog), turns on the Dock, shell chords (`Win+A/N/V/W/X/D/1..9`, `Win+Shift+S`, `Win+I`), the Win-key mask (even on long holds or untagged remapper presses) and the unified OSD, routes `Win+E` to Aether Files (`apps.files_win_e`) and AetherShell's own folder, Recycle Bin and image opens (Hub, Quick Captures, Dock, Spotlight) to Aether Files / Aether Photos (`apps.files_internal`), and puts a bar on every monitor:
+When you want AetherShell to be your desktop, open **Settings → Quick setup** and press **Hide Windows** on the **Full Shell** card (or run `aether-shell.exe --preset full-shell`). Full Shell hides the taskbar, desktop icons and Windows pop-ups, locks Explorer's tray (`hard_lock`) and pauses Start / Search / Widgets hosts (`NtSuspendProcess` + working-set trim guarded by a 2 s hang watchdog), turns on the Dock, shell chords (`Win+A/N/V/W/X/D/1..9`, `Win+Shift+S`, `Win+I`), the Win-key mask (even on long holds or untagged remapper presses) and the unified OSD, routes `Win+E` to Aether Files (`apps.files_win_e`) and AetherShell's own folder, Recycle Bin, image and video opens (Hub, Quick Captures, Dock, Spotlight) to Aether Files / Aether Photos / Aether Video (`apps.files_internal`), and puts a bar on every monitor:
 
 1. Every exact change is listed before it applies.
 2. Your real taskbar state, lock state, frozen hosts and icon visibility are journaled to `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` **before** anything changes; an out-of-process `--guard` watchdog (plus `WM_QUERYENDSESSION`) resumes frozen hosts, unlocks and restores them on exit, shutdown or crash. The file name is unchanged since v5.0 (new fields are additive), so older builds still restore it.
@@ -202,16 +235,17 @@ Windows Defender, Windows Update, Game Mode, and Xbox services are never touched
 | `aether-explorer` | Aether Files (`--files`): multi-tab explorer, Everything / `walkdir` search, `IFileOperation` with undo, preview |
 | `aether-imaging` | UI-free imaging: WIC decode, EXIF, mip pyramid, non-destructive edit stack, metadata-free encoders |
 | `aether-photos` | Aether Photos (`--photos`): viewer (zoom, filmstrip, EXIF) and editor (crop, adjust, markup, resize) |
+| `aether-video` | Aether Video (`--video`): runtime-loaded Media Foundation + WASAPI player, HUD, subtitles, playlist, SMTC |
 | `aether-wm` | Zero-injection DWM window styler, `Win+Alt` tiler, and per-window actions |
 | `aether-oleio` | Shared OLE file drag-out (`DoDragDrop`) and drop target (`IDropTarget`) |
 | `aether-elevated` | Optional elevated RTSS-only named-pipe helper (`aether-elevated.exe`) |
 
 ## Not yet
 
-Honest limits of v6.0-M2, so nothing here surprises you:
+Honest limits of v6.0, so nothing here surprises you:
 
-- **Aether Video**: arrives in v6.0-M3. Until then recordings and other videos open in your Windows player, and only Aether Photos can be registered as a default-app candidate.
-- **Default apps**: Windows owns the `UserChoice` hash, so AetherShell can only *offer* Aether Photos; you pick it on Windows' Default apps page.
+- **Default apps**: Windows owns the `UserChoice` hash, so AetherShell can only *offer* Aether Photos and Aether Video; you pick them on Windows' Default apps page.
+- **Aether Video**: no hardware (GPU) video decoding or GPU presentation — the UI process stays software-only — so very high resolutions and frame rates cost CPU; HEVC / AV1 and some other formats need the Store codec extensions; only sidecar `.srt` subtitles (no embedded subtitle tracks or other subtitle formats).
 - **Native notifications**: Windows notifications are not mirrored into Today. `UserNotificationListener` requires package identity (a signed sparse MSIX), which AetherShell does not ship yet; `Win+N` / clock right-click open the Windows notification center.
 - **Night Light**: only a link to Windows Settings. Its state lives in an undocumented CloudStore blob, and gamma-ramp "warmth" is not implemented.
 - **Bluetooth pairing of new devices**: connecting known devices works; pairing a new one opens Windows' *Add device*.

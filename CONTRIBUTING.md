@@ -39,10 +39,15 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
   (`crates/aether-shell/tests/pe_imports.rs`) additionally bans `mf*`, `evr`, `dxgi`, `d3d*`,
   `dcomp`, `opengl32`, `windowscodecs` and `avrt` (pre-existing `dxva2.dll` for DDC/CI brightness is
   allowed; WIC and `IDesktopWallpaper` go through `CoCreateInstance` with zero flat WIC imports).
+- **Media Foundation / AVRT only through `mf_dyn` (v6.0-M3):** `mfplat`, `mfreadwrite` and `avrt`
+  are loaded at runtime by `crates/aether-video/src/mf_dyn.rs`. CI fails on any `MF*(`,
+  `AvSetMmThreadCharacteristics*(` or `AvRevertMmThreadCharacteristics(` call outside that file;
+  everything else uses the `aether_video::player` facade, so `aether-shell.exe` imports none of them.
 - **No circles, ellipses, arcs or ring gauges.** Every rounded rect clamps
   `radius <= 0.4 * min(w, h)`. Use squircles / rounded rects.
 - **Performance:** ULW 880x640 redraw latency `p99 <= 4.0 ms` (also on the 200% DPI dirty path);
-  idle CPU stays well under 1%.
+  Aether Video's 1920x1080 picture + HUD present `p99 <= 8.0 ms`; idle CPU stays well under 1%
+  (a paused video with its HUD hidden runs at 0 Hz).
 - **Frozen palettes:** `TokyoNight` and `PureOled` are never changed. Use palette tokens, never
   literal colors.
 - **OS replacements are OFF by default:** `replace_win_key`, `replace_win_s`, `taskbar_mode`,
@@ -63,10 +68,11 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
   `UpdateLayeredWindow*`.
 - **Taskbar journal:** `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` keeps its name; schema
   changes are additive only (`tray_lock` and `frozen` in v6.0), so older builds can still restore it.
-- **App roles (v6.0-M2):** `--files` / `--photos` run as separate `aether-shell.exe` processes in a
+- **App roles (v6.0-M2/M3):** `--files` / `--photos` / `--video` run as separate `aether-shell.exe` processes in a
   memory-capped job (the `JobHandle` must live until exit), forward to a running host with
   `WM_COPYDATA`, and take paths as separate OS arguments (`launch_role`, never a shell string).
-  AetherShell routes folders, the Recycle Bin and images to them only with `apps.files_internal`
+  Aether Video is one process per window (no forwarding). AetherShell routes folders, the Recycle
+  Bin, images and videos to them only with `apps.files_internal`
   and `Win+E` only with `apps.files_win_e` (both off by default; Full Shell turns them on).
   Default-app registration (`aether_system::assoc`) is HKCU-only, opt-in and never writes `UserChoice`.
 
@@ -96,10 +102,13 @@ taskbar and turn every OS replacement off), `--preset full-shell|companion`, `--
 the tray's UIA elements), `--reset-appearance`, `--files [path] [--select <file>] [--recycle-bin]`,
 `--photos <image> [--edit]`, `--video <file>`.
 
-M2 performance and golden-export gates run in release:
+M2/M3 performance and golden-export gates run in release (the Aether Video bench renders a
+1920x1080 `Player::test_pattern` picture with HUD and subtitles through the real retained path and
+fails above `p99 = 8.0 ms` or if any GPU driver DLL is loaded):
 
 ```powershell
 cargo test --release -p aether-explorer -p aether-imaging -p aether-photos --locked -- --nocapture
+cargo test --release -p aether-video --locked -- --nocapture
 ```
 
 After installing a build (`scripts\Install-AetherShell.ps1`), `scripts\Verify-AetherShell-Live.ps1`
@@ -112,12 +121,13 @@ checks integrity level, GPU DLLs, memory and handle budgets on the live process;
 - [ ] `cargo test --workspace --locked`: 0 failed; new logic has unit tests
 - [ ] `cargo test --release -p aether-shell --test pe_imports --locked`: `aether-shell.exe` imports only allowed DLLs
 - [ ] No circle / ellipse / arc APIs; radii clamped
-- [ ] No new `timeBeginPeriod`, DXGI, DComp, MF, flat WIC, or GPU render targets
+- [ ] No new `timeBeginPeriod`, DXGI, DComp, flat WIC, or GPU render targets; MF / AVRT only via `aether_video::mf_dyn`
 - [ ] Process suspend only in `host_freeze.rs`; `EnableWindow` only in `shell_guard/`
 - [ ] New OS-level behaviour is opt-in and reversible
 - [ ] No global `VK_TAB` binding
 - [ ] No `ms-screenclip:`; no registry writes in `policy.rs`; taskbar journal changes are additive
 - [ ] `cargo test -p aether-ui --release --locked -- --test-threads=1`: redraw p99 `<= 4.0 ms`
+- [ ] `cargo test --release -p aether-video --locked -- --nocapture`: 1080p present p99 `<= 8.0 ms`
 - [ ] UI follows the apple-craft rules; checked at 100/150/200% DPI and across all themes
 - [ ] No personal paths, names or credentials; no new network calls without docs in the README
       privacy section
