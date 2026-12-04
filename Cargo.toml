@@ -16,6 +16,8 @@ members = [
     "crates/aether-connectivity",
     "crates/aether-files",
     "crates/aether-lens",
+    "crates/aether-wm",
+    "crates/aether-oleio",
     "crates/aether-shell",
 ]
 

@@ -7,10 +7,12 @@ use std::sync::Arc;
 mod palette;
 mod v5;
 mod v6;
+pub mod v7;
 
 pub use palette::*;
 pub use v5::*;
 pub use v6::*;
+pub use v7::*;
 
 /// Target monitor for docking the AetherShell passive bar and hub panels.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1322,6 +1324,15 @@ pub struct Config {
     /// v5 app menu (Launcher `Apps` mode) pins and recents.
     #[serde(default)]
     pub app_menu: AppMenuConfig,
+    /// v6.0 `[shell]`: takeover hardening (all off by default).
+    #[serde(default)]
+    pub shell: ShellConfig,
+    /// v6.0 `[wm]`: window styler and tiling chords (all off by default).
+    #[serde(default)]
+    pub wm: WmConfig,
+    /// v6.0 `[apps]`: Win+E / Win+I / internal routing to AetherShell apps (all off by default).
+    #[serde(default)]
+    pub apps: AppsConfig,
     /// Schema version written by the last migration; `0` = pre-v5 file.
     #[serde(default)]
     pub config_version: u32,
@@ -1370,6 +1381,9 @@ impl Default for Config {
             gaming: GamingConfig::default(),
             launcher_web: LauncherWebConfig::default(),
             app_menu: AppMenuConfig::default(),
+            shell: ShellConfig::default(),
+            wm: WmConfig::default(),
+            apps: AppsConfig::default(),
             config_version: CONFIG_VERSION,
         }
     }

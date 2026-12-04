@@ -1549,6 +1549,10 @@ pub fn on_chord(wp: usize) {
         crate::dock::activate_index(i);
         return;
     }
+    if let Some(cmd) = chord.tile_cmd() {
+        wm_tile(cmd);
+        return;
+    }
     match chord {
         C::AppMenu => launcher_window::toggle_mode(LauncherMode::Apps),
         C::Spotlight => launcher_window::toggle_mode(LauncherMode::Spotlight),
@@ -1577,8 +1581,25 @@ pub fn on_chord(wp: usize) {
         C::MediaPlayPause => media_command(MediaCmd::PlayPause),
         C::MediaNext => media_command(MediaCmd::Next),
         C::MediaPrev => media_command(MediaCmd::Prev),
+        // v6.0: Win+E reaches Aether Files only from M2 (`apps.files_win_e` stays off in M1).
+        C::Files => {}
+        C::Settings => crate::settings_window::open_system(),
         _ => {}
     }
+}
+
+/// v6.0: starts, updates or stops the window styler (`aether_wm`) to match `config.wm`.
+/// M1-W0 stub; W2A implements it.
+pub(crate) fn sync_wm() {}
+
+/// v6.0: brings the shell guard (hard lock, frozen hosts) in line with the live config.
+pub(crate) fn sync_shell_guard() {
+    crate::shell_guard::sync(&config());
+}
+
+/// v6.0: a Win+Alt tiling chord (`wm.tiling_chords`). M1-W0 stub; W2A forwards it to `aether_wm`.
+pub(crate) fn wm_tile(cmd: aether_types::TileCmd) {
+    let _ = cmd;
 }
 
 // ---- Shared actions ------------------------------------------------------------------------
@@ -1997,11 +2018,12 @@ pub fn sync_taskbar_with_confirm(arm_confirm: bool) {
     });
     match result {
         Some(Ok(Some(true))) => {
-            // SAFETY: own bar window; one-shot 10s confirmation deadline.
+            let secs = crate::taskbar_ctl::CONFIRM_SECS;
+            // SAFETY: own bar window; one-shot confirmation deadline.
             unsafe {
-                SetTimer(Some(bar), TIMER_TASKBAR_CONFIRM, 10_000, None);
+                SetTimer(Some(bar), TIMER_TASKBAR_CONFIRM, (secs * 1000) as u32, None);
             }
-            set_bar_toast("Taskbar updated — Keep changes in Settings within 10s".into(), true);
+            set_bar_toast(format!("Taskbar updated — Keep changes in Settings within {secs} s"), true);
         }
         Some(Ok(Some(false))) => {
             stop_timer(bar, TIMER_TASKBAR_CONFIRM);
@@ -2027,7 +2049,7 @@ pub fn expire_taskbar_confirm() {
         edit_config(|c| c.desktop.taskbar_mode = prev);
         sync_taskbar_with_confirm(false);
         crate::settings_window::refresh_config();
-        set_bar_toast("Taskbar reverted cleanly after 10s timeout".into(), true);
+        set_bar_toast("Taskbar change reverted".into(), true);
     }
 }
 

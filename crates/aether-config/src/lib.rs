@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingl
 
 /// Schema version written by this build (`Config::config_version`).
 pub const CONFIG_VERSION: u32 = aether_types::CONFIG_VERSION;
-const _: () = assert!(CONFIG_VERSION == 6 && BAR_LAYOUT_VERSION == 6);
+const _: () = assert!(CONFIG_VERSION == 7 && BAR_LAYOUT_VERSION == 6);
 
 const DEBOUNCE: Duration = Duration::from_millis(400);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -53,15 +53,22 @@ pub fn pre_v51_path() -> PathBuf {
     backup_path_for(&v3_path(), PRE_V51)
 }
 
+/// One-shot copy of a v5.1 `config.v3.toml`, taken before the first v6.0 write.
+pub fn pre_v6_path() -> PathBuf {
+    backup_path_for(&v3_path(), PRE_V6)
+}
+
 const PRE_V5: &str = ".pre-v5";
 const PRE_V51: &str = ".pre-v5.1";
+const PRE_V6: &str = ".pre-v6";
 
 /// Which one-shot backup a file migrated from `src` gets: `.pre-v5` for pre-v5 files, `.pre-v5.1`
-/// for v5.0 files, none for current ones.
+/// for v5.0 files, `.pre-v6` for v5.1 files, none for current ones.
 pub fn pre_migration_backup(src: u32) -> Option<&'static str> {
     match src {
         s if s < 5 => Some(PRE_V5),
         5 => Some(PRE_V51),
+        6 => Some(PRE_V6),
         _ => None,
     }
 }
@@ -102,7 +109,7 @@ pub struct LoadReport {
     pub raw_text: Option<String>,
     pub mtime: Option<SystemTime>,
     /// `config_version` of a file older than [`CONFIG_VERSION`] that was migrated in memory
-    /// (`0` = pre-v5, `5` = v5.0); `None` for current files and defaults.
+    /// (`0` = pre-v5, `5` = v5.0, `6` = v5.1); `None` for current files and defaults.
     pub migrated_from: Option<u32>,
 }
 
@@ -162,7 +169,8 @@ fn read_one(path: &Path, is_legacy: bool) -> LoadReport {
 /// the file was older than [`CONFIG_VERSION`].
 ///
 /// T1: the v4 -> v5 step is gated on the literal `5`, never on [`CONFIG_VERSION`], so a v5.0 file
-/// never re-seeds pins or takes the v4 bar path.
+/// never re-seeds pins or takes the v4 bar path. The v5.1 bar step stays gated on `< 6`. Schema
+/// 6 -> 7 (v6.0) is additive (`[shell]`, `[wm]`, `[apps]` default off) and has no step function.
 pub fn migrate(cfg: &mut Config, doc: Option<&DocumentMut>) -> Option<u32> {
     let src = cfg.config_version;
     if src < 5 {
@@ -431,6 +439,9 @@ pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
         // Gamer only rearranges bar modules (Settings UI); it never touches the OS taskbar or hooks.
         PresetId::Gamer => OsSurfaceState { bar_monitor: single_monitor, ..before.clone() },
         // Hide Windows: taskbar, Start, Search, chords, OSD and desktop icons, one bar per monitor.
+        // v6.0: plus the hard lock, frozen Start/Search/Widgets hosts and Win+I. `files_win_e` and
+        // `files_internal` stay as they are until Aether Files ships (M2-W2); the window styler
+        // (`wm_*`) is cosmetic and separately opt-in.
         PresetId::FullShell => OsSurfaceState {
             taskbar_mode: TaskbarMode::Replace,
             dock_enabled: true,
@@ -440,6 +451,11 @@ pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
             replace_osd: true,
             hide_desktop_icons: true,
             bar_monitor: MonitorTarget::All,
+            hard_lock: true,
+            freeze_start: true,
+            freeze_search: true,
+            freeze_widgets: true,
+            settings_win_i: true,
             ..before.clone()
         },
     };
@@ -511,6 +527,14 @@ pub fn clear_pending_at(path: &Path) -> Result<(), String> {
 fn clamp_config(cfg: &mut Config) {
     cfg.bar_height = cfg.bar_height.clamp(24, 56);
     cfg.opacity = cfg.opacity.clamp(0.4, 1.0);
+    cfg.wm.gap_dip = cfg.wm.gap_dip.min(32);
+    let mut seen = std::collections::HashSet::new();
+    let exes = std::mem::take(&mut cfg.wm.exclude_exes);
+    cfg.wm.exclude_exes = exes
+        .into_iter()
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| !e.is_empty() && seen.insert(e.clone()))
+        .collect();
 }
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
@@ -632,7 +656,7 @@ impl ConfigStore {
 
     fn merge_config(&mut self) {
         if let Ok(fresh) = serialize_to_doc(&self.config) {
-            merge_tables(self.doc.as_table_mut(), fresh.as_table());
+            merge_tables(self.doc.as_table_mut(), fresh.as_table(), &mut Vec::new());
         }
     }
 
@@ -802,11 +826,30 @@ fn clean_value(value: &mut Value) {
     }
 }
 
+/// `Option<T>` config fields that sit directly in a table (path, key). `toml` omits a `None` field,
+/// so [`merge_tables`] removes these keys from the document when the fresh serialization lacks them.
+/// Options inside arrays of tables (`obs` game profiles, `bar_layout.modules`) are replaced
+/// wholesale and need no entry. The `nullable_keys_are_complete` test keeps this list exhaustive.
+pub const NULLABLE_KEYS: &[(&[&str], &str)] = &[
+    (&["desktop"], "restore_monitor"),
+    (&["media"], "downloads_dir"),
+    (&["media"], "obs_recordings_dir"),
+    (&["gaming"], "default_fps_cap"),
+];
+
 /// Merges generated struct values into `dst` while keeping comments, formatting, and unknown keys.
-fn merge_tables(dst: &mut Table, src: &Table) {
+///
+/// `path` is the table path of `dst` (empty at the root). A key listed in [`NULLABLE_KEYS`] for this
+/// path that is absent from `src` was set to `None` and is removed; any other key missing from `src`
+/// (an unknown user key) is kept.
+fn merge_tables(dst: &mut Table, src: &Table, path: &mut Vec<String>) {
     for (k, v) in src.iter() {
         match (dst.get_mut(k), v) {
-            (Some(Item::Table(dt)), Item::Table(st)) => merge_tables(dt, st),
+            (Some(Item::Table(dt)), Item::Table(st)) => {
+                path.push(k.to_owned());
+                merge_tables(dt, st, path);
+                path.pop();
+            }
             (Some(existing), new_item) => {
                 // Preserve leading/trailing decor on scalar/array replacements where possible.
                 let mut replacement = new_item.clone();
@@ -820,10 +863,11 @@ fn merge_tables(dst: &mut Table, src: &Table) {
             }
         }
     }
-    // Remove deleted keys only if they were known config fields? No: leave unknown keys intact!
-    // Wait: if an optional field became None in `src`, `toml::to_string_pretty` omits it!
-    // Only remove keys that ARE present in a full default/known list? Actually for Vecs/primitives
-    // toml always emits them; only `Option<T>` becomes absent. Keep unknown keys safely!
+    for (table, key) in NULLABLE_KEYS {
+        if table.iter().copied().eq(path.iter().map(String::as_str)) && !src.contains_key(key) {
+            dst.remove(key);
+        }
+    }
 }
 
 fn atomic_write_with_backup(target: &Path, backup: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1186,7 +1230,7 @@ mod tests {
         assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
         assert_eq!(fs::read_to_string(&pre).unwrap(), AUTHOR);
         let written = fs::read_to_string(&v3).unwrap();
-        assert!(written.contains("config_version = 6") && written.contains("app_title"), "{written}");
+        assert!(written.contains("config_version = 7") && written.contains("app_title"), "{written}");
         assert!(written.contains("quick_action"), "{written}");
         assert!(!backup_path_for(&v3, PRE_V51).exists(), "pre-v5 files get only .pre-v5");
         store.update(|c| c.bar_height = 31);
@@ -1320,8 +1364,115 @@ mod tests {
         assert!(!c.dock.enabled && !c.hot_corners.enabled && !c.media.clipboard_disk_cache);
         assert_eq!(d.restore_monitor, None);
         assert!(!c.show_seconds);
-        assert_eq!((c.config_version, c.bar_layout.clone()), (6, BarLayoutConfig::v51_default()));
+        assert_eq!((c.config_version, c.bar_layout.clone()), (7, BarLayoutConfig::v51_default()));
         assert!(preset_plan(PresetId::Companion, &c).is_noop());
+    }
+
+    #[test]
+    fn default_config_has_every_v60_flag_off() {
+        let c = Config::default();
+        let s = OsSurfaceState::from_config(&c);
+        assert!(s.all_off());
+        assert!(![
+            s.hard_lock,
+            s.freeze_start,
+            s.freeze_search,
+            s.freeze_widgets,
+            s.settings_win_i,
+            s.files_win_e,
+            s.files_internal,
+            s.wm_enabled,
+            s.wm_tiling_chords,
+        ]
+        .contains(&true));
+        assert_eq!(c.shell, aether_types::ShellConfig::default());
+        assert_eq!(c.apps, aether_types::AppsConfig::default());
+        assert!(!c.wm.enabled && !c.wm.focus_border && !c.wm.caption_tint && !c.wm.dark_titlebars && !c.wm.tiling_chords);
+        assert_eq!(c.wm.gap_dip, 8);
+    }
+
+    #[test]
+    fn clamp_config_bounds_wm_gap_and_dedupes_excludes() {
+        let mut c = Config::default();
+        c.wm.gap_dip = 500;
+        c.wm.exclude_exes = vec!["Game.EXE".into(), " game.exe ".into(), String::new(), "obs64.exe".into(), "OBS64.exe".into()];
+        clamp_config(&mut c);
+        assert_eq!(c.wm.gap_dip, 32);
+        assert_eq!(c.wm.exclude_exes, ["game.exe", "obs64.exe"]);
+        c.wm.gap_dip = 0;
+        clamp_config(&mut c);
+        assert_eq!(c.wm.gap_dip, 0);
+    }
+
+    /// Walks objects (not arrays) and collects the path of every `null` leaf.
+    fn null_paths(v: &serde_json::Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>) {
+        if let serde_json::Value::Object(map) = v {
+            for (k, child) in map {
+                if child.is_null() {
+                    out.push((path.clone(), k.clone()));
+                } else {
+                    path.push(k.clone());
+                    null_paths(child, path, out);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nullable_keys_are_complete() {
+        let json = serde_json::to_value(Config::default()).unwrap();
+        let mut found = Vec::new();
+        null_paths(&json, &mut Vec::new(), &mut found);
+        found.sort();
+        let mut listed: Vec<(Vec<String>, String)> = NULLABLE_KEYS
+            .iter()
+            .map(|(p, k)| (p.iter().map(|s| (*s).to_owned()).collect(), (*k).to_owned()))
+            .collect();
+        listed.sort();
+        assert_eq!(found, listed, "every Option field defaulting to None must be listed in NULLABLE_KEYS");
+    }
+
+    #[test]
+    fn merge_removes_cleared_nullable_keys_but_never_unknown_keys() {
+        let (dir, mut store) = store_with(
+            "nullable",
+            "config_version = 7\nmy_key = 1\n[desktop]\nrestore_monitor = \"secondary\"\nmine = true\n[media]\ndownloads_dir = \"D:/dl\"\n[gaming]\ndefault_fps_cap = 141\n",
+        );
+        assert_eq!(store.config().desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        store.update(|c| {
+            c.desktop.restore_monitor = None;
+            c.media.downloads_dir = None;
+            c.gaming.default_fps_cap = None;
+        });
+        assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
+        let text = fs::read_to_string(dir.join("config.v3.toml")).unwrap();
+        assert!(!text.contains("restore_monitor") && !text.contains("downloads_dir") && !text.contains("default_fps_cap"), "{text}");
+        assert!(text.contains("my_key = 1") && text.contains("mine = true"), "unknown keys survive: {text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_shell_then_companion_removes_restore_monitor_from_disk() {
+        let (dir, mut store) = store_with("restore-monitor", "config_version = 7\nmonitor = \"secondary\"\n");
+        let v3 = dir.join("config.v3.toml");
+        let full = preset_plan(PresetId::FullShell, store.config());
+        store.update(|c| full.after.apply_to(c));
+        store.flush(false).unwrap();
+        let text = fs::read_to_string(&v3).unwrap();
+        assert!(text.contains("restore_monitor"), "{text}");
+        assert!(store.reload_from_disk());
+        assert_eq!(store.config().desktop.restore_monitor, Some(MonitorTarget::Secondary));
+        let companion = preset_plan(PresetId::Companion, store.config());
+        store.update(|c| companion.after.apply_to(c));
+        assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
+        let text = fs::read_to_string(&v3).unwrap();
+        assert!(!text.contains("restore_monitor"), "{text}");
+        assert!(store.reload_from_disk());
+        assert_eq!(store.config().desktop.restore_monitor, None);
+        assert_eq!(store.config().monitor, MonitorTarget::Secondary);
+        assert!(OsSurfaceState::from_config(store.config()).all_off());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1337,6 +1488,9 @@ mod tests {
         assert_eq!(a.bar_monitor, MonitorTarget::All);
         assert!(a.clipboard_disk_cache && a.hot_corners_enabled, "privacy and corners unchanged");
         assert!(!a.win_n_button);
+        assert!(a.hard_lock && a.freeze_start && a.freeze_search && a.freeze_widgets && a.settings_win_i);
+        assert!(!a.files_win_e && !a.files_internal, "Aether Files routing waits for M2-W2");
+        assert!(!a.wm_enabled && !a.wm_tiling_chords, "the styler is separately opt-in");
         assert_eq!(
             full.changes,
             vec![
@@ -1344,10 +1498,15 @@ mod tests {
                 OsChange::ReplaceWinS(true),
                 OsChange::ShellChords(true),
                 OsChange::ReplaceOsd(true),
+                OsChange::SettingsWinI(true),
                 OsChange::Dock(true),
                 OsChange::HideDesktopIcons(true),
                 OsChange::BarAllMonitors(true),
                 OsChange::TaskbarMode(TaskbarMode::Replace),
+                OsChange::HardLock(true),
+                OsChange::FreezeStart(true),
+                OsChange::FreezeSearch(true),
+                OsChange::FreezeWidgets(true),
             ]
         );
         // Apply + Keep: the pending plan is gone, but the old monitor is remembered in config (T4).
@@ -1360,6 +1519,7 @@ mod tests {
         assert_eq!(companion.after.bar_monitor, MonitorTarget::Secondary);
         assert!(companion.changes.contains(&OsChange::BarAllMonitors(false)));
         assert!(!companion.after.hot_corners_enabled && companion.after.clipboard_disk_cache);
+        assert_eq!(&companion.changes[..4], &[OsChange::HardLock(false), OsChange::FreezeStart(false), OsChange::FreezeSearch(false), OsChange::FreezeWidgets(false)]);
         companion.after.apply_to(&mut cfg);
         assert_eq!((&cfg.monitor, &cfg.desktop.restore_monitor), (&MonitorTarget::Secondary, &None));
         let mut off = OsSurfaceState::from_config(&cfg);
@@ -1418,7 +1578,9 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":2}");
         assert_eq!(files_named(&dir.join("nested"), ".tmp"), 0);
         assert!(usage_path().ends_with("usage.json") && usage_path() != v3_path());
-        assert_eq!((pre_migration_backup(0), pre_migration_backup(5), pre_migration_backup(6)), (Some(PRE_V5), Some(PRE_V51), None));
+        assert_eq!((pre_migration_backup(0), pre_migration_backup(5), pre_migration_backup(6)), (Some(PRE_V5), Some(PRE_V51), Some(PRE_V6)));
+        assert_eq!(pre_migration_backup(7), None);
+        assert!(pre_v6_path().to_string_lossy().ends_with("config.v3.toml.pre-v6"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1429,11 +1591,11 @@ mod tests {
         let v3 = dir.join("config.v3.toml");
         let store = ConfigStore::load_at(v3.clone(), dir.join("config.toml"), dir.join("x.bak"));
         assert_eq!(store.config().bar_layout, BarLayoutConfig::v51_default());
-        assert_eq!(store.config().config_version, 6);
+        assert_eq!(store.config().config_version, 7);
         assert!(OsSurfaceState::from_config(store.config()).all_off());
         let written: Config = toml::from_str(&fs::read_to_string(&v3).unwrap()).unwrap();
-        assert_eq!((written.config_version, written.bar_layout.version), (6, 6));
-        assert_eq!(files_named(&dir, ".pre-v5") + files_named(&dir, ".pre-v5.1"), 0);
+        assert_eq!((written.config_version, written.bar_layout.version), (7, 6));
+        assert_eq!(files_named(&dir, ".pre-v5") + files_named(&dir, ".pre-v5.1") + files_named(&dir, ".pre-v6"), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1582,20 +1744,33 @@ mod tests {
         assert_eq!(classify_bar(&next), BarShape::CustomCenter);
     }
 
-    // Matrix 8: current file.
+    // Matrix 8: v5.1 file (schema 6 -> 7 is additive).
     #[test]
     fn matrix_v51_custom_loads_unchanged_and_writes_nothing() {
         let (raw, _) = parse(V51_CUSTOM);
         let (cfg, from) = migrated(V51_CUSTOM);
-        assert_eq!(from, None);
+        assert_eq!(from, Some(6));
         assert_eq!(cfg.bar_layout, raw.bar_layout);
-        assert_eq!(format!("{cfg:?}"), format!("{raw:?}"));
+        assert_eq!(format!("{cfg:?}"), format!("{:?}", Config { config_version: 7, ..raw.clone() }));
         assert_eq!(cfg.bar_layout.quick_action, aether_types::QuickActionPref::Lens);
         assert!(!cfg.desktop.tray_uia);
         let (dir, store) = store_with("m8", V51_CUSTOM);
         assert!(!store.is_dirty());
         assert_eq!(fs::read_to_string(dir.join("config.v3.toml")).unwrap(), V51_CUSTOM);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no backups, no temp files");
+        let _ = fs::remove_dir_all(&dir);
+
+        // The first v6.0 write takes a one-time `.pre-v6` copy.
+        let (dir, mut store) = store_with("m8-write", V51_CUSTOM);
+        let v3 = dir.join("config.v3.toml");
+        store.update(|c| c.bar_height = 30);
+        assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
+        assert_eq!(fs::read_to_string(backup_path_for(&v3, PRE_V6)).unwrap(), V51_CUSTOM);
+        assert!(fs::read_to_string(&v3).unwrap().contains("config_version = 7"));
+        store.update(|c| c.bar_height = 31);
+        store.flush(false).unwrap();
+        assert_eq!(fs::read_to_string(backup_path_for(&v3, PRE_V6)).unwrap(), V51_CUSTOM, "copy once");
+        assert_eq!(files_named(&dir, PRE_V5) + files_named(&dir, PRE_V51), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1626,7 +1801,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&leg).unwrap(), V4_TWEAKED);
         assert_eq!(files_named(&dir, PRE_V5) + files_named(&dir, PRE_V51), 0);
         let written: Config = toml::from_str(&fs::read_to_string(&v3).unwrap()).unwrap();
-        assert_eq!((written.config_version, written.bar_layout.version), (6, 6));
+        assert_eq!((written.config_version, written.bar_layout.version), (7, 6));
         let _ = fs::remove_dir_all(&dir);
     }
 

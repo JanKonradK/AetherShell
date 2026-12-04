@@ -398,6 +398,7 @@ impl TargetResources {
             .iter()
             .filter_map(|c| match c {
                 Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } => Some(bitmap.key),
+                Cmd::BitmapLive { bitmap, .. } => Some(bitmap.key),
                 _ => None,
             })
             .collect();
@@ -406,7 +407,14 @@ impl TargetResources {
             self.bitmap_brushes.retain(|k, _| wanted.contains(k));
         }
         for c in cmds {
-            if let Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } = c {
+            // M1-W0: `BitmapLive` is uploaded like `Bitmap` (by key); W1A gives it a persistent
+            // per-slot bitmap updated with `CopyFromMemory` when `gen` changes.
+            let bitmap = match c {
+                Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } => Some(bitmap),
+                Cmd::BitmapLive { bitmap, .. } => Some(&**bitmap),
+                _ => None,
+            };
+            if let Some(bitmap) = bitmap {
                 if self.bitmaps.contains_key(&bitmap.key) || bitmap.width == 0 || bitmap.height == 0 {
                     continue;
                 }
@@ -588,6 +596,18 @@ pub fn render_cmds(
                 Cmd::BitmapRounded { rect, radius, bitmap } => {
                     if let Some(bb) = res.bitmap_brush(rt, bitmap.key, rect.w, rect.h) {
                         fill_local(gfx, rt, rect, *radius, smoothing, &bb.into());
+                    }
+                }
+                Cmd::BitmapLive { rect, src, bitmap, .. } => {
+                    if let Some(bmp) = res.bitmaps.get(&bitmap.key) {
+                        let src = src.as_ref().map(rectf);
+                        rt.DrawBitmap(
+                            bmp,
+                            Some(&rectf(rect)),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            src.as_ref().map(|r| r as *const D2D_RECT_F),
+                        );
                     }
                 }
             }

@@ -1,10 +1,13 @@
 //! One-click desktop presets (`PresetId`) with crash-safe rollback through `preset_pending.toml`.
 //!
 //! Apply order: probe the real OS state, write the pending plan atomically, then flip one switch at
-//! a time in the safe order hooks -> desktop icons -> bar monitors -> taskbar ([`apply_rank`]),
-//! syncing and verifying each surface. Any failure rolls everything back to `before` in the
-//! reverse order. The plan stays on disk during the 10 s Keep/Revert window, so a crash before
-//! "Keep" is undone by [`startup_recover`] on the next start.
+//! a time in the safe order unfreeze -> hooks -> desktop icons -> bar monitors -> taskbar ->
+//! freeze ([`apply_rank`]), syncing and verifying each surface. Any failure rolls everything back to
+//! `before` in the reverse order. The plan stays on disk during the [`CONFIRM_SECS`] Keep/Revert
+//! window, so a crash before "Keep" is undone by [`startup_recover`] on the next start.
+//!
+//! The five facade functions used by Settings (`pending_preset`, `remaining_secs`, `keep`,
+//! `revert`, `apply`) keep their signatures (v6.0 T10).
 //!
 //! Full Shell moves the bar to every monitor and remembers the previous target in
 //! `desktop.restore_monitor` (T4); Companion / Gamer and every revert put it back.
@@ -20,8 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use crate::app;
 
-/// Keep/Revert window after a preset is applied.
-pub const CONFIRM_SECS: u64 = 10;
+/// Keep/Revert window after a preset is applied (single v6.0 window, shared with the taskbar).
+pub const CONFIRM_SECS: u64 = aether_types::CONFIRM_SECS;
 
 /// An applied preset waiting for Keep.
 struct Pending {
@@ -55,16 +58,26 @@ pub fn sync_desktop_icons() -> Result<(), String> {
     app::with_app(|a| a.taskbar.set_desktop_icons_hidden(want)).unwrap_or_else(|| Err("Desktop state unavailable".into()))
 }
 
-/// Safe apply order: keyboard hooks first (Windows keys must never point at a hidden surface),
-/// then desktop icons, then the bar's monitors, then the taskbar; preferences last.
+/// Safe apply order (v6.0 §1.5): resuming frozen hosts and releasing the hard lock first, then
+/// keyboard hooks (Windows keys must never point at a hidden surface), desktop icons, the bar's
+/// monitors and the taskbar; freezing and locking only after the taskbar is replaced; preferences last.
 pub fn apply_rank(change: &OsChange) -> u8 {
     match change {
-        OsChange::ReplaceWinKey(_) | OsChange::ReplaceWinS(_) | OsChange::ShellChords(_) | OsChange::ReplaceOsd(_) => 0,
-        OsChange::WinNButton(_) | OsChange::HotCorners(_) | OsChange::Dock(_) => 1,
-        OsChange::HideDesktopIcons(_) => 2,
-        OsChange::BarAllMonitors(_) => 3,
-        OsChange::TaskbarMode(_) => 4,
-        OsChange::ClipboardDiskCache(_) => 5,
+        OsChange::HardLock(false) | OsChange::FreezeStart(false) | OsChange::FreezeSearch(false) | OsChange::FreezeWidgets(false) => 0,
+        OsChange::ReplaceWinKey(_)
+        | OsChange::ReplaceWinS(_)
+        | OsChange::ShellChords(_)
+        | OsChange::ReplaceOsd(_)
+        | OsChange::SettingsWinI(_)
+        | OsChange::FilesWinE(_)
+        | OsChange::WmTilingChords(_) => 1,
+        OsChange::WinNButton(_) | OsChange::HotCorners(_) | OsChange::Dock(_) => 2,
+        OsChange::HideDesktopIcons(_) => 3,
+        OsChange::BarAllMonitors(_) => 4,
+        OsChange::TaskbarMode(_) => 5,
+        OsChange::HardLock(true) | OsChange::FreezeStart(true) | OsChange::FreezeSearch(true) | OsChange::FreezeWidgets(true) => 6,
+        OsChange::FilesInternal(_) | OsChange::WmEnabled(_) => 7,
+        OsChange::ClipboardDiskCache(_) => 8,
     }
 }
 
@@ -111,7 +124,7 @@ fn check_probe(plan: &PresetPlan, probe: OsProbe) -> Result<(), String> {
     Ok(())
 }
 
-/// Applies `id`: verified step-by-step apply with full rollback, then a 10 s Keep/Revert window
+/// Applies `id`: verified step-by-step apply with full rollback, then a [`CONFIRM_SECS`] Keep/Revert window
 /// ([`keep`] / [`revert`]); unconfirmed presets revert on their own.
 pub fn apply(id: PresetId) -> Result<(), String> {
     if PENDING.with(|p| p.borrow().is_some()) {
@@ -154,6 +167,14 @@ fn apply_change(change: OsChange) -> Result<(), String> {
         OsChange::HideDesktopIcons(_) => sync_desktop_icons()?,
         // One bar per monitor (W2A `reconcile_bars`) or back on `restore_monitor`.
         OsChange::BarAllMonitors(_) => app::reposition_bar(),
+        // v6.0: the shell guard enforces lock/freeze only while the taskbar is replaced.
+        OsChange::HardLock(_) | OsChange::FreezeStart(_) | OsChange::FreezeSearch(_) | OsChange::FreezeWidgets(_) => {
+            app::sync_shell_guard()
+        }
+        OsChange::SettingsWinI(_) | OsChange::FilesWinE(_) | OsChange::WmTilingChords(_) => app::sync_win_key(),
+        OsChange::WmEnabled(_) => app::sync_wm(),
+        // Read live from config by Hub/Dock/Lens.
+        OsChange::FilesInternal(_) => {}
     }
     Ok(())
 }
@@ -193,6 +214,15 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
         OsChange::ShellChords(v) => cfg.desktop.shell_chords = v,
         OsChange::ReplaceOsd(v) => cfg.desktop.replace_osd = v,
         OsChange::HideDesktopIcons(v) => cfg.desktop.hide_desktop_icons = v,
+        OsChange::HardLock(v) => cfg.shell.hard_lock = v,
+        OsChange::FreezeStart(v) => cfg.shell.freeze_start = v,
+        OsChange::FreezeSearch(v) => cfg.shell.freeze_search = v,
+        OsChange::FreezeWidgets(v) => cfg.shell.freeze_widgets = v,
+        OsChange::SettingsWinI(v) => cfg.apps.settings_win_i = v,
+        OsChange::FilesWinE(v) => cfg.apps.files_win_e = v,
+        OsChange::FilesInternal(v) => cfg.apps.files_internal = v,
+        OsChange::WmEnabled(v) => cfg.wm.enabled = v,
+        OsChange::WmTilingChords(v) => cfg.wm.tiling_chords = v,
         // Same monitor memory as `OsSurfaceState::apply_to` (T4).
         OsChange::BarAllMonitors(true) => {
             if cfg.monitor != MonitorTarget::All {
@@ -207,10 +237,12 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
     }
 }
 
-/// Restores `before` everywhere (reverse apply order: taskbar, bar, icons, hooks) and clears the
-/// plan. `apply_to` also restores `restore_monitor` (T4).
+/// Restores `before` everywhere (shell guard first so frozen hosts resume before the taskbar
+/// returns, then taskbar, bar, icons, hooks, styler) and clears the plan. `apply_to` also restores
+/// `restore_monitor` (T4).
 fn rollback(plan: &PresetPlan) {
     app::edit_config(|c| plan.before.apply_to(c));
+    app::sync_shell_guard();
     app::sync_taskbar();
     app::reposition_bar();
     if let Err(e) = sync_desktop_icons() {
@@ -219,6 +251,7 @@ fn rollback(plan: &PresetPlan) {
     app::sync_dock();
     app::sync_hot_corners();
     app::sync_win_key();
+    app::sync_wm();
     let _ = aether_config::clear_pending();
 }
 
@@ -304,6 +337,15 @@ mod tests {
             replace_osd: true,
             hide_desktop_icons: true,
             bar_monitor: MonitorTarget::All,
+            hard_lock: true,
+            freeze_start: true,
+            freeze_search: true,
+            freeze_widgets: true,
+            settings_win_i: true,
+            files_win_e: true,
+            files_internal: true,
+            wm_enabled: true,
+            wm_tiling_chords: true,
         };
         cfg.monitor = MonitorTarget::Secondary;
         let off = OsSurfaceState::from_config(&cfg);
@@ -360,6 +402,77 @@ mod tests {
         plan.before.apply_to(&mut live);
         assert_eq!(OsSurfaceState::from_config(&live), plan.before);
         assert_eq!((live.monitor.clone(), live.desktop.restore_monitor.clone()), (MonitorTarget::Secondary, None));
+    }
+
+    #[test]
+    fn apply_rank_matches_the_v60_table_and_diff_is_sorted() {
+        use OsChange as C;
+        let table: [(C, u8); 23] = [
+            (C::HardLock(false), 0),
+            (C::FreezeStart(false), 0),
+            (C::FreezeSearch(false), 0),
+            (C::FreezeWidgets(false), 0),
+            (C::ReplaceWinKey(true), 1),
+            (C::ReplaceWinS(false), 1),
+            (C::ShellChords(true), 1),
+            (C::ReplaceOsd(true), 1),
+            (C::SettingsWinI(true), 1),
+            (C::FilesWinE(true), 1),
+            (C::WmTilingChords(false), 1),
+            (C::WinNButton(true), 2),
+            (C::HotCorners(true), 2),
+            (C::Dock(true), 2),
+            (C::HideDesktopIcons(true), 3),
+            (C::BarAllMonitors(true), 4),
+            (C::TaskbarMode(TaskbarMode::Replace), 5),
+            (C::HardLock(true), 6),
+            (C::FreezeStart(true), 6),
+            (C::FreezeSearch(true), 6),
+            (C::FreezeWidgets(true), 6),
+            (C::FilesInternal(true), 7),
+            (C::WmEnabled(true), 7),
+        ];
+        for (c, rank) in table {
+            assert_eq!(apply_rank(&c), rank, "{c:?}");
+        }
+        assert_eq!(apply_rank(&C::ClipboardDiskCache(true)), 8);
+        // `diff` already emits rank order, both directions and for every preset.
+        let full = OsSurfaceState {
+            replace_win_key: true,
+            replace_win_s: true,
+            taskbar_mode: TaskbarMode::Replace,
+            dock_enabled: true,
+            hot_corners_enabled: true,
+            win_n_button: true,
+            clipboard_disk_cache: true,
+            shell_chords: true,
+            replace_osd: true,
+            hide_desktop_icons: true,
+            bar_monitor: MonitorTarget::All,
+            hard_lock: true,
+            freeze_start: true,
+            freeze_search: true,
+            freeze_widgets: true,
+            settings_win_i: true,
+            files_win_e: true,
+            files_internal: true,
+            wm_enabled: true,
+            wm_tiling_chords: true,
+        };
+        let off = OsSurfaceState::default();
+        for changes in [off.diff(&full), full.diff(&off)] {
+            assert_eq!(changes.len(), 20);
+            let ranks: Vec<u8> = changes.iter().map(apply_rank).collect();
+            assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{changes:?}");
+            assert_eq!(ordered(&changes), changes);
+        }
+        let mut cfg = Config::default();
+        for id in [PresetId::FullShell, PresetId::Companion, PresetId::Gamer, PresetId::CleanDesktop] {
+            let plan = aether_config::preset_plan(id, &cfg);
+            assert_eq!(ordered(&plan.changes), plan.changes, "{id:?}");
+            plan.after.apply_to(&mut cfg);
+        }
+        assert_eq!(CONFIRM_SECS, 30);
     }
 
     #[test]

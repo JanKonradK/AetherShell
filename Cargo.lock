@@ -36,6 +36,7 @@ version = "0.5.0"
 dependencies = [
  "aether-types",
  "serde",
+ "serde_json",
  "toml",
  "toml_edit",
  "windows 0.61.3",
@@ -137,6 +138,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether-oleio"
+version = "0.5.0"
+dependencies = [
+ "image",
+ "parking_lot",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "aether-schedule"
 version = "0.5.0"
 dependencies = [
@@ -162,10 +173,12 @@ dependencies = [
  "aether-lens",
  "aether-media",
  "aether-obs",
+ "aether-oleio",
  "aether-schedule",
  "aether-system",
  "aether-types",
  "aether-ui",
+ "aether-wm",
  "chrono",
  "image",
  "parking_lot",
@@ -209,6 +222,16 @@ dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",
  "windows-numerics 0.2.0",
+]
+
+[[package]]
+name = "aether-wm"
+version = "0.5.0"
+dependencies = [
+ "aether-system",
+ "aether-types",
+ "parking_lot",
+ "windows 0.61.3",
 ]
 
 [[package]]

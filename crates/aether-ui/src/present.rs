@@ -634,7 +634,8 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
                 | Cmd::StrokeRectLive { rect, .. }
                 | Cmd::GradRectLive { rect, .. }
                 | Cmd::Bitmap { rect, .. }
-                | Cmd::BitmapRounded { rect, .. } => hits_rect(rect),
+                | Cmd::BitmapRounded { rect, .. }
+                | Cmd::BitmapLive { rect, .. } => hits_rect(rect),
                 Cmd::Text { rect, .. } => hits(f32::NEG_INFINITY, rect.y, f32::INFINITY, rect.bottom()),
                 Cmd::Line { a, b, width, .. } => {
                     let pad = width.abs();
@@ -682,6 +683,9 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
             Cmd::Bitmap { rect, bitmap } => Cmd::Bitmap { rect: mv(rect), bitmap: bitmap.clone() },
             Cmd::BitmapRounded { rect, radius, bitmap } => {
                 Cmd::BitmapRounded { rect: mv(rect), radius: *radius, bitmap: bitmap.clone() }
+            }
+            Cmd::BitmapLive { rect, src, slot, gen, bitmap } => {
+                Cmd::BitmapLive { rect: mv(rect), src: *src, slot: *slot, gen: *gen, bitmap: bitmap.clone() }
             }
             Cmd::PushClip(r) => Cmd::PushClip(mv(r)),
             Cmd::PopClip => Cmd::PopClip,

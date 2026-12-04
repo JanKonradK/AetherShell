@@ -46,7 +46,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::guard_role::{spawn_guard, GuardHandle};
 use crate::win_key::HOOK_TAG;
 
-pub const CONFIRM_SECS: u64 = 10;
+/// Keep/Revert window after a taskbar mode change (single v6.0 window).
+pub const CONFIRM_SECS: u64 = aether_types::CONFIRM_SECS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskbarJournal {
@@ -963,7 +964,7 @@ mod tests {
         // Second mode transition before Keep/Expiry must keep original Untouched!
         g.arm(TaskbarMode::AutoHide, t0 + Duration::from_secs(2));
         assert!(g.is_active());
-        assert_eq!(g.remaining_secs(t0 + Duration::from_secs(6)), Some(6));
+        assert_eq!(g.remaining_secs(t0 + Duration::from_secs(6)), Some(CONFIRM_SECS - 4));
         assert_eq!(g.revert_if_expired(t0 + Duration::from_secs(9)), None);
         assert_eq!(
             g.revert_if_expired(t0 + Duration::from_secs(CONFIRM_SECS + 2)),

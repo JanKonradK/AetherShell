@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{default_true, Config, Guid128, MonitorTarget, PowerMode, SecretString, TaskbarMode, VpnEntry, VpnSnapshot};
 
-/// Current `Config::config_version`: `5` = v5.0, `6` = v5.1 (see `aether_config::read_one`).
-pub const CONFIG_VERSION: u32 = 6;
+// `CONFIG_VERSION` moved to `v7.rs` in v6.0 (schema 7); see `crate::v7::CONFIG_VERSION`.
 
 /// Whether a game owns the foreground, and how.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -406,6 +405,24 @@ pub struct OsSurfaceState {
     pub hide_desktop_icons: bool,
     /// v5.1: `Config::monitor`. Only [`MonitorTarget::All`] counts as an OS replacement.
     pub bar_monitor: MonitorTarget,
+    /// v6.0: `shell.hard_lock`.
+    pub hard_lock: bool,
+    /// v6.0: `shell.freeze_start`.
+    pub freeze_start: bool,
+    /// v6.0: `shell.freeze_search`.
+    pub freeze_search: bool,
+    /// v6.0: `shell.freeze_widgets`.
+    pub freeze_widgets: bool,
+    /// v6.0: `apps.settings_win_i`.
+    pub settings_win_i: bool,
+    /// v6.0: `apps.files_win_e`.
+    pub files_win_e: bool,
+    /// v6.0: `apps.files_internal`.
+    pub files_internal: bool,
+    /// v6.0: `wm.enabled`.
+    pub wm_enabled: bool,
+    /// v6.0: `wm.tiling_chords`.
+    pub wm_tiling_chords: bool,
 }
 
 impl OsSurfaceState {
@@ -422,6 +439,15 @@ impl OsSurfaceState {
             replace_osd: cfg.desktop.replace_osd,
             hide_desktop_icons: cfg.desktop.hide_desktop_icons,
             bar_monitor: cfg.monitor.clone(),
+            hard_lock: cfg.shell.hard_lock,
+            freeze_start: cfg.shell.freeze_start,
+            freeze_search: cfg.shell.freeze_search,
+            freeze_widgets: cfg.shell.freeze_widgets,
+            settings_win_i: cfg.apps.settings_win_i,
+            files_win_e: cfg.apps.files_win_e,
+            files_internal: cfg.apps.files_internal,
+            wm_enabled: cfg.wm.enabled,
+            wm_tiling_chords: cfg.wm.tiling_chords,
         }
     }
 
@@ -438,6 +464,15 @@ impl OsSurfaceState {
         cfg.desktop.shell_chords = self.shell_chords;
         cfg.desktop.replace_osd = self.replace_osd;
         cfg.desktop.hide_desktop_icons = self.hide_desktop_icons;
+        cfg.shell.hard_lock = self.hard_lock;
+        cfg.shell.freeze_start = self.freeze_start;
+        cfg.shell.freeze_search = self.freeze_search;
+        cfg.shell.freeze_widgets = self.freeze_widgets;
+        cfg.apps.settings_win_i = self.settings_win_i;
+        cfg.apps.files_win_e = self.files_win_e;
+        cfg.apps.files_internal = self.files_internal;
+        cfg.wm.enabled = self.wm_enabled;
+        cfg.wm.tiling_chords = self.wm_tiling_chords;
         let (was_all, now_all) = (cfg.monitor == MonitorTarget::All, self.bar_monitor == MonitorTarget::All);
         if now_all && !was_all {
             cfg.desktop.restore_monitor = Some(cfg.monitor.clone());
@@ -462,6 +497,15 @@ impl OsSurfaceState {
             replace_osd,
             hide_desktop_icons,
             bar_monitor,
+            hard_lock,
+            freeze_start,
+            freeze_search,
+            freeze_widgets,
+            settings_win_i,
+            files_win_e,
+            files_internal,
+            wm_enabled,
+            wm_tiling_chords,
         } = self;
         ![
             *replace_win_key,
@@ -473,6 +517,15 @@ impl OsSurfaceState {
             *shell_chords,
             *replace_osd,
             *hide_desktop_icons,
+            *hard_lock,
+            *freeze_start,
+            *freeze_search,
+            *freeze_widgets,
+            *settings_win_i,
+            *files_win_e,
+            *files_internal,
+            *wm_enabled,
+            *wm_tiling_chords,
         ]
         .contains(&true)
             && *taskbar_mode == TaskbarMode::Untouched
@@ -480,6 +533,9 @@ impl OsSurfaceState {
     }
 
     /// Changes needed to go from `self` to `to`, in a safe apply order (hooks before taskbar).
+    ///
+    /// v6.0: direction-aware. Resuming frozen hosts and releasing the hard lock come first (rank 0),
+    /// freezing and locking come after the taskbar change (rank 6); see `desktop_preset::apply_rank`.
     pub fn diff(&self, to: &Self) -> Vec<OsChange> {
         let mut out = Vec::new();
         let mut push = |differs: bool, change: OsChange| {
@@ -487,10 +543,23 @@ impl OsSurfaceState {
                 out.push(change);
             }
         };
+        let guard = |from: bool, to: bool, f: fn(bool) -> OsChange| (from != to, f(to));
+        let guards = [
+            guard(self.hard_lock, to.hard_lock, OsChange::HardLock),
+            guard(self.freeze_start, to.freeze_start, OsChange::FreezeStart),
+            guard(self.freeze_search, to.freeze_search, OsChange::FreezeSearch),
+            guard(self.freeze_widgets, to.freeze_widgets, OsChange::FreezeWidgets),
+        ];
+        for (differs, change) in guards {
+            push(differs && change.enables() == Some(false), change);
+        }
         push(self.replace_win_key != to.replace_win_key, OsChange::ReplaceWinKey(to.replace_win_key));
         push(self.replace_win_s != to.replace_win_s, OsChange::ReplaceWinS(to.replace_win_s));
         push(self.shell_chords != to.shell_chords, OsChange::ShellChords(to.shell_chords));
         push(self.replace_osd != to.replace_osd, OsChange::ReplaceOsd(to.replace_osd));
+        push(self.settings_win_i != to.settings_win_i, OsChange::SettingsWinI(to.settings_win_i));
+        push(self.files_win_e != to.files_win_e, OsChange::FilesWinE(to.files_win_e));
+        push(self.wm_tiling_chords != to.wm_tiling_chords, OsChange::WmTilingChords(to.wm_tiling_chords));
         push(self.win_n_button != to.win_n_button, OsChange::WinNButton(to.win_n_button));
         push(self.hot_corners_enabled != to.hot_corners_enabled, OsChange::HotCorners(to.hot_corners_enabled));
         push(self.dock_enabled != to.dock_enabled, OsChange::Dock(to.dock_enabled));
@@ -498,6 +567,11 @@ impl OsSurfaceState {
         let (from_all, to_all) = (self.bar_monitor == MonitorTarget::All, to.bar_monitor == MonitorTarget::All);
         push(from_all != to_all, OsChange::BarAllMonitors(to_all));
         push(self.taskbar_mode != to.taskbar_mode, OsChange::TaskbarMode(to.taskbar_mode));
+        for (differs, change) in guards {
+            push(differs && change.enables() == Some(true), change);
+        }
+        push(self.files_internal != to.files_internal, OsChange::FilesInternal(to.files_internal));
+        push(self.wm_enabled != to.wm_enabled, OsChange::WmEnabled(to.wm_enabled));
         push(self.clipboard_disk_cache != to.clipboard_disk_cache, OsChange::ClipboardDiskCache(to.clipboard_disk_cache));
         out
     }
@@ -523,6 +597,52 @@ pub enum OsChange {
     /// v5.1: `true` = one bar per monitor; `false` = back to `desktop.restore_monitor` (T3: no
     /// `MonitorTarget` payload so the enum stays `Copy`).
     BarAllMonitors(bool),
+    /// v6.0: `shell.hard_lock`.
+    HardLock(bool),
+    /// v6.0: `shell.freeze_start`.
+    FreezeStart(bool),
+    /// v6.0: `shell.freeze_search`.
+    FreezeSearch(bool),
+    /// v6.0: `shell.freeze_widgets`.
+    FreezeWidgets(bool),
+    /// v6.0: `apps.settings_win_i`.
+    SettingsWinI(bool),
+    /// v6.0: `apps.files_win_e`.
+    FilesWinE(bool),
+    /// v6.0: `apps.files_internal`.
+    FilesInternal(bool),
+    /// v6.0: `wm.enabled`.
+    WmEnabled(bool),
+    /// v6.0: `wm.tiling_chords`.
+    WmTilingChords(bool),
+}
+
+impl OsChange {
+    /// The `bool` payload of a switch change; `None` for [`OsChange::TaskbarMode`].
+    pub const fn enables(self) -> Option<bool> {
+        match self {
+            Self::TaskbarMode(_) => None,
+            Self::ReplaceWinKey(on)
+            | Self::ReplaceWinS(on)
+            | Self::Dock(on)
+            | Self::HotCorners(on)
+            | Self::WinNButton(on)
+            | Self::ClipboardDiskCache(on)
+            | Self::ShellChords(on)
+            | Self::ReplaceOsd(on)
+            | Self::HideDesktopIcons(on)
+            | Self::BarAllMonitors(on)
+            | Self::HardLock(on)
+            | Self::FreezeStart(on)
+            | Self::FreezeSearch(on)
+            | Self::FreezeWidgets(on)
+            | Self::SettingsWinI(on)
+            | Self::FilesWinE(on)
+            | Self::FilesInternal(on)
+            | Self::WmEnabled(on)
+            | Self::WmTilingChords(on) => Some(on),
+        }
+    }
 }
 
 /// What applying a preset changes; persisted as `preset_pending.toml` while it is applied so an
@@ -629,6 +749,15 @@ mod tests {
             bar_monitor: MonitorTarget::All,
             taskbar_mode: TaskbarMode::Replace,
             clipboard_disk_cache: true,
+            hard_lock: false,
+            freeze_start: false,
+            freeze_search: false,
+            freeze_widgets: false,
+            settings_win_i: false,
+            files_win_e: false,
+            files_internal: false,
+            wm_enabled: false,
+            wm_tiling_chords: false,
         };
         assert_eq!(
             before.diff(&full),
@@ -658,6 +787,80 @@ mod tests {
         before.apply_to(&mut cfg);
         assert_eq!((&cfg.monitor, &cfg.desktop.restore_monitor), (&MonitorTarget::Secondary, &None));
         let copy: OsChange = OsChange::BarAllMonitors(true);
+        let _still_copy = (copy, copy);
+    }
+
+    #[test]
+    fn v60_fields_roundtrip_and_count_as_replacements() {
+        let mut cfg = Config::default();
+        let off = OsSurfaceState::from_config(&cfg);
+        assert!(off.all_off());
+        let flips: [fn(&mut OsSurfaceState); 9] = [
+            |s| s.hard_lock = true,
+            |s| s.freeze_start = true,
+            |s| s.freeze_search = true,
+            |s| s.freeze_widgets = true,
+            |s| s.settings_win_i = true,
+            |s| s.files_win_e = true,
+            |s| s.files_internal = true,
+            |s| s.wm_enabled = true,
+            |s| s.wm_tiling_chords = true,
+        ];
+        let mut all = off.clone();
+        for flip in flips {
+            let mut one = off.clone();
+            flip(&mut one);
+            assert!(!one.all_off());
+            assert_eq!(off.diff(&one).len(), 1);
+            flip(&mut all);
+        }
+        all.apply_to(&mut cfg);
+        assert!(cfg.shell.hard_lock && cfg.shell.freeze_widgets && cfg.apps.files_internal && cfg.wm.enabled && cfg.wm.tiling_chords);
+        assert_eq!(OsSurfaceState::from_config(&cfg), all);
+        // Old pending files without the v6.0 fields still parse, all off.
+        let old: OsSurfaceState = toml::from_str("replace_win_key = true").unwrap();
+        assert!(old.replace_win_key && !old.hard_lock && !old.wm_tiling_chords);
+    }
+
+    #[test]
+    fn v60_diff_unfreezes_first_and_freezes_after_taskbar() {
+        let off = OsSurfaceState::default();
+        let on = OsSurfaceState {
+            replace_win_key: true,
+            taskbar_mode: TaskbarMode::Replace,
+            hard_lock: true,
+            freeze_search: true,
+            settings_win_i: true,
+            wm_enabled: true,
+            clipboard_disk_cache: true,
+            ..off.clone()
+        };
+        assert_eq!(
+            off.diff(&on),
+            vec![
+                OsChange::ReplaceWinKey(true),
+                OsChange::SettingsWinI(true),
+                OsChange::TaskbarMode(TaskbarMode::Replace),
+                OsChange::HardLock(true),
+                OsChange::FreezeSearch(true),
+                OsChange::WmEnabled(true),
+                OsChange::ClipboardDiskCache(true),
+            ]
+        );
+        assert_eq!(
+            on.diff(&off),
+            vec![
+                OsChange::HardLock(false),
+                OsChange::FreezeSearch(false),
+                OsChange::ReplaceWinKey(false),
+                OsChange::SettingsWinI(false),
+                OsChange::TaskbarMode(TaskbarMode::Untouched),
+                OsChange::WmEnabled(false),
+                OsChange::ClipboardDiskCache(false),
+            ]
+        );
+        assert_eq!(OsChange::TaskbarMode(TaskbarMode::Replace).enables(), None);
+        let copy = OsChange::FreezeWidgets(true);
         let _still_copy = (copy, copy);
     }
 

@@ -179,6 +179,12 @@ pub fn open() {
     }
 }
 
+/// Win+I (`ShellChord::Settings`): opens Settings at the System group. M1-W0 stub: opens Settings
+/// as it is; W2B points it at the System pages.
+pub fn open_system() {
+    open();
+}
+
 /// Typed Settings sections for v5.1 entry points (Full Shell health row, Win+X menu, bar menus).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -1152,7 +1158,7 @@ fn toggle_on(a: Act) -> Option<bool> {
 }
 
 /// A Quick setup card button. Every preset applies at once through `desktop_preset` and real OS
-/// changes open the 10 s Keep/Revert bar ("Hide Windows" = Full Shell, "Restore Windows" =
+/// changes open the 30 s Keep/Revert bar ("Hide Windows" = Full Shell, "Restore Windows" =
 /// Companion). Clean desktop is no longer offered; old callers get the same verified path.
 fn quick_preset(id: PresetId) {
     if id == PresetId::Gamer {
@@ -1848,11 +1854,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_SETTINGS_MENU => pump_menu(hwnd),
             WM_DESTROY => {
                 blur();
-                // Closing without confirming is not consent.
+                // Closing without confirming is not consent (appearance / Display guard). A pending
+                // desktop preset is not reverted here: its own Keep/Revert window keeps running (T10).
                 revert_changes(false);
-                if desktop_preset::revert() {
-                    app::repaint_all();
-                }
                 app::stop_timer(hwnd, TIMER_GUARD);
                 crate::frame::disarm_timer(hwnd, TIMER_FLING);
                 with_win(|w| w.frames = None);

@@ -77,6 +77,16 @@ pub const WM_APP_WIFI: u32 = WM_APP + 73;
 pub const WM_APP_BT: u32 = WM_APP + 74;
 /// External volume change (`IAudioEndpointVolumeCallback` without our context GUID).
 pub const WM_APP_VOLUME_EXT: u32 = WM_APP + 75;
+// v6.0 seams (M1-W0). Unused until their M1-W2 owners post or dispatch them.
+/// Keep/Revert session tick or state change (`confirm`).
+#[allow(dead_code)]
+pub const WM_APP_CONFIRM: u32 = WM_APP + 80;
+/// Shell guard event (taskbar re-hidden, host frozen/resumed, watchdog) from its thread.
+#[allow(dead_code)]
+pub const WM_APP_GUARD_EVENT: u32 = WM_APP + 81;
+/// Window styler/tiler event from the `aether-wm` thread.
+#[allow(dead_code)]
+pub const WM_APP_WM_EVENT: u32 = WM_APP + 82;
 /// `COPYDATASTRUCT::dwData` tag of a `--preset` / `--restore-windows` IPC request sent with
 /// `WM_COPYDATA` to the running bar ("AEP1"). A tag, not a message id.
 pub const WM_APP_PRESET_IPC: usize = 0x4145_5031;
@@ -104,6 +114,7 @@ mod tests {
             WM_APP_CONTROL_CENTER, WM_APP_TODAY, WM_APP_APP_MENU, WM_APP_DOCK_EVENT, WM_APP_CARD, WM_APP_WIN_S,
             WM_APP_RECYCLE_CHANGED, WM_AETHER_FRAME, WM_DOCK_APPBAR, WM_DOCK_WINDOWS, WM_DOCK_RECYCLE,
             WM_APP_CHORD, WM_APP_OSD, WM_APP_TRAY_STATE, WM_APP_WIFI, WM_APP_BT, WM_APP_VOLUME_EXT,
+            WM_APP_CONFIRM, WM_APP_GUARD_EVENT, WM_APP_WM_EVENT,
         ];
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();

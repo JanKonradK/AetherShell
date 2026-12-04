@@ -50,6 +50,10 @@ fn base_key(cmd: &Cmd) -> u64 {
         | Cmd::Bitmap { rect, .. }
         | Cmd::BitmapRounded { rect, .. }
         | Cmd::PushClip(rect) => h_rect(&mut h, rect),
+        Cmd::BitmapLive { rect, slot, .. } => {
+            h_rect(&mut h, rect);
+            h.write_u64(*slot);
+        }
         Cmd::Text { rect, text, .. } => {
             h_rect(&mut h, rect);
             text.hash(&mut h);
@@ -116,6 +120,15 @@ fn content(cmd: &Cmd, h: &mut DefaultHasher) {
             h.write_u64(bitmap.key);
             h.write_usize(bitmap.bgra.as_ptr() as usize);
         }
+        Cmd::BitmapLive { src, gen, bitmap, .. } => {
+            h.write_u64(*gen);
+            match src {
+                Some(r) => h_rect(h, r),
+                None => h.write_u8(0),
+            }
+            h.write_u64(bitmap.key);
+            h.write_usize(bitmap.bgra.as_ptr() as usize);
+        }
         Cmd::PushTransform { scale, dx, dy, .. } => {
             h_f(h, *scale);
             h_f(h, *dx);
@@ -134,7 +147,8 @@ fn raw_bounds(cmd: &Cmd) -> Option<Rect> {
         | Cmd::GradRectLive { rect, .. }
         | Cmd::Text { rect, .. }
         | Cmd::Bitmap { rect, .. }
-        | Cmd::BitmapRounded { rect, .. } => Some(*rect),
+        | Cmd::BitmapRounded { rect, .. }
+        | Cmd::BitmapLive { rect, .. } => Some(*rect),
         Cmd::StrokeRect { rect, width, .. } | Cmd::StrokeRectLive { rect, width, .. } => {
             let w = width.max(0.0);
             Some(Rect::new(rect.x - w, rect.y - w, rect.w + 2.0 * w, rect.h + 2.0 * w))
@@ -274,5 +288,23 @@ mod tests {
         d.diff(&[bg.clone(), t(0.0), a.clone(), Cmd::PopTransform], (800.0, 600.0), 1.0);
         let Dirty::Rect(r) = d.diff(&[bg, t(30.0), a, Cmd::PopTransform], (800.0, 600.0), 1.0) else { panic!() };
         assert!(r.t <= 0 && r.b >= 70, "old and new place: {r:?}");
+    }
+
+    #[test]
+    fn bitmap_live_dirties_only_its_rect_when_gen_or_src_changes() {
+        use std::sync::Arc;
+        let bmp = Arc::new(aether_ui::scene::BitmapData { key: 9, width: 2, height: 2, bgra: Arc::from(vec![0u8; 16]) });
+        let live = |gen, src| Cmd::BitmapLive { rect: Rect::new(100.0, 200.0, 64.0, 36.0), src, slot: 1, gen, bitmap: bmp.clone() };
+        let mut d = CmdDirty::default();
+        let mut f = frame();
+        f.push(live(1, None));
+        d.diff(&f, (800.0, 600.0), 1.0);
+        assert_eq!(d.diff(&f, (800.0, 600.0), 1.0), Dirty::None);
+        *f.last_mut().unwrap() = live(2, None);
+        let Dirty::Rect(r) = d.diff(&f, (800.0, 600.0), 1.0) else { panic!("dirty rect expected") };
+        // Bounds plus the tracker's anti-alias pad; nothing else on the surface.
+        assert!(r.l >= 96 && r.t >= 198 && r.r <= 168 && r.b <= 238, "{r:?}");
+        *f.last_mut().unwrap() = live(2, Some(Rect::new(0.0, 0.0, 1.0, 1.0)));
+        assert!(matches!(d.diff(&f, (800.0, 600.0), 1.0), Dirty::Rect(_)));
     }
 }

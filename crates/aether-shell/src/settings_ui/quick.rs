@@ -1,5 +1,5 @@
 //! Quick setup: the Full Shell hero ("Hide Windows"), Companion ("Restore Windows") and Gamer, and
-//! the 10 s Keep/Revert bar of an applied one.
+//! the 30 s Keep/Revert bar of an applied one.
 //!
 //! Applying runs through `desktop_preset` (crash-safe, verified, reversible); this module only
 //! describes the presets, lists what they would change and applies the pure config part of Gamer.
@@ -215,6 +215,24 @@ mod tests {
             OsChange::HideDesktopIcons(false) => "Desktop icons come back",
             OsChange::BarAllMonitors(true) => "The top bar appears on every display",
             OsChange::BarAllMonitors(false) => "The top bar returns to one display",
+            OsChange::HardLock(true) => "The Windows taskbar stays locked away",
+            OsChange::HardLock(false) => "The Windows taskbar lock is released",
+            OsChange::FreezeStart(true) => "Windows Start is paused",
+            OsChange::FreezeStart(false) => "Windows Start runs again",
+            OsChange::FreezeSearch(true) => "Windows Search is paused",
+            OsChange::FreezeSearch(false) => "Windows Search runs again",
+            OsChange::FreezeWidgets(true) => "Windows Widgets are paused",
+            OsChange::FreezeWidgets(false) => "Windows Widgets run again",
+            OsChange::SettingsWinI(true) => "Win+I opens AetherShell Settings",
+            OsChange::SettingsWinI(false) => "Win+I opens Windows Settings again",
+            OsChange::FilesWinE(true) => "Win+E opens Aether Files",
+            OsChange::FilesWinE(false) => "Win+E opens File Explorer again",
+            OsChange::FilesInternal(true) => "AetherShell opens folders in Aether Files",
+            OsChange::FilesInternal(false) => "AetherShell opens folders in File Explorer",
+            OsChange::WmEnabled(true) => "Window styling turns on",
+            OsChange::WmEnabled(false) => "Window styling turns off",
+            OsChange::WmTilingChords(true) => "Win+Alt and the arrow keys tile windows",
+            OsChange::WmTilingChords(false) => "Win+Alt and the arrow keys belong to Windows again",
         }
     }
 

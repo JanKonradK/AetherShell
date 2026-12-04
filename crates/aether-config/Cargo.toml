@@ -17,3 +17,6 @@ windows = { workspace = true, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+serde_json = { workspace = true }

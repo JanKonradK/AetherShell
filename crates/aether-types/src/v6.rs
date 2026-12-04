@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::TileCmd;
+
 // ---------------------------------------------------------------------------------------------
 // SecretString
 // ---------------------------------------------------------------------------------------------
@@ -436,10 +438,26 @@ pub enum ShellChord {
     MediaPlayPause,
     MediaNext,
     MediaPrev,
+    /// v6.0: Win+E (`apps.files_win_e`).
+    Files,
+    /// v6.0: Win+I (`apps.settings_win_i`).
+    Settings,
+    /// v6.0: Win+Alt+Left (`wm.tiling_chords`).
+    TileLeft,
+    /// v6.0: Win+Alt+Right.
+    TileRight,
+    /// v6.0: Win+Alt+Up (top half).
+    TileUp,
+    /// v6.0: Win+Alt+Down (bottom half).
+    TileDown,
+    /// v6.0: Win+Alt+C.
+    TileCenter,
+    /// v6.0: Win+Alt+F.
+    TileMax,
 }
 
 impl ShellChord {
-    pub const ALL: [ShellChord; 24] = [
+    pub const ALL: [ShellChord; 32] = [
         Self::AppMenu,
         Self::Spotlight,
         Self::ControlCenter,
@@ -464,6 +482,14 @@ impl ShellChord {
         Self::MediaPlayPause,
         Self::MediaNext,
         Self::MediaPrev,
+        Self::Files,
+        Self::Settings,
+        Self::TileLeft,
+        Self::TileRight,
+        Self::TileUp,
+        Self::TileDown,
+        Self::TileCenter,
+        Self::TileMax,
     ];
 
     pub const fn to_wparam(self) -> usize {
@@ -482,6 +508,19 @@ impl ShellChord {
             Some(v - first)
         } else {
             None
+        }
+    }
+
+    /// `TileLeft..=TileMax` -> the tiling target.
+    pub const fn tile_cmd(self) -> Option<TileCmd> {
+        match self {
+            Self::TileLeft => Some(TileCmd::Left),
+            Self::TileRight => Some(TileCmd::Right),
+            Self::TileUp => Some(TileCmd::Top),
+            Self::TileDown => Some(TileCmd::Bottom),
+            Self::TileCenter => Some(TileCmd::Center),
+            Self::TileMax => Some(TileCmd::Max),
+            _ => None,
         }
     }
 
@@ -592,7 +631,17 @@ mod tests {
             assert_eq!(ShellChord::from_wparam(c.to_wparam()), Some(c));
         }
         assert_eq!(ShellChord::from_wparam(0), None);
-        assert_eq!(ShellChord::from_wparam(25), None);
+        assert_eq!(ShellChord::from_wparam(33), None);
+        assert_eq!(ShellChord::ALL.len(), 32);
+        for w in 1..=32 {
+            assert_eq!(ShellChord::from_wparam(w).map(ShellChord::to_wparam), Some(w));
+        }
+        assert_eq!((ShellChord::Files.to_wparam(), ShellChord::Settings.to_wparam()), (25, 26));
+        assert_eq!((ShellChord::TileLeft.to_wparam(), ShellChord::TileMax.to_wparam()), (27, 32));
+        let tiles: Vec<_> = ShellChord::ALL.into_iter().filter_map(ShellChord::tile_cmd).collect();
+        assert_eq!(tiles, [TileCmd::Left, TileCmd::Right, TileCmd::Top, TileCmd::Bottom, TileCmd::Center, TileCmd::Max]);
+        assert_eq!(ShellChord::Files.tile_cmd(), None);
+        assert_eq!(ShellChord::Files.dock_index(), None);
         assert_eq!(ShellChord::DockItem1.dock_index(), Some(0));
         assert_eq!(ShellChord::DockItem9.dock_index(), Some(8));
         assert_eq!(ShellChord::VolumeUp.dock_index(), None);

@@ -21,10 +21,12 @@ aether-launcher = { path = "../aether-launcher" }
 aether-lens = { path = "../aether-lens" }
 aether-media = { path = "../aether-media" }
 aether-obs = { path = "../aether-obs" }
+aether-oleio = { path = "../aether-oleio" }
 aether-schedule = { path = "../aether-schedule" }
 aether-system = { path = "../aether-system" }
 aether-types = { path = "../aether-types" }
 aether-ui = { path = "../aether-ui" }
+aether-wm = { path = "../aether-wm" }
 chrono = { workspace = true }
 image = { workspace = true }
 parking_lot = { workspace = true }

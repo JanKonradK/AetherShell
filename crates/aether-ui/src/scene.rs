@@ -176,6 +176,15 @@ pub enum Cmd {
         radius: f32,
         bitmap: BitmapData,
     },
+    /// v6.0: a persistent per-`slot` bitmap (video frames, editor previews) re-uploaded only when
+    /// `gen` changes; `src` draws a sub-rectangle in bitmap pixels (zoom and pan).
+    BitmapLive {
+        rect: Rect,
+        src: Option<Rect>,
+        slot: u64,
+        gen: u64,
+        bitmap: Arc<BitmapData>,
+    },
     PushClip(Rect),
     PopClip,
     /// Scale about `(cx, cy)`, then translate by `(dx, dy)`, composed onto the active transform
@@ -215,7 +224,7 @@ pub fn fade(cmds: &mut Vec<Cmd>, t: f32) {
         let alpha = ((*c & 0xFF) as f32 * t).round() as u32;
         *c = (*c & 0xFFFF_FF00) | alpha.min(0xFF);
     };
-    cmds.retain(|c| t >= 0.5 || !matches!(c, Cmd::Bitmap { .. } | Cmd::BitmapRounded { .. }));
+    cmds.retain(|c| t >= 0.5 || !matches!(c, Cmd::Bitmap { .. } | Cmd::BitmapRounded { .. } | Cmd::BitmapLive { .. }));
     for c in cmds.iter_mut() {
         match c {
             Cmd::FillRect { color, .. }
@@ -262,7 +271,8 @@ impl Cmd {
             | Cmd::GradRectLive { rect, .. }
             | Cmd::Text { rect, .. }
             | Cmd::Bitmap { rect, .. }
-            | Cmd::BitmapRounded { rect, .. } => Some(*rect),
+            | Cmd::BitmapRounded { rect, .. }
+            | Cmd::BitmapLive { rect, .. } => Some(*rect),
             Cmd::Line { a, b, width, .. } => {
                 let x = a.0.min(b.0) - width;
                 let y = a.1.min(b.1) - width;
@@ -465,6 +475,18 @@ impl<A> Canvas<A> {
                 bgra,
             },
         });
+    }
+
+    /// Draws `bitmap` (or its `src` sub-rectangle) over `rect` as live slot `slot`; bump `gen`
+    /// whenever the pixels change.
+    pub fn bitmap_live(&mut self, rect: Rect, src: Option<Rect>, slot: u64, gen: u64, bitmap: Arc<BitmapData>) {
+        if bitmap.width == 0
+            || bitmap.height == 0
+            || bitmap.bgra.len() < (bitmap.width as usize * bitmap.height as usize * 4)
+        {
+            return;
+        }
+        self.push(Cmd::BitmapLive { rect, src, slot, gen, bitmap });
     }
 
     pub fn bitmap_rounded(&mut self, rect: Rect, radius: f32, bitmap: BitmapData) {

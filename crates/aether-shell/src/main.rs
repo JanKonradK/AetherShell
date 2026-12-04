@@ -9,6 +9,8 @@ mod background_apps;
 mod bar_ui;
 mod clipboard_watch;
 mod cmd_dirty;
+mod confirm;
+mod confirm_banner;
 mod control_center;
 mod d2d;
 mod deelevate;
@@ -37,6 +39,7 @@ mod roles;
 mod scene;
 mod settings_ui;
 mod settings_window;
+mod shell_guard;
 mod start_deck;
 mod taskbar_ctl;
 mod today;
@@ -46,6 +49,9 @@ mod window_move;
 mod worker;
 
 use aether_system as sys;
+// v6.0-M1-W0: linked now so every gate (PE imports, census) covers them; wired by M1-W2.
+use aether_oleio as _;
+use aether_wm as _;
 use aether_types::HubTab;
 use windows::core::w;
 use windows::Win32::Foundation::{

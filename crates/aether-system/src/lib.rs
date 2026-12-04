@@ -2,14 +2,17 @@
 //! for AetherShell. No vendor GPU DLLs, no global keyboard hooks, no per-tick process handles.
 
 pub mod app_identity;
+pub mod assoc;
 pub mod audio;
 pub mod brightness;
 pub mod census;
 pub mod desktop_icons;
+pub mod display;
 pub mod folder_watch;
 pub mod gaming;
 pub mod gpu;
 pub mod gpu_kmt;
+pub mod host_freeze;
 pub mod input_spi;
 pub mod metrics;
 pub mod notify_state;
@@ -20,7 +23,10 @@ pub mod recycle;
 pub mod rtss_shm;
 pub mod screenshots;
 pub mod shell_hook;
+pub mod startup;
+pub mod storage;
 pub mod tray_icons;
+pub mod wallpaper;
 pub mod windows_ctl;
 
 pub use aether_types::SystemSnapshot;

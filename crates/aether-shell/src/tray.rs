@@ -112,7 +112,7 @@ pub fn build_menu_entries_for(cfg: &aether_types::Config) -> Vec<MenuEntry> {
 pub enum TrayExtra {
     /// Opens the launcher on its Apps page.
     AppMenu,
-    /// Applies the Full Shell preset (10 s Keep window); listed while every OS replacement is off.
+    /// Applies the Full Shell preset (30 s Keep window); listed while every OS replacement is off.
     MakeDesktop,
     /// "Restore Windows desktop": applies and keeps the Companion preset (every OS replacement
     /// off); listed while any replacement is on.
@@ -161,7 +161,8 @@ pub fn run_extra(x: TrayExtra) {
         TrayExtra::AppMenu => crate::launcher_window::open_mode(aether_types::LauncherMode::Apps),
         TrayExtra::MakeDesktop => match crate::desktop_preset::apply(aether_types::PresetId::FullShell) {
             Ok(()) => {
-                crate::app::set_bar_toast("AetherShell is your desktop \u{2014} keep it in Settings within 10 s".into(), true);
+                let secs = crate::desktop_preset::CONFIRM_SECS;
+                crate::app::set_bar_toast(format!("AetherShell is your desktop \u{2014} keep it in Settings within {secs} s"), true);
                 crate::settings_window::open_section(crate::settings_window::SettingsSection::QuickSetup);
             }
             Err(e) => crate::app::set_bar_toast(e, false),

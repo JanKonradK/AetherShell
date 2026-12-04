@@ -124,9 +124,9 @@ pub enum Act {
     Disclose(Disclosure),
     /// Setting row around its control; only meaningful to a right click.
     Row(usize),
-    /// Quick setup card button: applies Full Shell, Companion or Gamer (10 s Keep/Revert).
+    /// Quick setup card button: applies Full Shell, Companion or Gamer (30 s Keep/Revert).
     QuickPreset(PresetId),
-    /// Keep / Revert of an applied preset (10 s window).
+    /// Keep / Revert of an applied preset (30 s window).
     PresetKeep,
     PresetRevert,
     /// Fix action of a failing Full Shell health line.
