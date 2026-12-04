@@ -1,31 +1,29 @@
-//! Aether Files: the `--files` role (own file explorer). M2-W0 stub; the UI lands in M2-W1.
+//! Aether Files: the `--files` role, AetherShell's own file explorer.
+//!
+//! One host process (`AetherFilesHost` windows) serves every window and tab; a second launch
+//! forwards its request with `WM_COPYDATA` and exits. Pure modules ([`model`], [`folder`],
+//! [`session`], [`ops`] journal, [`search`], [`drives`], [`preview`], [`keys`], [`ui`]) hold the
+//! logic and are unit-tested; `host` and `shell` own the Win32 / COM side.
 
-// M2-W1 consumes these (manifests are frozen after W0).
-use aether_config as _;
-use aether_files as _;
-use aether_oleio as _;
-use aether_system as _;
-use aether_types as _;
-use aether_ui as _;
-use chrono as _;
-use dirs as _;
-use parking_lot as _;
-use serde as _;
-use serde_json as _;
-use walkdir as _;
-use windows as _;
-use windows_core as _;
-
-/// Runs the `--files` role and returns the process exit code (`2` = not implemented yet).
-pub fn run_role(args: &[String]) -> i32 {
-    let _ = args;
-    2
-}
-
+pub mod cli;
+pub mod dnd;
+pub mod drives;
+pub mod folder;
+mod host;
+mod paint;
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn stub_role_returns_2() {
-        assert_eq!(super::run_role(&["aether-shell.exe".into(), "--files".into()]), 2);
-    }
+mod perf;
+pub mod keys;
+pub mod model;
+pub mod ops;
+pub mod preview;
+pub mod search;
+pub mod session;
+mod shell;
+pub mod ui;
+
+/// Runs the `--files` role and returns the process exit code (`0` on a clean exit or a forwarded
+/// request, non-zero when the window couldn't be created).
+pub fn run_role(args: &[String]) -> i32 {
+    host::run(cli::Request::from_args(args))
 }
