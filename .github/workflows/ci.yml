@@ -165,3 +165,14 @@ jobs:
             exit 1
           fi
           echo "0 flat WIC hits"
+
+      - name: No static Media Foundation / AVRT imports
+        run: |
+          pattern='\b(MF[A-Z][A-Za-z0-9_]*|AvSetMmThreadCharacteristics[AW]?|AvRevertMmThreadCharacteristics)\s*\('
+          hits=$(git grep -nE "$pattern" -- crates ':!crates/aether-video/src/mf_dyn.rs' | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "::error::Media Foundation / AVRT flat calls import mfplat / mfreadwrite / avrt into aether-shell.exe. Go through aether_video::mf_dyn."
+            exit 1
+          fi
+          echo "0 static MF / AVRT calls outside mf_dyn.rs"

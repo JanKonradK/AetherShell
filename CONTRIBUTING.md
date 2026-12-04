@@ -25,6 +25,7 @@ Direct2D. Small, focused PRs with tests are the easiest to review.
 | `aether-explorer` | Aether Files (`--files`): multi-tab native explorer, Everything / `walkdir` search, `IFileOperation` ops with undo, preview |
 | `aether-imaging` | UI-free imaging backend: WIC decode (via `CoCreateInstance`), EXIF, mip pyramid, non-destructive edits, metadata-free encoders |
 | `aether-photos` | Aether Photos (`--photos <path> [--edit]`): viewer and editor on top of `aether-imaging` |
+| `aether-video` | Aether Video (`--video <file>`, one process per window): Media Foundation Source Reader + WASAPI player; MF and AVRT load only at runtime (`mf_dyn`) |
 | `aether-wm` | Zero-injection DWM window styler, `Win+Alt` tiler and per-window actions |
 | `aether-oleio` | Shared OLE file drag-out (`DoDragDrop`) and drop target (`IDropTarget`) |
 | `aether-elevated` | Optional elevated RTSS helper (`aether-elevated.exe`); see [SECURITY.md](SECURITY.md) |
@@ -93,7 +94,7 @@ $env:CARGO_TARGET_DIR = "$env:USERPROFILE\.cargo-targets\my-branch"
 Useful runtime flags: `aether-shell.exe --restore-windows` (alias `--restore-taskbar`: restore the
 taskbar and turn every OS replacement off), `--preset full-shell|companion`, `--probe-tray` (dump
 the tray's UIA elements), `--reset-appearance`, `--files [path] [--select <file>] [--recycle-bin]`,
-`--photos <image> [--edit]`.
+`--photos <image> [--edit]`, `--video <file>`.
 
 M2 performance and golden-export gates run in release:
 

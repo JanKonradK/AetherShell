@@ -28,6 +28,7 @@ aether-schedule = { path = "../aether-schedule" }
 aether-system = { path = "../aether-system" }
 aether-types = { path = "../aether-types" }
 aether-ui = { path = "../aether-ui" }
+aether-video = { path = "../aether-video" }
 aether-wm = { path = "../aether-wm" }
 chrono = { workspace = true }
 image = { workspace = true }

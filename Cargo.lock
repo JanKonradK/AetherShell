@@ -236,6 +236,7 @@ dependencies = [
  "aether-system",
  "aether-types",
  "aether-ui",
+ "aether-video",
  "aether-wm",
  "chrono",
  "image",
@@ -280,6 +281,26 @@ dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",
  "windows-numerics 0.2.0",
+]
+
+[[package]]
+name = "aether-video"
+version = "0.5.0"
+dependencies = [
+ "aether-config",
+ "aether-files",
+ "aether-oleio",
+ "aether-system",
+ "aether-types",
+ "aether-ui",
+ "chrono",
+ "dirs",
+ "image",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]

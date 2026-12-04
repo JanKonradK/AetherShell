@@ -21,6 +21,7 @@ members = [
     "crates/aether-explorer",
     "crates/aether-imaging",
     "crates/aether-photos",
+    "crates/aether-video",
     "crates/aether-shell",
 ]
 
