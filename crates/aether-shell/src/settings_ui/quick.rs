@@ -1,5 +1,5 @@
 //! Quick setup: the Full Shell hero ("Hide Windows"), Companion ("Restore Windows") and Gamer, and
-//! the 30 s Keep/Revert bar of an applied one.
+//! the 30 s Keep/Revert bar mirroring the single `confirm` session (`confirm::view()`).
 //!
 //! Applying runs through `desktop_preset` (crash-safe, verified, reversible); this module only
 //! describes the presets, lists what they would change and applies the pure config part of Gamer.
@@ -11,6 +11,7 @@ use aether_ui::scene::{Align, FontRole, Rect};
 use aether_ui::widgets::{Badge, Button, ButtonStyle, Tone};
 
 use super::{Act, Ui, ROW_PAD};
+use crate::confirm::ConfirmView;
 
 /// Card order: the Full Shell hero, then Companion and Gamer. The deprecated Clean desktop keeps its
 /// serde name and plan (old pending files) but is never offered.
@@ -30,7 +31,9 @@ pub fn description(id: PresetId) -> &'static str {
         PresetId::Companion => "AetherShell next to Windows. Every Windows replacement stays off.",
         PresetId::CleanDesktop => "AetherShell replaces the taskbar, Start and Search, with the App Dock.",
         PresetId::Gamer => "Gaming and OBS on the bar. Nothing in Windows changes.",
-        PresetId::FullShell => "Hides the taskbar, Start, Search, desktop icons and Windows pop-ups. Undo anytime.",
+        PresetId::FullShell => {
+            "Hides the taskbar and desktop icons, and pauses Windows Start, Search and Widgets. Undo anytime."
+        }
     }
 }
 
@@ -160,8 +163,10 @@ fn scaled(r: Rect, k: f32) -> Rect {
     Rect::new(r.x + (r.w - w) * 0.5, r.y + (r.h - h) * 0.5, w, h)
 }
 
-/// Bottom bar while an applied preset waits for Keep: countdown, Revert and Keep.
-pub(super) fn strip(ui: &mut Ui<'_>, r: Rect, preset: PresetId, secs: u64) {
+/// Bottom bar while an applied OS change waits for Keep (the same session as the floating banner):
+/// countdown, Revert and Keep.
+pub(super) fn strip(ui: &mut Ui<'_>, r: Rect, view: ConfirmView) {
+    let secs = view.secs_left;
     let s = ui.s();
     let (pal, radius, surface) = (ui.c.pal, ui.c.tokens.corner_radius, ui.c.tokens.surface_hi);
     ui.c.fill(r, radius, surface);
@@ -179,7 +184,7 @@ pub(super) fn strip(ui: &mut Ui<'_>, r: Rect, preset: PresetId, secs: u64) {
     Badge::new(&secs, Tone::Warn).draw(&mut ui.c, badge);
     let x = badge.right() + 10.0 * s;
     let text = Rect::new(x, r.y, (revert.x - x - 8.0 * s).max(0.0), r.h);
-    let line = format!("Keep {}? Otherwise it reverts.", title(preset));
+    let line = format!("{}: keep these changes? Otherwise they revert.", view.title);
     ui.c.text(text, line, FontRole::Body, pal.text, Align::Left);
 }
 

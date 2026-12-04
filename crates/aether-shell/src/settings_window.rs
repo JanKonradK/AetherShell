@@ -42,6 +42,8 @@ use crate::desktop_preset;
 use crate::hub_window::track_leave;
 use crate::cmd_dirty::CmdDirty;
 use crate::settings_ui::sections::{Health, TrayHealth};
+use crate::settings_ui::system::jobs::{self, Job};
+use crate::settings_ui::system::{self, MenuKind, Pick, Step, SysAct, SysDrag, SysSlider};
 use crate::settings_ui::{
     self, appearance, bar_composer, quick, schema, scrolled, Act, Disclosure, Drag, Effects, Field, Fix, Frame,
     SettingsState, TextSlot,
@@ -67,6 +69,9 @@ const MENU_COPY: ActionId = ActionId(2);
 const MENU_RESET_BAR: ActionId = ActionId(3);
 /// `menu_spec` of the Top bar "…" menu (not a setting row).
 const BAR_MENU: usize = usize::MAX;
+/// `menu_spec` of a System picker; its entries are `ActionId(SYS_MENU_BASE + i)` into `Win::sys_menu`.
+const SYS_MENU: usize = usize::MAX - 1;
+const SYS_MENU_BASE: u32 = 100;
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Results of worker jobs, collected on [`WM_APP_SETTINGS`].
@@ -128,6 +133,9 @@ struct Win {
     st: SettingsState,
     hits: Vec<(Rect, Act)>,
     sliders: Vec<(usize, Rect)>,
+    sys_sliders: Vec<(SysSlider, Rect)>,
+    /// Choices of the open System picker menu, by entry.
+    sys_menu: Vec<Pick>,
     texts: Vec<TextSlot>,
     area: Option<ScrollArea>,
     popup: Option<(f32, f32)>,
@@ -179,10 +187,9 @@ pub fn open() {
     }
 }
 
-/// Win+I (`ShellChord::Settings`): opens Settings at the System group. M1-W0 stub: opens Settings
-/// as it is; W2B points it at the System pages.
+/// Win+I (`ShellChord::Settings`, `apps.settings_win_i`): opens Settings at System ▸ Display.
 pub fn open_system() {
-    open();
+    open_section("system_display");
 }
 
 /// Typed Settings sections for v5.1 entry points (Full Shell health row, Win+X menu, bar menus).
@@ -528,8 +535,7 @@ fn paint(h: HWND) {
     let px = client_px(h);
     let s = scale(h);
     let dpi = (s * 96.0).round() as u32;
-    let now = Instant::now();
-    let pending = desktop_preset::pending_preset().zip(desktop_preset::remaining_secs(now));
+    let pending = crate::confirm::view();
     let stats = crate::frame::stats();
     let pacing = format!(
         "Frame pacing: {:.0} fps at {:.0} Hz \u{B7} {} missed vblanks \u{B7} {} skipped",
@@ -563,7 +569,7 @@ fn paint(h: HWND) {
                 w.st.motion.rail.to(target);
                 glide = w.st.motion.is_moving();
             }
-            let Frame { canvas, sliders, texts, area, popup, .. } = frame;
+            let Frame { canvas, sliders, texts, area, popup, sys_sliders, .. } = frame;
             let Canvas { mut cmds, hits, pal, .. } = canvas;
             if let Some(spring) = &w.veil {
                 let veil = veil_alpha(spring.value());
@@ -585,6 +591,7 @@ fn paint(h: HWND) {
                 }
             }
             (w.hits, w.sliders, w.texts, w.area, w.popup) = (hits, sliders, texts, Some(area), popup);
+            w.sys_sliders = sys_sliders;
         })
         .is_some();
         if let Surface::Retained { surface, .. } = &w.surface {
@@ -673,6 +680,12 @@ fn apply(e: Effects) {
             with_win(|w| w.st.status = Some((err, false)));
         }
     }
+    if e.wm {
+        app::sync_wm();
+    }
+    if e.shell_guard {
+        app::sync_shell_guard();
+    }
     app::repaint_all();
     sync_caption(hwnd());
     app::invalidate(hwnd());
@@ -685,8 +698,8 @@ fn sync_guard_timer() {
     if h.is_invalid() {
         return;
     }
-    let preset = desktop_preset::remaining_secs(Instant::now()).is_some();
-    if with_win(|w| w.st.guard.is_active()).unwrap_or(false) || preset {
+    let preset = crate::confirm::view().is_some();
+    if with_win(|w| w.st.guard.is_active() || w.st.sys.guard.is_active()).unwrap_or(false) || preset {
         // SAFETY: own window; re-arming replaces the pending timer.
         unsafe {
             SetTimer(Some(h), TIMER_GUARD, 1000, None);
@@ -736,6 +749,10 @@ fn blur() {
         None => false,
     });
     with_win(|w| {
+        // A typed Wi-Fi key never outlives its field.
+        if w.st.focus == Some(Field::WifiKey) {
+            w.st.edit.set("");
+        }
         w.st.focus = None;
         if let Some(e) = error {
             w.st.status = Some((e.into(), false));
@@ -817,7 +834,15 @@ fn reimport_legacy() {
 fn job_done(wp: WPARAM) {
     let (toml, legacy, notice) = (TOML.lock().take(), LEGACY.lock().take(), NOTICE.lock().take());
     let (tray, bar_notice) = (TRAY.lock().take(), BAR_NOTICE.lock().take());
+    let system = jobs::take();
+    let had_system = !system.is_empty();
     with_win(|w| {
+        let now = Instant::now();
+        for done in system {
+            if let Some(status) = w.st.sys.apply(done, now) {
+                w.st.status = Some(status);
+            }
+        }
         if let (Some(t), Some(h)) = (tray, w.st.health.as_mut()) {
             h.tray = t;
         }
@@ -834,6 +859,10 @@ fn job_done(wp: WPARAM) {
             w.st.status = notice;
         }
     });
+    if had_system {
+        // A display change arms its own 15 s Keep/Revert.
+        sync_guard_timer();
+    }
     if wp.0 == RELOADED {
         refresh_config();
         apply(Effects::ALL);
@@ -859,7 +888,10 @@ fn refresh_section_data() {
     let Some((section, searching)) = with_win(|w| (w.st.section, w.st.searching())) else { return };
     let id = schema::SECTIONS.get(section).map_or("", |s| s.id);
     let cfg = app::config();
-    if id == "desktop" || searching {
+    if let Some(page) = system::Page::of(id).filter(|_| !searching) {
+        jobs::spawn_probe(page, SETTINGS_HWND.load(Ordering::Acquire), cfg.vpn.clone());
+    }
+    if id == "desktop" || id == "system_about" || searching {
         let tray = with_win(|w| w.st.health.as_ref().map(|h| h.tray)).flatten().unwrap_or_default();
         let health = Health { tray, ..probe_health(&cfg) };
         with_win(|w| w.st.health = Some(health));
@@ -1114,13 +1146,14 @@ fn act(a: Act) {
         Act::Revert => revert_changes(false),
         Act::QuickPreset(id) => quick_preset(id),
         Act::PresetKeep => {
-            desktop_preset::keep();
+            crate::confirm::keep();
             preset_settled();
         }
         Act::PresetRevert => {
-            desktop_preset::revert();
+            crate::confirm::revert();
             preset_settled();
         }
+        Act::Sys(s) => sys_act(s),
         Act::Toggle(_) | Act::Visible(_) => {
             let before = toggle_on(a);
             commit(|c| settings_ui::edit(a, c));
@@ -1217,6 +1250,11 @@ fn press(id: &str) {
         "gaming.extra_game_dirs" => go(schema::section_index("gaming").unwrap_or(0)),
         "launcher.quicklinks" | "launcher.snippets" | "advanced.open_config" => app::open_config(),
         "advanced.reimport" => reimport_legacy(),
+        // System rows found by search open their page.
+        id if id.starts_with("system.") => {
+            let section = schema::SPECS.iter().find(|s| s.id == id).and_then(|s| schema::section_index(s.section));
+            go(section.unwrap_or(0));
+        }
         id => {
             if let Some(p) = quick::of_spec(id) {
                 go(schema::section_index("quick").unwrap_or(0));
@@ -1224,6 +1262,74 @@ fn press(id: &str) {
             }
         }
     }
+}
+
+// ---- System pages --------------------------------------------------------------------------
+
+/// A System target: resolved against the last probe, then run (jobs on threads, never here).
+fn sys_act(a: SysAct) {
+    let Some(step) = with_win(|w| system::plan(&mut w.st, a)) else { return };
+    match step {
+        Step::Redraw => {}
+        Step::Menu(kind) => open_sys_menu(hwnd(), kind),
+        Step::Job(job) => spawn_sys(job),
+        Step::Focus(f) => {
+            with_win(|w| w.st.focus = Some(f));
+        }
+        Step::Open(uri) => app::open_target(uri.to_string()),
+        Step::RestoreDisplay => restore_display(),
+        Step::Browse => spawn_sys(Job::Browse(SETTINGS_HWND.load(Ordering::Acquire))),
+        Step::Status(text, ok) => {
+            with_win(|w| w.st.status = Some((text, ok)));
+        }
+    }
+    app::invalidate(hwnd());
+}
+
+fn spawn_sys(job: Job) {
+    jobs::spawn_job(job, SETTINGS_HWND.load(Ordering::Acquire), app::config().vpn.clone());
+}
+
+/// Display Revert (button, Esc, timeout or closing the window): puts the snapshot back.
+fn restore_display() {
+    if let Some(snapshot) = with_win(|w| w.st.sys.guard.take()).flatten() {
+        spawn_sys(Job::DisplayRestore(snapshot));
+    }
+    sync_guard_timer();
+}
+
+/// Native picker menu of a System row, under its trigger.
+fn open_sys_menu(h: HWND, kind: MenuKind) {
+    let target = Act::Sys(SysAct::Menu(kind));
+    let found = with_win(|w| {
+        let anchor = w.hits.iter().rev().find(|x| x.1 == target).map(|x| x.0)?;
+        Some((anchor, system::menu(&w.st.sys, kind)))
+    })
+    .flatten();
+    let Some((r, items)) = found else { return };
+    let mut picks = Vec::new();
+    let entries: Vec<MenuEntry> = items
+        .into_iter()
+        .map(|m| match m.pick {
+            None => MenuEntry::info(m.label),
+            Some(p) => {
+                picks.push(p);
+                MenuEntry::Action {
+                    id: ActionId(SYS_MENU_BASE + picks.len() as u32 - 1),
+                    label: m.label,
+                    shortcut: None,
+                    icon: m.checked.then_some('\u{E73E}'),
+                    danger: m.danger,
+                    disabled: false,
+                }
+            }
+        })
+        .collect();
+    if picks.is_empty() {
+        return;
+    }
+    with_win(|w| w.sys_menu = picks);
+    show_menu(h, entries, SYS_MENU, (r.x, r.bottom()));
 }
 
 /// Forgets the Auto center action's scores and deletes `usage.json`; it is rebuilt from scratch.
@@ -1272,7 +1378,7 @@ fn mouse_down(h: HWND, p: (f32, f32), double: bool) {
     let field = match hit {
         Some(Act::Focus(f)) => Some(f),
         // The button acts on the field's text, so the field stays focused.
-        Some(Act::GameDirs(ListAction::Add)) => with_win(|w| w.st.focus).flatten(),
+        Some(Act::GameDirs(ListAction::Add) | Act::Sys(SysAct::WifiSubmit)) => with_win(|w| w.st.focus).flatten(),
         _ => None,
     };
     if with_win(|w| w.st.focus.is_some() && w.st.focus != field) == Some(true) {
@@ -1288,6 +1394,17 @@ fn mouse_down(h: HWND, p: (f32, f32), double: bool) {
                     let mut drag = Drag { spec: i, track: *track, value: value.unwrap_or_default() };
                     drag.follow(p.0);
                     w.st.drag = Some(drag);
+                }
+            });
+            capture(h);
+        }
+        Some(Act::Sys(SysAct::Slider(k))) => {
+            with_win(|w| {
+                if let Some((_, track)) = w.sys_sliders.iter().find(|s| s.0 == k) {
+                    let value = w.st.sys.slider_value(k).unwrap_or_default();
+                    let mut drag = SysDrag { slider: k, track: *track, value };
+                    drag.follow(p.0);
+                    w.st.sys.drag = Some(drag);
                 }
             });
             capture(h);
@@ -1355,6 +1472,9 @@ fn mouse_move(h: HWND, p: (f32, f32)) {
         if let Some(d) = &mut w.st.drag {
             return d.follow(p.0);
         }
+        if let Some(d) = &mut w.st.sys.drag {
+            return d.follow(p.0);
+        }
         if let (Some(grab), Some(area)) = (w.thumb, w.area) {
             let next = area.scroll_for_thumb_y(&tokens, p.1 - grab);
             let moved = w.st.scroll != next;
@@ -1378,6 +1498,14 @@ fn mouse_up(h: HWND, p: (f32, f32)) {
     else {
         return;
     };
+    let sys_job = with_win(|w| {
+        let d = w.st.sys.drag.take()?;
+        system::slider_job(&w.st.sys, d.slider, d.value)
+    })
+    .flatten();
+    if let Some(job) = sys_job {
+        spawn_sys(job);
+    }
     release_capture(h);
     if let Some(a) = pressed {
         release_press(a);
@@ -1420,7 +1548,7 @@ fn capture_lost(h: HWND) {
     }
     let had = with_win(|w| {
         w.pressed = None;
-        w.st.drag.take().is_some() | w.thumb.take().is_some()
+        w.st.drag.take().is_some() | w.st.sys.drag.take().is_some() | w.thumb.take().is_some()
     });
     if had == Some(true) {
         app::invalidate(h);
@@ -1432,7 +1560,7 @@ fn capture_lost(h: HWND) {
 fn scroll(delta: f32, raw_wheel: Option<i32>) {
     let glide = with_win(|w| {
         // Geometry is frozen while a gesture is in progress.
-        if w.st.drag.is_some() || w.thumb.is_some() {
+        if w.st.drag.is_some() || w.st.sys.drag.is_some() || w.thumb.is_some() {
             return false;
         }
         if let (Some((i, s)), Some((view, content))) = (w.st.popup, w.popup) {
@@ -1606,6 +1734,12 @@ fn pump_menu(h: HWND) {
         return;
     };
     match (outcome, schema::SPECS.get(spec).map(|s| s.id)) {
+        (Some(MenuOutcome::Activated(ActionId(n))), _) if spec == SYS_MENU => {
+            let pick = with_win(|w| w.sys_menu.get(n.wrapping_sub(SYS_MENU_BASE) as usize).copied()).flatten();
+            if let Some(p) = pick {
+                sys_act(SysAct::Pick(p));
+            }
+        }
         (Some(MenuOutcome::Activated(MENU_RESET_BAR)), _) if spec == BAR_MENU => {
             with_win(|w| w.st.confirm_reset_bar = true);
             app::invalidate(h);
@@ -1641,15 +1775,27 @@ fn text_changed() {
         if w.st.focus == Some(Field::Search) {
             w.st.set_scroll(0.0);
         }
+        if w.st.focus == Some(Field::AppFilter) {
+            w.st.sys.app_filter = w.st.edit.text().to_string();
+        }
     });
     app::invalidate(hwnd());
 }
 
 /// Backs out one level: popup, field, search, then the window itself.
 fn escape(h: HWND) {
+    // A display change waiting for Keep is reverted first (Esc is not consent).
+    if with_win(|w| w.st.sys.guard.is_active()) == Some(true) {
+        restore_display();
+        return app::invalidate(h);
+    }
     let close = with_win(|w| {
         let st = &mut w.st;
         if st.popup.take().is_some() {
+        } else if st.focus == Some(Field::WifiKey) {
+            st.edit.set("");
+            st.focus = None;
+            st.sys.key_for = None;
         } else if st.focus.is_some_and(|f| f != Field::Search) {
             st.focus = None;
         } else if st.searching() {
@@ -1657,6 +1803,7 @@ fn escape(h: HWND) {
             st.set_scroll(0.0);
         } else if st.confirm_reset_bar {
             st.confirm_reset_bar = false;
+        } else if st.sys.confirm.take().is_some() || st.sys.key_for.take().is_some() {
         } else if st.module.take().is_none() {
             return true;
         }
@@ -1700,7 +1847,8 @@ fn key_down(h: HWND, vk: u16) {
         VK_RETURN => {
             return match with_win(|w| w.st.focus).flatten() {
                 Some(Field::GameDir) => add_game_dir(),
-                Some(Field::Search) | None => {}
+                Some(Field::WifiKey) => sys_act(SysAct::WifiSubmit),
+                Some(Field::Search | Field::AppFilter) | None => {}
                 Some(_) => blur(),
             }
         }
@@ -1798,7 +1946,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_ACTIVATE => {
                 if wp.0 & 0xFFFF == WA_INACTIVE as usize {
-                    let editing = with_win(|w| w.st.focus.is_some_and(|f| f != Field::Search && f != Field::GameDir));
+                    // The key and filter fields keep focus (and text) while the user looks elsewhere.
+                    let keeps = |f: Field| matches!(f, Field::Search | Field::GameDir | Field::WifiKey | Field::AppFilter);
+                    let editing = with_win(|w| w.st.focus.is_some_and(|f| !keeps(f)));
                     if editing == Some(true) {
                         blur();
                     }
@@ -1837,9 +1987,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_CHAR => type_char(wp.0 as u16),
             WM_TIMER if wp.0 == TIMER_GUARD => {
                 revert_changes(true);
-                // The preset countdown (reverted by `desktop_preset` itself) also ticks here.
+                if with_win(|w| w.st.sys.guard.expired(Instant::now())) == Some(true) {
+                    restore_display();
+                }
+                // The preset countdown (reverted by the confirm session itself) also ticks here.
                 sync_guard_timer();
-                if desktop_preset::remaining_secs(Instant::now()).is_none() {
+                if crate::confirm::view().is_none() {
                     refresh_config();
                 }
                 app::invalidate(hwnd);
@@ -1857,6 +2010,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // Closing without confirming is not consent (appearance / Display guard). A pending
                 // desktop preset is not reverted here: its own Keep/Revert window keeps running (T10).
                 revert_changes(false);
+                restore_display();
                 app::stop_timer(hwnd, TIMER_GUARD);
                 crate::frame::disarm_timer(hwnd, TIMER_FLING);
                 with_win(|w| w.frames = None);

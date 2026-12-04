@@ -35,6 +35,21 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
 
+  pe-imports:
+    name: "PE import gate (release)"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: aether-shell.exe imports only allowed DLLs
+        run: cargo test --release -p aether-shell --test pe_imports --locked
+
   invariants:
     name: Invariant gates
     runs-on: windows-latest
@@ -103,3 +118,50 @@ jobs:
             exit 1
           fi
           echo "0 UpdateLayeredWindow calls in retained paint paths"
+
+      - name: Process suspend only in host_freeze
+        run: |
+          hits=$(git grep -nE 'NtSuspendProcess|NtResumeProcess' -- crates ':!crates/aether-system/src/host_freeze.rs' || true)
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "::error::NtSuspendProcess / NtResumeProcess belong to crates/aether-system/src/host_freeze.rs only."
+            exit 1
+          fi
+          echo "0 suspend / resume calls outside host_freeze.rs"
+
+      - name: Shell hosts are never terminated
+        run: |
+          hosts='StartMenuExperienceHost|SearchHost|Widgets|WidgetService|ShellExperienceHost'
+          bad=0
+          for f in $(git grep -lE 'TerminateProcess' -- crates || true); do
+            near=$(grep -nE -C5 'TerminateProcess' "$f" | grep -E "$hosts" || true)
+            if [ -n "$near" ]; then
+              echo "$f:"
+              echo "$near"
+              bad=1
+            fi
+          done
+          if [ "$bad" -ne 0 ]; then
+            echo "::error::TerminateProcess within 5 lines of a Windows shell host name. Hosts are suspended (host_freeze), never killed."
+            exit 1
+          fi
+          echo "0 TerminateProcess calls near shell host names"
+
+      - name: EnableWindow only in shell_guard
+        run: |
+          hits=$(git grep -nE 'EnableWindow' -- crates ':!crates/aether-shell/src/shell_guard' || true)
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            echo "::error::EnableWindow is only allowed under crates/aether-shell/src/shell_guard/."
+            exit 1
+          fi
+          echo "0 EnableWindow hits outside shell_guard"
+
+      - name: No flat WIC imports
+        run: |
+          pattern='WICConvertBitmapSource|WICCreateBitmapFromSection|WICMapGuidToShortName|WICMapShortNameToGuid|WICMapSchemaToName|WICGetMetadataContentSize|WICMatchMetadataContent|WICSerializeMetadataContent|Win32_Graphics_Imaging_D2D'
+          if git grep -nE "$pattern" -- crates; then
+            echo "::error::Flat WIC functions import windowscodecs.dll into aether-shell.exe. Use WIC through CoCreateInstance."
+            exit 1
+          fi
+          echo "0 flat WIC hits"

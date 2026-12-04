@@ -229,6 +229,7 @@ fn game_dirs(ui: &mut Ui<'_>) {
 
 pub(super) fn desktop(ui: &mut Ui<'_>) {
     full_shell_health(ui);
+    policy_notice(ui);
     ui.card(
         "Windows integration",
         &[
@@ -236,10 +237,21 @@ pub(super) fn desktop(ui: &mut Ui<'_>) {
             Spec("replace_win_key"),
             Spec("desktop.replace_win_s"),
             Spec("desktop.shell_chords"),
+            Spec("apps.settings_win_i"),
             Spec("desktop.hide_desktop_icons"),
             Spec("desktop.replace_osd"),
             Spec("desktop.pass_media_keys"),
             Spec("desktop.win_n_button"),
+        ],
+    );
+    // Only while Full Shell owns the taskbar and the Win key (rows without effect are hidden).
+    ui.card(
+        "Full Shell lock",
+        &[
+            Spec("shell.hard_lock"),
+            Spec("shell.freeze_start"),
+            Spec("shell.freeze_search"),
+            Spec("shell.freeze_widgets"),
         ],
     );
     // Edge reveal: 120 ms dwell at the screen edge; the Dock hides 500 ms after the pointer leaves.
@@ -266,9 +278,9 @@ pub(super) fn desktop(ui: &mut Ui<'_>) {
     );
 }
 
-/// Live checklist of what Full Shell achieved, one fix per failing line, then the read-only policy
-/// notice with "Copy path". Nothing at all when neither applies.
-fn full_shell_health(ui: &mut Ui<'_>) {
+/// Live checklist of what Full Shell achieved, one fix per failing line. Nothing at all when Full
+/// Shell asks for nothing (Desktop and About & defaults).
+pub(super) fn full_shell_health(ui: &mut Ui<'_>) {
     let Some(h) = ui.st.health.clone() else { return };
     let lines = health_lines(ui.cfg, &h);
     let s = ui.s();
@@ -302,6 +314,13 @@ fn full_shell_health(ui: &mut Ui<'_>) {
             ui.c.text(Rect::new(x, r.y, (right - x).max(0.0), r.h), l.text.clone(), FontRole::Body, pal.text, Align::Left);
         }
     }
+}
+
+/// The read-only Windows-key policy notice with "Copy path", when such a policy is set.
+fn policy_notice(ui: &mut Ui<'_>) {
+    let Some(h) = ui.st.health.clone() else { return };
+    let s = ui.s();
+    let pal = ui.c.pal;
     if policy_applies(&h.policy) {
         ui.y += 12.0 * s;
         let small = ui.c.tokens.small_size;

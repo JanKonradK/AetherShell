@@ -156,6 +156,7 @@ pub fn set_number(cfg: &mut Config, id: &str, v: f32) -> bool {
         "media.clipboard_max_items" => cfg.media.clipboard_max_items = v as usize,
         "media.clipboard_max_ram_mb" => cfg.media.clipboard_max_ram_mb = v as usize,
         "gaming.auto_cap_margin_hz" => cfg.gaming.auto_cap_margin_hz = v as u32,
+        "wm.gap_dip" => cfg.wm.gap_dip = (v.round() as u16).min(32),
         _ => return false,
     }
     true

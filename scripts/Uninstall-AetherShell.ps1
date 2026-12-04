@@ -6,7 +6,12 @@
     1. Runs `aether-shell.exe --restore-taskbar` so any taskbar / desktop change is undone.
     2. Stops `aether-shell.exe` (and the retired `aether-lens.exe`).
     3. Removes the `HKCU\...\Run\AetherShell` autostart entry and the Start Menu shortcuts.
-    4. Deletes `%LOCALAPPDATA%\Programs\AetherShell` (including `.prev` and `scripts`) and
+    4. Removes the per-user default-app candidates of Aether Photos / Video: the
+       `HKCU\Software\Classes\AetherShell.*` ProgIDs (AetherShell.Photo, AetherShell.Video), the
+       `HKCU\Software\AetherShell\Capabilities` key (then `HKCU\Software\AetherShell` when empty) and
+       the `AetherShell` value under `HKCU\Software\RegisteredApplications`. Windows' own
+       `UserChoice` keys are never touched.
+    5. Deletes `%LOCALAPPDATA%\Programs\AetherShell` (including `.prev` and `scripts`) and
        `%LOCALAPPDATA%\AetherShell` (caches, taskbar journal).
 
     Your settings in `%APPDATA%\AetherShell` (config, notes, debloat registry backups) are KEPT unless
@@ -39,6 +44,10 @@ $installedShell = Join-Path $installDir 'aether-shell.exe'
 $localData   = Join-Path $env:LOCALAPPDATA 'AetherShell'
 $roamingData = Join-Path $env:APPDATA 'AetherShell'
 $runKeyPath  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$classesPath = 'HKCU:\Software\Classes'
+$appKeyPath  = 'HKCU:\Software\AetherShell'
+$capsPath    = Join-Path $appKeyPath 'Capabilities'
+$regAppsPath = 'HKCU:\Software\RegisteredApplications'
 $programs    = [Environment]::GetFolderPath('Programs')
 $shortcuts   = @(
     (Join-Path $programs 'AetherShell.lnk'),
@@ -141,6 +150,54 @@ if (Test-Path -LiteralPath $runKeyPath) {
 }
 foreach ($lnk in $shortcuts) {
     Remove-PathIfPresent $lnk 'Start Menu shortcut'
+}
+
+# ---- 4b. Default-app candidates (HKCU only) -----------------------------------
+# Only AetherShell's own keys: ProgIDs named `AetherShell.<Role>`, its Capabilities, and its
+# RegisteredApplications value. Nothing else under Software\Classes is enumerated for removal.
+$progIds = @('AetherShell.Photo', 'AetherShell.Video')
+if (Test-Path -LiteralPath $classesPath) {
+    $progIds += @(Get-ChildItem -LiteralPath $classesPath -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -like 'AetherShell.*' } |
+        ForEach-Object { $_.PSChildName })
+}
+foreach ($id in @($progIds | Sort-Object -Unique)) {
+    if ($id -notmatch '^AetherShell\.[A-Za-z0-9]+$') { continue }
+    $key = Join-Path $classesPath $id
+    if ((Test-Path -LiteralPath $key) -and $PSCmdlet.ShouldProcess("HKCU\Software\Classes\$id", 'Remove ProgID')) {
+        try {
+            Remove-Item -LiteralPath $key -Recurse -Force
+            Write-Host "Removed ProgID $id" -ForegroundColor Yellow
+        } catch {
+            Write-Warning "Could not remove ProgID $id : $($_.Exception.Message)"
+        }
+    }
+}
+if ((Test-Path -LiteralPath $capsPath) -and $PSCmdlet.ShouldProcess('HKCU\Software\AetherShell\Capabilities', 'Remove default-app capabilities')) {
+    try {
+        Remove-Item -LiteralPath $capsPath -Recurse -Force
+        Write-Host 'Removed default-app capabilities.' -ForegroundColor Yellow
+    } catch {
+        Write-Warning "Could not remove $capsPath : $($_.Exception.Message)"
+    }
+}
+if (Test-Path -LiteralPath $appKeyPath) {
+    $appKey = Get-Item -LiteralPath $appKeyPath
+    # Under -WhatIf, Capabilities is still there but would be gone by now.
+    $subKeys = @($appKey.GetSubKeyNames() | Where-Object { -not ($WhatIfPreference -and $_ -eq 'Capabilities') })
+    $empty = ($subKeys.Count -eq 0) -and ($appKey.ValueCount -eq 0)
+    if ($empty -and $PSCmdlet.ShouldProcess('HKCU\Software\AetherShell', 'Remove empty key')) {
+        Remove-Item -LiteralPath $appKeyPath -Force -ErrorAction SilentlyContinue
+    } elseif (-not $empty -and -not $WhatIfPreference) {
+        Write-Host 'Kept HKCU\Software\AetherShell (it still holds other values).'
+    }
+}
+if (Test-Path -LiteralPath $regAppsPath) {
+    $regApps = Get-Item -LiteralPath $regAppsPath
+    if (($regApps.GetValueNames() -contains 'AetherShell') -and $PSCmdlet.ShouldProcess('HKCU\Software\RegisteredApplications\AetherShell', 'Remove registered application')) {
+        Remove-ItemProperty -LiteralPath $regAppsPath -Name 'AetherShell'
+        Write-Host 'Removed the RegisteredApplications entry.' -ForegroundColor Yellow
+    }
 }
 
 # ---- 5. Program files and caches ----------------------------------------------

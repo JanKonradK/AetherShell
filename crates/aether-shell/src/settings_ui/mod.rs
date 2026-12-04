@@ -9,6 +9,7 @@ pub mod bar_composer;
 pub mod quick;
 pub mod schema;
 pub mod sections;
+pub mod system;
 
 use std::time::Instant;
 
@@ -19,13 +20,13 @@ use aether_types::{
 use aether_ui::motion::{FadeThrough, PressFeedback, SelectionPill, SmoothScroll, ToggleThumb};
 use aether_ui::scene::{Align, Canvas, Cmd, FontRole, Rect};
 use aether_ui::widgets::{
-    clamp_scroll, Badge, Button, ButtonStyle, Dropdown, ListAction, ScrollArea, Segmented, Slider, TabItem,
-    TabStripMode, Tabs, TextInputWidget, Toggle, Tone, FLUENT_ICONS, GLYPH_DOWN, GLYPH_REMOVE, GLYPH_UP,
+    clamp_scroll, Badge, Button, ButtonStyle, Dropdown, ListAction, ScrollArea, SectionHeader, Segmented, Slider,
+    TabItem, TabStripMode, Tabs, TextInputWidget, Toggle, Tone, FLUENT_ICONS, GLYPH_DOWN, GLYPH_REMOVE, GLYPH_UP,
 };
 
 use crate::input::TextInput;
 use appearance::RevertGuard;
-use schema::{SECTIONS, SPECS};
+use schema::{Group, SECTIONS, SPECS};
 
 /// Dropdowns with at most this many choices are drawn as a segmented control.
 const MAX_SEGMENTS: usize = 3;
@@ -46,6 +47,8 @@ pub enum Disclosure {
     Diagnostics,
     /// Top bar: "Clear usage history".
     Usage,
+    /// System ▸ Personalization: apps the window styler and tiling leave alone.
+    WmExclude,
 }
 
 /// Content of a [`Ui::card`].
@@ -76,6 +79,10 @@ pub enum Field {
     Glyph,
     /// New game folder.
     GameDir,
+    /// Key of the Wi-Fi network in `SysState::key_for` (masked; never stored, wiped on blur).
+    WifiKey,
+    /// System ▸ Apps installed-apps filter.
+    AppFilter,
 }
 
 /// One fix action of a failing Full Shell health line.
@@ -142,6 +149,8 @@ pub enum Act {
     /// v5.1 migration notice: apply the Minimal layout (Keep/Revert).
     NoticeMinimal,
     NoticeDismiss,
+    /// Target on a System page (resolved by `system::plan`).
+    Sys(system::SysAct),
 }
 
 /// Window springs, stepped by paced frames (`WM_AETHER_FRAME`); everything settled = 0 Hz.
@@ -256,7 +265,7 @@ pub struct SettingsState {
     /// Raw config for the preview, once it has been read.
     pub toml: Option<String>,
     /// Open [`Disclosure`]s as a bit set.
-    pub open: u8,
+    pub open: u16,
     /// A legacy config exists that could be imported.
     pub legacy_exists: bool,
     /// The composer shows the Reset bar layout confirmation (opened from its "\u{2026}" menu).
@@ -267,11 +276,13 @@ pub struct SettingsState {
     pub quick_now: Option<QuickActionKind>,
     /// Pre-v5.1 bar layout while the one-row migration notice is due.
     pub bar_notice: Option<BarLayoutConfig>,
-    /// An applied preset waiting for Keep, with whole seconds left.
-    pub preset_pending: Option<(PresetId, u64)>,
+    /// The pending Keep/Revert session (`confirm::view()`), mirrored as the bottom bar.
+    pub preset_pending: Option<crate::confirm::ConfirmView>,
     /// Frame pacing diagnostics line (Advanced).
     pub pacing: Option<String>,
     pub motion: Motion,
+    /// System pages: last probe results and their transient state.
+    pub sys: system::SysState,
 }
 
 impl SettingsState {
@@ -288,6 +299,7 @@ impl SettingsState {
         self.focus = None;
         self.open = 0;
         self.confirm_reset_bar = false;
+        self.sys.leave();
     }
 
     /// Jumps the content to `offset` (no glide).
@@ -297,11 +309,11 @@ impl SettingsState {
     }
 
     pub fn is_open(&self, d: Disclosure) -> bool {
-        self.open & (1 << d as u8) != 0
+        self.open & (1 << d as u16) != 0
     }
 
     pub fn disclose(&mut self, d: Disclosure) {
-        self.open ^= 1 << d as u8;
+        self.open ^= 1 << d as u16;
     }
 
     pub fn searching(&self) -> bool {
@@ -319,7 +331,8 @@ impl SettingsState {
             },
             Field::Label => module.and_then(|m| m.label.clone()).unwrap_or_default(),
             Field::Glyph => module.and_then(|m| m.icon.clone()).unwrap_or_default(),
-            Field::GameDir => String::new(),
+            Field::GameDir | Field::WifiKey => String::new(),
+            Field::AppFilter => self.sys.app_filter.clone(),
         }
     }
 
@@ -345,12 +358,15 @@ impl SettingsState {
     /// Writes the focused field into `cfg`: `Ok(true)` when it changed, `Err` when it is invalid.
     pub fn commit_field(&self, cfg: &mut Config) -> Result<bool, &'static str> {
         let Some(field) = self.focus else { return Ok(false) };
+        if matches!(field, Field::WifiKey | Field::AppFilter) {
+            return Ok(false);
+        }
         let text = self.edit.text();
         if field != Field::GameDir && text.trim() == self.field_text(field, cfg).trim() {
             return Ok(false);
         }
         match field {
-            Field::Search => Ok(false),
+            Field::Search | Field::WifiKey | Field::AppFilter => Ok(false),
             Field::Spec(i) => match schema::set(cfg, SPECS[i].id, &SettingValue::Text(text.into())) {
                 true => Ok(true),
                 false if SPECS[i].id.ends_with("hotkey") => Err("Not a valid hotkey, try Alt+Space"),
@@ -424,7 +440,8 @@ pub fn edit(act: Act, cfg: &mut Config) -> bool {
         | Act::BarMore
         | Act::ResetBarCancel
         | Act::NoticeUndo
-        | Act::NoticeDismiss => false,
+        | Act::NoticeDismiss
+        | Act::Sys(_) => false,
     }
 }
 
@@ -441,6 +458,10 @@ pub struct Effects {
     pub taskbar: bool,
     /// Desktop icons must be hidden or shown again.
     pub icons: bool,
+    /// `[wm]` styler / tiling changed (`app::sync_wm`).
+    pub wm: bool,
+    /// Full Shell lock / freeze inputs changed (`app::sync_shell_guard`).
+    pub shell_guard: bool,
 }
 
 impl Effects {
@@ -454,6 +475,8 @@ impl Effects {
         hot_corners: true,
         taskbar: true,
         icons: true,
+        wm: true,
+        shell_guard: true,
     };
 
     pub fn between(old: &Config, new: &Config) -> Self {
@@ -467,12 +490,18 @@ impl Effects {
                 old.desktop.shell_chords,
                 old.desktop.replace_osd,
                 old.desktop.pass_media_keys,
+                old.apps.settings_win_i,
+                old.apps.files_win_e,
+                old.wm.tiling_chords,
             ) != (
                 new.replace_win_key,
                 new.desktop.replace_win_s,
                 new.desktop.shell_chords,
                 new.desktop.replace_osd,
                 new.desktop.pass_media_keys,
+                new.apps.settings_win_i,
+                new.apps.files_win_e,
+                new.wm.tiling_chords,
             ),
             overlay: old.obs.overlay_enabled != new.obs.overlay_enabled,
             clock: old.show_seconds != new.show_seconds,
@@ -480,6 +509,9 @@ impl Effects {
             hot_corners: old.hot_corners != new.hot_corners,
             taskbar: old.desktop.taskbar_mode != new.desktop.taskbar_mode,
             icons: old.desktop.hide_desktop_icons != new.desktop.hide_desktop_icons,
+            wm: old.wm != new.wm,
+            shell_guard: old.shell != new.shell
+                || (old.desktop.taskbar_mode, old.replace_win_key) != (new.desktop.taskbar_mode, new.replace_win_key),
         }
     }
 }
@@ -502,6 +534,8 @@ pub struct Frame {
     pub popup: Option<(f32, f32)>,
     /// Where the sidebar selection pill should rest (`None` while searching).
     pub rail_target: Option<Rect>,
+    /// System page sliders and their tracks.
+    pub sys_sliders: Vec<(system::SysSlider, Rect)>,
 }
 
 pub struct Ui<'a> {
@@ -514,6 +548,7 @@ pub struct Ui<'a> {
     y: f32,
     w: f32,
     sliders: Vec<(usize, Rect)>,
+    sys_sliders: Vec<(system::SysSlider, Rect)>,
     texts: Vec<TextSlot>,
     trigger: Option<Rect>,
 }
@@ -794,6 +829,15 @@ impl Ui<'_> {
             (_, true) => (st.edit.text(), &st.edit),
             (_, false) => (stored, &st.edit),
         };
+        // The key is drawn as one `*` per character, so the editor's character carets fit the mask.
+        let masked;
+        let text = match field {
+            Field::WifiKey => {
+                masked = "*".repeat(text.chars().count());
+                masked.as_str()
+            }
+            _ => text,
+        };
         let measure = self.measure;
         let out = TextInputWidget {
             text,
@@ -838,12 +882,13 @@ pub fn build(
         y: 0.0,
         w: col_w,
         sliders: Vec::new(),
+        sys_sliders: Vec::new(),
         texts: Vec::new(),
         trigger: None,
     };
     let rail_target = rail(&mut ui, rail_w, h);
 
-    let strip = st.preset_pending.is_some() || st.guard.is_active();
+    let strip = st.preset_pending.is_some() || st.sys.guard.is_active() || st.guard.is_active();
     let strip_h = if strip { ui.control_h() + 24.0 * s } else { 0.0 };
     // The scrollbar sits at the window edge, outside the column.
     ui.viewport = Rect::new(rail_w + 1.0, 0.0, (w - rail_w - 1.0).max(0.0), (h - strip_h).max(0.0));
@@ -874,13 +919,26 @@ pub fn build(
     area.draw(&mut ui.c, Some(Act::Thumb), |_, _| {});
 
     let strip_rect = Rect::new(col_x, h - strip_h + 4.0 * s, col_w, strip_h - 12.0 * s);
-    if let Some((preset, secs)) = st.preset_pending {
-        quick::strip(&mut ui, strip_rect, preset, secs);
+    if let Some(view) = st.preset_pending {
+        quick::strip(&mut ui, strip_rect, view);
+    } else if st.sys.guard.is_active() {
+        let secs = u64::from(st.sys.guard.seconds_left(now));
+        let (keep, revert) = (Act::Sys(system::SysAct::DisplayKeep), Act::Sys(system::SysAct::DisplayRevert));
+        keep_strip(&mut ui, strip_rect, secs, "Keep this display setting? Otherwise it reverts.", keep, revert);
     } else if st.guard.is_active() {
-        guard_strip(&mut ui, strip_rect, now);
+        let secs = u64::from(st.guard.seconds_left(now));
+        keep_strip(&mut ui, strip_rect, secs, "Keep these changes? Otherwise they revert.", Act::Keep, Act::Revert);
     }
     let popup = popup(&mut ui, Rect::new(0.0, 0.0, w, h));
-    Frame { canvas: ui.c, sliders: ui.sliders, texts: ui.texts, area, popup, rail_target }
+    Frame {
+        canvas: ui.c,
+        sliders: ui.sliders,
+        texts: ui.texts,
+        area,
+        popup,
+        rail_target,
+        sys_sliders: ui.sys_sliders,
+    }
 }
 
 fn content(ui: &mut Ui<'_>) {
@@ -908,6 +966,10 @@ fn content(ui: &mut Ui<'_>) {
     let r = ui.take(title * 1.6, 8.0 * s);
     let ink = ui.c.pal.text;
     ui.c.text(r, section.label, FontRole::Title, ink, Align::Left);
+    if let Some(page) = system::Page::of(section.id) {
+        system::draw(ui, page);
+        return;
+    }
     match section.id {
         "quick" => quick::draw(ui),
         "appearance" => appearance::draw(ui),
@@ -924,6 +986,9 @@ fn content(ui: &mut Ui<'_>) {
 }
 
 /// Draws the sidebar; returns where its selection pill rests.
+///
+/// Two groups, System and AetherShell: the group of the current section is open (header and its
+/// sections); the other one is a single row that opens its first section.
 fn rail(ui: &mut Ui<'_>, w: f32, h: f32) -> Option<Rect> {
     let s = ui.s();
     let pal = ui.c.pal;
@@ -937,15 +1002,41 @@ fn rail(ui: &mut Ui<'_>, w: f32, h: f32) -> Option<Rect> {
         let r = Rect::new(search.right() - head_h, search.y, head_h, head_h);
         Button::new("", ButtonStyle::Ghost).icon(GLYPH_REMOVE).draw(&mut ui.c, r, Some(Act::ClearSearch));
     }
-    let items: Vec<TabItem<'_>> = SECTIONS.iter().map(|x| TabItem { label: x.label, icon: Some(x.icon) }).collect();
-    let selected = if ui.st.searching() { usize::MAX } else { ui.st.section };
-    let top = search.bottom() + 12.0 * s;
-    let area = Rect::new(8.0 * s, top, w - 16.0 * s, (h - top - 40.0 * s).max(0.0));
-    let tabs = Tabs { items: &items, selected, mode: TabStripMode::LeftRail };
-    let target = (selected < items.len()).then(|| tabs.tab_rect(&ui.c.tokens, area, selected));
-    // The pill glides from where it is; before its first placement it rests on the target.
-    let highlight = target.map(|t| ui.st.motion.rail.rect().unwrap_or(t));
-    tabs.draw_with_highlight(&mut ui.c, area, highlight, Act::Section);
+    let current = ui.st.section.min(SECTIONS.len() - 1);
+    let active = SECTIONS[current].group;
+    let bottom = (h - 40.0 * s).max(0.0);
+    let x = 8.0 * s;
+    let inner_w = w - 16.0 * s;
+    let mut y = search.bottom() + 12.0 * s;
+    let mut target = None;
+    for group in Group::ALL {
+        let indices: Vec<usize> = schema::group_sections(group).collect();
+        let Some(&first) = indices.first() else { continue };
+        if group != active {
+            let r = Rect::new(x, y, inner_w, 34.0 * s);
+            collapsed_group(ui, group, r, Act::Section(first));
+            y = r.bottom() + 6.0 * s;
+            continue;
+        }
+        let head_h = SectionHeader::height(&ui.c.tokens);
+        let head = Rect::new(x + 10.0 * s, y + 4.0 * s, inner_w - 10.0 * s, head_h);
+        SectionHeader::new(group.label()).draw::<Act>(&mut ui.c, head, None);
+        y = head.bottom();
+        let items: Vec<TabItem<'_>> =
+            indices.iter().map(|&i| TabItem { label: SECTIONS[i].label, icon: Some(SECTIONS[i].icon) }).collect();
+        let selected = match ui.st.searching() {
+            true => usize::MAX,
+            false => indices.iter().position(|&i| i == current).unwrap_or(usize::MAX),
+        };
+        let tabs = Tabs { items: &items, selected, mode: TabStripMode::LeftRail };
+        let last = tabs.tab_rect(&ui.c.tokens, Rect::new(x, y, inner_w, 0.0), items.len() - 1);
+        let area = Rect::new(x, y, inner_w, (last.bottom() - y).min((bottom - y).max(0.0)));
+        target = (selected < items.len()).then(|| tabs.tab_rect(&ui.c.tokens, area, selected));
+        // The pill glides from where it is; before its first placement it rests on the target.
+        let highlight = target.map(|t| ui.st.motion.rail.rect().unwrap_or(t));
+        tabs.draw_with_highlight(&mut ui.c, area, highlight, |k| Act::Section(indices[k]));
+        y = area.bottom() + 10.0 * s;
+    }
     if let Some((text, ok)) = &ui.st.status {
         let r = Rect::new(14.0 * s, h - 34.0 * s, w - 24.0 * s, 24.0 * s);
         ui.c.text(r, text.clone(), FontRole::Small, if *ok { pal.ok } else { pal.crit }, Align::Left);
@@ -953,7 +1044,26 @@ fn rail(ui: &mut Ui<'_>, w: f32, h: f32) -> Option<Rect> {
     target
 }
 
-fn guard_strip(ui: &mut Ui<'_>, r: Rect, now: Instant) {
+/// A closed rail group: its name and a chevron; opens the group's first section.
+fn collapsed_group(ui: &mut Ui<'_>, group: Group, r: Rect, act: Act) {
+    let s = ui.s();
+    let pal = ui.c.pal;
+    let hovered = ui.c.hovered(&r);
+    ui.c.hit(r, act);
+    if hovered {
+        let radius = ui.c.tokens.pill_radius;
+        ui.c.fill(r, radius, pal.pill_hover);
+    }
+    let ink = if hovered { pal.text } else { pal.muted };
+    let side = ui.c.tokens.body_size * 1.5;
+    let chevron = Rect::new(r.right() - 10.0 * s - side, r.y, side, r.h);
+    ui.c.text(chevron, "\u{E76C}", FontRole::Icon, ink, Align::Right);
+    let label = Rect::new(r.x + 10.0 * s, r.y, (chevron.x - r.x - 10.0 * s).max(0.0), r.h);
+    ui.c.text(label, group.label(), FontRole::Body, ink, Align::Left);
+}
+
+/// Bottom Keep/Revert bar of a pending change with its countdown.
+fn keep_strip(ui: &mut Ui<'_>, r: Rect, secs: u64, text: &str, keep_act: Act, revert_act: Act) {
     let s = ui.s();
     let (pal, radius, surface) = (ui.c.pal, ui.c.tokens.corner_radius, ui.c.tokens.surface_hi);
     ui.c.fill(r, radius, surface);
@@ -962,15 +1072,15 @@ fn guard_strip(ui: &mut Ui<'_>, r: Rect, now: Instant) {
     let y = r.y + (r.h - h) * 0.5;
     let keep = Rect::new(r.right() - 90.0 * s, y, 80.0 * s, h);
     let revert = Rect::new(keep.x - 118.0 * s, y, 110.0 * s, h);
-    Button::new("Keep", ButtonStyle::Primary).draw(&mut ui.c, keep, Some(Act::Keep));
-    Button::new("Revert now", ButtonStyle::Danger).draw(&mut ui.c, revert, Some(Act::Revert));
-    let secs = format!("{}s", ui.st.guard.seconds_left(now));
+    Button::new("Keep", ButtonStyle::Primary).draw(&mut ui.c, keep, Some(keep_act));
+    Button::new("Revert now", ButtonStyle::Danger).draw(&mut ui.c, revert, Some(revert_act));
+    let secs = format!("{secs}s");
     let (bw, bh) = Badge::size(&ui.c.tokens, (ui.measure)(&secs, Badge::ROLE));
     let badge = Rect::new(r.x + 12.0 * s, r.y + (r.h - bh) * 0.5, bw, bh);
     Badge::new(&secs, Tone::Warn).draw(&mut ui.c, badge);
     let x = badge.right() + 10.0 * s;
-    let text = Rect::new(x, r.y, (revert.x - x - 8.0 * s).max(0.0), r.h);
-    ui.c.text(text, "Keep these changes? Otherwise they revert.", FontRole::Body, pal.text, Align::Left);
+    let line = Rect::new(x, r.y, (revert.x - x - 8.0 * s).max(0.0), r.h);
+    ui.c.text(line, text.to_string(), FontRole::Body, pal.text, Align::Left);
 }
 
 fn popup(ui: &mut Ui<'_>, bounds: Rect) -> Option<(f32, f32)> {
@@ -1054,11 +1164,19 @@ mod tests {
             cfg.media.replay_toast_enabled = true;
             cfg.obs.auto_read_ws_config = false;
             cfg.desktop.replace_osd = true;
+            // Gated rows: Full Shell lock needs Full Shell; window styling and tiling their switches.
+            cfg.desktop.taskbar_mode = aether_types::TaskbarMode::Replace;
+            cfg.replace_win_key = true;
+            cfg.wm.enabled = true;
+            cfg.wm.tiling_chords = true;
             for (i, section) in SECTIONS.iter().enumerate() {
                 let mut st = SettingsState::default();
                 st.go(i);
                 st.module = (section.id == "bar").then_some(0);
-                st.open = u8::MAX;
+                st.open = u16::MAX;
+                if section.group == Group::System {
+                    st.sys = system::tests::sample();
+                }
                 st.legacy_exists = true;
                 let hits = all_hits(&mut st, &cfg);
                 for (k, spec) in SPECS.iter().enumerate().filter(|(_, x)| x.section == section.id) {
@@ -1068,7 +1186,7 @@ mod tests {
                         "bar.layout" => Some(Act::Move(1, true)),
                         "bar.reset" => Some(Act::BarMore),
                         "gaming.extra_game_dirs" => Some(Act::GameDirs(ListAction::Add)),
-                        id if id.starts_with("preset.") => Some(Act::Row(k)),
+                        id if id.starts_with("preset.") || id.starts_with("system.") => Some(Act::Row(k)),
                         _ => None,
                     };
                     let found = match custom {
@@ -1131,6 +1249,7 @@ mod tests {
             "replace_win_key",
             "desktop.replace_win_s",
             "desktop.shell_chords",
+            "apps.settings_win_i",
             "desktop.hide_desktop_icons",
             "desktop.replace_osd",
             "desktop.win_n_button",
@@ -1216,7 +1335,7 @@ mod tests {
         assert!(!has(&f, Act::QuickPreset(PresetId::CleanDesktop)));
 
         // An applied preset shows the Keep/Revert bar with its countdown.
-        st.preset_pending = Some((PresetId::FullShell, 7));
+        st.preset_pending = Some(crate::confirm::ConfirmView { title: "Hide Windows", secs_left: 7 });
         let f = frame(&st, &cfg, Instant::now());
         assert_clean(&f);
         assert!(has(&f, Act::PresetKeep) && has(&f, Act::PresetRevert));
@@ -1562,5 +1681,187 @@ mod tests {
         }
         assert!(edit(Act::Preset(0, 0), &mut c));
         assert_eq!(c.bar_layout.modules[0].icon.as_deref(), Some(FLUENT_ICONS[0].glyph));
+        // v6.0: the styler, Win+I routing and the Full Shell lock reach their syncs.
+        let mut c = old.clone();
+        c.wm.focus_border = true;
+        let e = Effects::between(&old, &c);
+        assert!(e.wm && !e.win_key && !e.shell_guard);
+        assert!(after(Act::Toggle(idx("wm.tiling_chords"))).win_key);
+        assert!(after(Act::Toggle(idx("apps.settings_win_i"))).win_key);
+        assert!(after(Act::Toggle(idx("shell.freeze_search"))).shell_guard);
+        assert!(after(Act::Toggle(idx("replace_win_key"))).shell_guard);
+        assert!(Effects::ALL.wm && Effects::ALL.shell_guard);
+    }
+
+    /// A System page at rest with sample probe results.
+    fn system_at(section: &str) -> SettingsState {
+        let mut st = at(section);
+        st.sys = system::tests::sample();
+        st
+    }
+
+    /// No circles, ellipses or arcs: every rounded shape on every System page, including its
+    /// confirmation cards, key entry and Keep/Revert bar, stays within `0.4 * min(w, h)`.
+    #[test]
+    fn system_pages_draw_no_circles_in_any_state() {
+        let geometric = |c: &Cmd| match c {
+            Cmd::FillRect { rect, radius, .. }
+            | Cmd::StrokeRect { rect, radius, .. }
+            | Cmd::GradRect { rect, radius, .. }
+            | Cmd::FillRectLive { rect, radius, .. }
+            | Cmd::StrokeRectLive { rect, radius, .. }
+            | Cmd::GradRectLive { rect, radius, .. }
+            | Cmd::GradStrokeRect { rect, radius, .. } => Some((*rect, *radius)),
+            _ => None,
+        };
+        for theme in [ThemeName::TokyoNight, ThemeName::PureOled, ThemeName::CarbonGlass] {
+            for scale in [0.85, 1.0, 1.35] {
+                let mut cfg = Config::default();
+                cfg.theme = theme;
+                cfg.typography.ui_scale = scale;
+                cfg.appearance.corner_radius = 40.0;
+                cfg.appearance.pill_radius = 40.0;
+                for page in system::Page::ALL {
+                    let mut st = system_at(page.section());
+                    st.sys.key_for = Some("Cafe".into());
+                    st.sys.confirm = Some(system::Confirm::Clean);
+                    st.sys.guard.arm(Box::default(), Instant::now());
+                    let mut scroll = 0.0;
+                    loop {
+                        st.scroll = scroll;
+                        let f = frame(&st, &cfg, Instant::now());
+                        assert_clean(&f);
+                        for (rect, radius) in f.canvas.cmds.iter().filter_map(geometric) {
+                            let max = 0.4 * rect.w.min(rect.h).max(0.0) + 1e-3;
+                            assert!(radius <= max, "{page:?} at {scale}: radius {radius} on {rect:?}");
+                        }
+                        if scroll >= f.area.max_scroll() {
+                            break;
+                        }
+                        scroll = scrolled(scroll, 200.0, f.area.content_h, f.area.viewport.h);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_finds_system_settings_and_opens_their_page() {
+        let cfg = Config::default();
+        let mut st = SettingsState::default();
+        for (query, id) in [
+            ("resolution", "system.display.resolution"),
+            ("refresh rate", "system.display.refresh"),
+            ("volume", "system.sound.output"),
+            ("wi-fi", "system.network.wifi"),
+            ("bluetooth", "system.network.bluetooth"),
+            ("wallpaper", "system.personalization.wallpaper"),
+            ("uninstall", "system.apps.installed"),
+            ("startup", "system.apps.startup"),
+            ("power plan", "system.power.plan"),
+            ("sleep", "system.power.sleep"),
+            ("default apps", "system.about.defaults"),
+            ("rounded corners", "wm.corners"),
+            ("tiling", "wm.tiling_chords"),
+        ] {
+            st.search.set(query);
+            let f = frame(&st, &cfg, Instant::now());
+            assert_clean(&f);
+            let k = schema::index_of(id).unwrap();
+            let reachable = [Act::Button(k), Act::Toggle(k), Act::Open(k), Act::Pick(k, 0), Act::Slider(k)];
+            assert!(f.canvas.hits.iter().any(|h| reachable.contains(&h.1)), "{query} -> {id}");
+            assert!(f.rail_target.is_none());
+        }
+        // Results are grouped under their page's name.
+        st.search.set("resolution");
+        let f = frame(&st, &cfg, Instant::now());
+        assert!(texts(&f).iter().any(|x| x.0 == SECTIONS[schema::section_index("system_display").unwrap()].label));
+    }
+
+    #[test]
+    fn rail_opens_one_group_and_offers_the_other_as_a_row() {
+        let cfg = Config::default();
+        let system = schema::section_index("system_display").unwrap();
+        let sound = schema::section_index("system_sound").unwrap();
+        // AetherShell open: all 8 sections, System collapsed to its first page.
+        let f = frame(&at("quick"), &cfg, Instant::now());
+        assert_clean(&f);
+        for i in schema::group_sections(Group::AetherShell) {
+            assert!(has(&f, Act::Section(i)), "{}", SECTIONS[i].id);
+        }
+        assert!(has(&f, Act::Section(system)) && !has(&f, Act::Section(sound)));
+        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
+        assert!(t.iter().any(|x| x == "AetherShell") && t.iter().any(|x| x == "System"));
+        // System open: its 7 pages, AetherShell collapsed to Quick setup; the pill rests in the rail.
+        let f = frame(&system_at("system_sound"), &cfg, Instant::now());
+        for i in schema::group_sections(Group::System) {
+            assert!(has(&f, Act::Section(i)), "{}", SECTIONS[i].id);
+        }
+        assert!(has(&f, Act::Section(0)) && !has(&f, Act::Section(schema::section_index("advanced").unwrap())));
+        let pill = f.rail_target.expect("selected page");
+        assert!(pill.right() <= RAIL_W && pill.bottom() <= SIZE.1);
+        // Everything fits a 640 DIP window even at a large UI scale.
+        let mut big = cfg.clone();
+        big.typography.ui_scale = 1.35;
+        for id in ["quick", "system_display"] {
+            let f = frame(&at(id), &big, Instant::now());
+            let rail_hits = f.canvas.hits.iter().filter(|h| matches!(h.1, Act::Section(_)) && h.0.x < RAIL_W);
+            assert!(rail_hits.clone().count() >= 8 && rail_hits.clone().all(|h| h.0.bottom() <= SIZE.1), "{id}");
+        }
+    }
+
+    #[test]
+    fn display_change_shows_its_own_keep_bar_and_the_key_is_masked() {
+        let cfg = Config::default();
+        let mut st = system_at("system_display");
+        let t0 = Instant::now();
+        st.sys.guard.arm(Box::default(), t0);
+        let f = frame(&st, &cfg, t0 + Duration::from_secs(5));
+        assert_clean(&f);
+        let (keep, revert) = (Act::Sys(system::SysAct::DisplayKeep), Act::Sys(system::SysAct::DisplayRevert));
+        for act in [keep, revert] {
+            let r = f.canvas.hits.iter().find(|h| h.1 == act).unwrap().0;
+            assert_eq!(hit_test(&f.canvas.hits, (r.x + r.w / 2.0, r.y + r.h / 2.0)), Some(act));
+        }
+        assert!(texts(&f).iter().any(|x| x.0 == "10s") && f.area.viewport.bottom() < SIZE.1);
+        assert!(!has(&f, Act::Keep), "the appearance guard is separate");
+
+        // The Wi-Fi key is never drawn as typed.
+        let mut st = system_at("system_network");
+        st.sys.key_for = Some("Cafe".into());
+        st.focus = Some(Field::WifiKey);
+        st.edit.set("hunter2\u{E9}");
+        let f = frame(&st, &cfg, Instant::now());
+        assert_clean(&f);
+        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
+        assert!(!t.iter().any(|x| x.contains("hunter")), "key drawn in clear");
+        assert!(t.iter().any(|x| x == "********"), "one mask character per typed character");
+        assert!(has(&f, Act::Sys(system::SysAct::WifiSubmit)) && has(&f, Act::Sys(system::SysAct::WifiCancel)));
+        assert_eq!(st.field_text(Field::WifiKey, &cfg), "", "nothing stored to start from");
+        let mut c = cfg.clone();
+        assert_eq!(st.commit_field(&mut c), Ok(false), "never written to the config");
+    }
+
+    #[test]
+    fn personalization_hosts_window_styling_with_progressive_rows() {
+        let mut cfg = Config::default();
+        let mut st = system_at("system_personalization");
+        let shown = rows(&mut st, &cfg);
+        for id in ["system.personalization.wallpaper", "theme", "wm.enabled", "wm.tiling_chords"] {
+            assert!(shown.contains(&id), "{id}");
+        }
+        assert!(!shown.contains(&"wm.focus_border") && !shown.contains(&"wm.gap_dip"), "gated at rest");
+        cfg.wm.enabled = true;
+        cfg.wm.tiling_chords = true;
+        let shown = rows(&mut st, &cfg);
+        for id in ["wm.focus_border", "wm.caption_tint", "wm.corners", "wm.dark_titlebars", "wm.gap_dip"] {
+            assert!(shown.contains(&id), "{id}");
+        }
+        assert!(!shown.contains(&"wm.exclude_exes"), "collapsed");
+        st.disclose(Disclosure::WmExclude);
+        assert!(rows(&mut st, &cfg).contains(&"wm.exclude_exes"));
+        // Nothing is open before its probe lands.
+        let f = frame(&at("system_personalization"), &cfg, Instant::now());
+        assert!(texts(&f).iter().any(|x| x.0.starts_with("Reading")));
     }
 }

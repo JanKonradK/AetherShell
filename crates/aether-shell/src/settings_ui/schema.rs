@@ -2,22 +2,49 @@
 
 use aether_types::{
     BarEdge, BarLayoutConfig, Config, CornerAction, DesignTokens, DockPosition, QuickActionPref, SettingKind,
-    SettingSpec, SettingValue, SurfaceStyle, TaskbarMode, ThemeName,
+    SettingSpec, SettingValue, SurfaceStyle, TaskbarMode, ThemeName, WmCorners,
 };
 
 use super::appearance;
+
+/// Rail group of a section (`SectionHeader`); each holds at most 8 rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Group {
+    /// Windows settings AetherShell can change for you (Display, Sound, ...).
+    System,
+    /// AetherShell's own settings.
+    AetherShell,
+}
+
+impl Group {
+    /// Rail order.
+    pub const ALL: [Group; 2] = [Group::System, Group::AetherShell];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Group::System => "System",
+            Group::AetherShell => "AetherShell",
+        }
+    }
+}
 
 pub struct Section {
     pub id: &'static str,
     pub label: &'static str,
     pub icon: &'static str,
+    pub group: Group,
 }
 
 const fn section(id: &'static str, label: &'static str, icon: &'static str) -> Section {
-    Section { id, label, icon }
+    Section { id, label, icon, group: Group::AetherShell }
 }
 
-/// Left-rail sections in display order.
+const fn system(id: &'static str, label: &'static str, icon: &'static str) -> Section {
+    Section { id, label, icon, group: Group::System }
+}
+
+/// Every section. The v5 indices (0..=7) are kept, so existing entry points and `Ctrl+Tab` order
+/// stay put; the System pages follow. The rail draws them grouped (System first).
 pub static SECTIONS: &[Section] = &[
     section("quick", "Quick setup", "\u{E945}"),
     section("appearance", "Appearance", "\u{E790}"),
@@ -27,14 +54,27 @@ pub static SECTIONS: &[Section] = &[
     section("media", "Media", "\u{EB9F}"),
     section("gaming", "Gaming", "\u{E7FC}"),
     section("advanced", "Advanced", "\u{E713}"),
+    system("system_display", "Display", "\u{E7F8}"),
+    system("system_sound", "Sound", "\u{E767}"),
+    system("system_network", "Network & Bluetooth", "\u{E701}"),
+    system("system_personalization", "Personalization", "\u{E771}"),
+    system("system_apps", "Apps & startup", "\u{E71D}"),
+    system("system_power", "Power & storage", "\u{E83F}"),
+    system("system_about", "About & defaults", "\u{E946}"),
 ];
 
-/// Index of a section by its id or an entry-point alias (`"quick_setup"`, `"top_bar"`).
+/// Section indices of `group`, in rail order.
+pub fn group_sections(group: Group) -> impl Iterator<Item = usize> {
+    SECTIONS.iter().enumerate().filter(move |(_, s)| s.group == group).map(|(i, _)| i)
+}
+
+/// Index of a section by its id or an entry-point alias (`"quick_setup"`, `"top_bar"`, `"system"`).
 pub fn section_index(id: &str) -> Option<usize> {
     let id = match id {
         "quick_setup" => "quick",
         "top_bar" => "bar",
         "dock" => "desktop",
+        "system" => "system_display",
         other => other,
     };
     SECTIONS.iter().position(|s| s.id == id)
@@ -103,6 +143,10 @@ const LAYOUTS: Choices = &[("minimal", "Minimal"), ("telemetry", "Telemetry"), (
 /// The v5 Dock icon grid.
 const DOCK_ICONS: Choices = &[("40", "40"), ("48", "48"), ("56", "56")];
 const DOCK_ICON_VALUES: &[f32] = &[40.0, 48.0, 56.0];
+/// Window styler corners (`[wm] corners`); `default` never touches a window.
+const WM_CORNERS: Choices =
+    &[("default", "Windows default"), ("round", "Round"), ("round_small", "Small round"), ("square", "Square")];
+const WM_CORNER_VALUES: &[WmCorners] = &[WmCorners::Default, WmCorners::Round, WmCorners::RoundSmall, WmCorners::Square];
 
 const fn spec(
     id: &'static str,
@@ -135,11 +179,13 @@ const fn action(button_label: &'static str) -> SettingKind {
 }
 
 const TOGGLE: SettingKind = SettingKind::Toggle;
+/// Button of a System row in search results: opens its page.
+const OPEN: &str = "Open";
 
 /// Every setting, in display order within its section.
 pub static SPECS: &[SettingSpec] = &[
     // ---- Quick setup (drawn as preset cards) ----
-    spec("preset.full_shell", "quick", "Full Shell", "Hides the taskbar, Start, Search, desktop icons and Windows pop-ups", &["preset", "taskbar", "dock", "replace", "start", "hide windows", "zero"], action("Hide Windows")),
+    spec("preset.full_shell", "quick", "Full Shell", "Hides the taskbar and desktop icons; pauses Windows Start, Search and Widgets", &["preset", "taskbar", "dock", "replace", "start", "hide windows", "zero", "freeze", "lock"], action("Hide Windows")),
     spec("preset.companion", "quick", "Companion", "AetherShell next to Windows; every Windows replacement off", &["preset", "default", "safe", "untouched", "restore windows"], action("Restore Windows")),
     spec("preset.gamer", "quick", "Gamer", "Gaming and OBS on the bar; nothing in Windows changes", &["preset", "games", "obs", "fps"], action("Use")),
     // ---- Appearance ----
@@ -207,6 +253,10 @@ pub static SPECS: &[SettingSpec] = &[
         elevated_note: ELEVATED,
         ..spec("desktop.shell_chords", "desktop", "Windows shortcuts", "Win+A, Win+N, Win+V and Win+1\u{2026}9 open AetherShell", &["chords", "keyboard", "win+a", "win+w", "opt-in"], TOGGLE)
     },
+    SettingSpec {
+        elevated_note: ELEVATED,
+        ..spec("apps.settings_win_i", "desktop", "Win+I opens these Settings", "Instead of Windows Settings", &["win+i", "keyboard", "system", "opt-in"], TOGGLE)
+    },
     spec("desktop.hide_desktop_icons", "desktop", "Hide desktop icons", "", &["icons", "desktop", "clean", "opt-in"], TOGGLE),
     SettingSpec {
         elevated_note: ELEVATED,
@@ -214,6 +264,10 @@ pub static SPECS: &[SettingSpec] = &[
     },
     spec("desktop.pass_media_keys", "desktop", "Media keys reach Windows", "Play, pause and skip go to the Windows media controls", &["osd", "media keys", "smtc"], TOGGLE),
     spec("desktop.win_n_button", "desktop", "Win+N button", "Notification center button on the bar", &["notification", "opt-in"], TOGGLE),
+    spec("shell.hard_lock", "desktop", "Keep the taskbar locked away", "Stops the hidden Windows taskbar from coming back", &["full shell", "taskbar", "lock", "opt-in"], TOGGLE),
+    spec("shell.freeze_start", "desktop", "Pause Windows Start", "Start sleeps while Full Shell runs", &["full shell", "freeze", "suspend", "start menu", "opt-in"], TOGGLE),
+    spec("shell.freeze_search", "desktop", "Pause Windows Search", "Search sleeps while Full Shell runs", &["full shell", "freeze", "suspend", "opt-in"], TOGGLE),
+    spec("shell.freeze_widgets", "desktop", "Pause Windows Widgets", "Widgets sleep while Full Shell runs", &["full shell", "freeze", "suspend", "news", "opt-in"], TOGGLE),
     spec("hot_corners.enabled", "desktop", "Hot corners", "Run an action by pushing the pointer into a screen corner", &["edge", "mouse", "opt-in"], TOGGLE),
     spec("hot_corners.top_left", "desktop", "Top-left corner", "", &["edge", "hot corner", "action"], select(CORNERS)),
     spec("hot_corners.top_right", "desktop", "Top-right corner", "", &["edge", "hot corner", "action"], select(CORNERS)),
@@ -225,6 +279,43 @@ pub static SPECS: &[SettingSpec] = &[
     spec("dock.stacks", "desktop", "Show Downloads / Screenshots stacks", "", &["apps", "folders", "downloads", "screenshots"], TOGGLE),
     spec("dock.trash", "desktop", "Show Recycle Bin", "", &["apps", "trash", "bin", "delete"], TOGGLE),
     spec("dock.hotkey", "desktop", "Dock hotkey", "", &["shortcut", "keyboard", "apps"], text("Win+Alt+D")),
+    // ---- System (live Windows settings; action rows open their page from search) ----
+    spec("system.display.resolution", "system_display", "Resolution", "", &["screen", "size", "pixels", "monitor", "display"], action(OPEN)),
+    spec("system.display.refresh", "system_display", "Refresh rate", "", &["hz", "fps", "monitor", "display", "smooth"], action(OPEN)),
+    spec("system.display.orientation", "system_display", "Orientation", "", &["rotate", "portrait", "landscape", "display"], action(OPEN)),
+    spec("system.display.primary", "system_display", "Main display", "", &["primary", "monitor", "multiple", "display"], action(OPEN)),
+    spec("system.display.brightness", "system_display", "Brightness", "", &["screen", "dim", "monitor", "ddc"], action(OPEN)),
+    spec("system.display.scale", "system_display", "Scale & layout in Windows", "", &["dpi", "zoom", "text size", "scaling"], action(OPEN)),
+    spec("system.sound.output", "system_sound", "Output device", "", &["speakers", "headphones", "volume", "default", "audio"], action(OPEN)),
+    spec("system.sound.input", "system_sound", "Input device", "", &["microphone", "mic", "mic volume", "default", "audio"], action(OPEN)),
+    spec("system.sound.mixer", "system_sound", "Volume mixer", "", &["apps", "per-app", "volume", "audio"], action(OPEN)),
+    spec("system.network.wifi", "system_network", "Wi-Fi", "", &["wireless", "wlan", "network", "password", "connect", "forget"], action(OPEN)),
+    spec("system.network.ethernet", "system_network", "Ethernet", "", &["wired", "lan", "cable", "ip address"], action(OPEN)),
+    spec("system.network.vpn", "system_network", "VPN", "", &["tunnel", "wireguard", "private network"], action(OPEN)),
+    spec("system.network.bluetooth", "system_network", "Bluetooth", "", &["headphones", "pair", "devices", "earbuds"], action(OPEN)),
+    spec("system.personalization.wallpaper", "system_personalization", "Desktop background", "", &["wallpaper", "image", "picture", "fit", "fill", "span"], action(OPEN)),
+    spec("wm.enabled", "system_personalization", "Window styling", "Accent border, tinted title bars and rounded corners on app windows", &["styler", "border", "accent", "titlebar", "opt-in"], TOGGLE),
+    spec("wm.focus_border", "system_personalization", "Focus border", "Accent outline on the active window", &["styler", "border", "active"], TOGGLE),
+    spec("wm.caption_tint", "system_personalization", "Tinted title bars", "", &["styler", "titlebar", "caption", "color"], TOGGLE),
+    spec("wm.corners", "system_personalization", "Window corners", "", &["styler", "rounded", "square", "radius"], select(WM_CORNERS)),
+    spec("wm.dark_titlebars", "system_personalization", "Dark title bars", "", &["styler", "titlebar", "dark mode"], TOGGLE),
+    SettingSpec {
+        elevated_note: ELEVATED,
+        ..spec("wm.tiling_chords", "system_personalization", "Window tiling", "Win+Alt with an arrow, C or F arranges the active window", &["tile", "snap", "layout", "keyboard", "opt-in"], TOGGLE)
+    },
+    spec("wm.gap_dip", "system_personalization", "Tiling gap", "", &["tile", "spacing", "margin"], slider(0.0, 32.0, 1.0, "px")),
+    spec("wm.exclude_exes", "system_personalization", "Excluded apps", "Never styled or tiled", &["styler", "tile", "exceptions", "games"], text("game.exe, app.exe")),
+    spec("system.apps.installed", "system_apps", "Installed apps", "", &["uninstall", "programs", "remove", "software"], action(OPEN)),
+    spec("system.apps.startup", "system_apps", "Startup apps", "", &["autostart", "boot", "login", "run", "sign in"], action(OPEN)),
+    spec("system.power.plan", "system_power", "Power plan", "", &["battery", "performance", "energy", "mode"], action(OPEN)),
+    spec("system.power.screen", "system_power", "Turn off the screen after", "", &["timeout", "display", "idle", "power"], action(OPEN)),
+    spec("system.power.sleep", "system_power", "Sleep after", "", &["timeout", "standby", "idle", "power"], action(OPEN)),
+    spec("system.power.storage", "system_power", "Storage", "", &["disk", "drive", "space", "free", "ssd"], action(OPEN)),
+    spec("system.power.cleanup", "system_power", "Clean temporary files", "", &["temp", "recycle bin", "cleanup", "free space", "trash"], action(OPEN)),
+    spec("system.about.device", "system_about", "This PC", "", &["version", "build", "cpu", "ram", "memory", "hardware", "windows", "about"], action(OPEN)),
+    spec("system.about.health", "system_about", "Full Shell health", "", &["check", "status", "diagnostics"], action(OPEN)),
+    spec("system.about.policy", "system_about", "Windows key policy", "", &["nowinkeys", "group policy", "registry", "diagnostics"], action(OPEN)),
+    spec("system.about.defaults", "system_about", "Default apps", "", &["open with", "file types", "associations", "photos", "video"], action(OPEN)),
     spec("advanced.open_config", "advanced", "Config file", "", &["edit", "text", "toml", "file"], action("Open in editor")),
     spec("advanced.reimport", "advanced", "Legacy config", "Replaces your current settings", &["import", "migrate", "toml"], action("Import again")),
 ];
@@ -322,6 +413,19 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "dock.icon_size" => choice(DOCK_ICONS, DOCK_ICON_VALUES, &dock_icon_step(cfg.dock.icon_size)),
         "dock.stacks" => Bool(cfg.dock.stacks),
         "dock.trash" => Bool(cfg.dock.trash),
+        "shell.hard_lock" => Bool(cfg.shell.hard_lock),
+        "shell.freeze_start" => Bool(cfg.shell.freeze_start),
+        "shell.freeze_search" => Bool(cfg.shell.freeze_search),
+        "shell.freeze_widgets" => Bool(cfg.shell.freeze_widgets),
+        "apps.settings_win_i" => Bool(cfg.apps.settings_win_i),
+        "wm.enabled" => Bool(cfg.wm.enabled),
+        "wm.focus_border" => Bool(cfg.wm.focus_border),
+        "wm.caption_tint" => Bool(cfg.wm.caption_tint),
+        "wm.corners" => choice(WM_CORNERS, WM_CORNER_VALUES, &cfg.wm.corners),
+        "wm.dark_titlebars" => Bool(cfg.wm.dark_titlebars),
+        "wm.tiling_chords" => Bool(cfg.wm.tiling_chords),
+        "wm.gap_dip" => Int(cfg.wm.gap_dip.into()),
+        "wm.exclude_exes" => Text(cfg.wm.exclude_exes.join(", ")),
         _ => return None,
     })
 }
@@ -374,6 +478,15 @@ pub fn hidden_note(cfg: &Config, id: &str) -> Option<&'static str> {
         }
         "media.replay_toast_secs" => (cfg.media.replay_toast_enabled, "Applies when Replay toast is on"),
         "desktop.pass_media_keys" => (cfg.desktop.replace_osd, "Applies when Volume indicator is on"),
+        // `shell_guard` only acts while Full Shell owns the taskbar and the Win key (§1.5).
+        "shell.hard_lock" | "shell.freeze_start" | "shell.freeze_search" | "shell.freeze_widgets" => {
+            (full_shell_core(cfg), "Applies when the taskbar is replaced and Win is replaced")
+        }
+        "wm.focus_border" | "wm.caption_tint" | "wm.corners" | "wm.dark_titlebars" => {
+            (cfg.wm.enabled, "Applies when Window styling is on")
+        }
+        "wm.gap_dip" => (cfg.wm.tiling_chords, "Applies when Window tiling is on"),
+        "wm.exclude_exes" => (cfg.wm.enabled || cfg.wm.tiling_chords, "Applies when Window styling or tiling is on"),
         // Matches `ObsController::connect`.
         "obs.port" => {
             (!(cfg.obs.auto_read_ws_config && is_loopback(&cfg.obs.host)), "Read from the OBS config")
@@ -381,6 +494,33 @@ pub fn hidden_note(cfg: &Config, id: &str) -> Option<&'static str> {
         _ => return None,
     };
     (!effective).then_some(note)
+}
+
+/// Full Shell's prerequisites for the shell guard: Replace taskbar mode and the Win key replaced.
+pub fn full_shell_core(cfg: &Config) -> bool {
+    cfg.desktop.taskbar_mode == TaskbarMode::Replace && cfg.replace_win_key
+}
+
+/// `wm.enabled` turned on while every styler part is off: seeds a visible default look (focus
+/// border, tinted title bars, round corners) in the same edit, so `Config::default()` stays all off.
+fn seed_wm_styler(cfg: &mut Config) {
+    let wm = &mut cfg.wm;
+    if !wm.focus_border && !wm.caption_tint && !wm.dark_titlebars && wm.corners == WmCorners::Default {
+        wm.focus_border = true;
+        wm.caption_tint = true;
+        wm.corners = WmCorners::Round;
+    }
+}
+
+/// `wm.exclude_exes` from a comma/semicolon separated list: trimmed, lower-case, deduped.
+fn parse_exes(t: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in t.split([',', ';']).map(|e| e.trim().trim_matches('"').to_lowercase()).filter(|e| !e.is_empty()) {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
 }
 
 /// Whether a section shows the setting. Search ignores this.
@@ -453,6 +593,9 @@ pub fn set(cfg: &mut Config, id: &str, value: &SettingValue) -> bool {
 }
 
 fn set_bool(cfg: &mut Config, id: &str, b: bool) -> bool {
+    if id == "wm.enabled" && b && !cfg.wm.enabled {
+        seed_wm_styler(cfg);
+    }
     *match id {
         "animations_enabled" => &mut cfg.animations_enabled,
         "show_seconds" => &mut cfg.show_seconds,
@@ -475,6 +618,16 @@ fn set_bool(cfg: &mut Config, id: &str, b: bool) -> bool {
         "dock.enabled" => &mut cfg.dock.enabled,
         "dock.stacks" => &mut cfg.dock.stacks,
         "dock.trash" => &mut cfg.dock.trash,
+        "shell.hard_lock" => &mut cfg.shell.hard_lock,
+        "shell.freeze_start" => &mut cfg.shell.freeze_start,
+        "shell.freeze_search" => &mut cfg.shell.freeze_search,
+        "shell.freeze_widgets" => &mut cfg.shell.freeze_widgets,
+        "apps.settings_win_i" => &mut cfg.apps.settings_win_i,
+        "wm.enabled" => &mut cfg.wm.enabled,
+        "wm.focus_border" => &mut cfg.wm.focus_border,
+        "wm.caption_tint" => &mut cfg.wm.caption_tint,
+        "wm.dark_titlebars" => &mut cfg.wm.dark_titlebars,
+        "wm.tiling_chords" => &mut cfg.wm.tiling_chords,
         _ => return false,
     } = b;
     true
@@ -494,6 +647,7 @@ fn set_choice(cfg: &mut Config, id: &str, v: &SettingValue) -> bool {
         "hot_corners.bottom_right" => assign(CORNERS, CORNER_VALUES, v, &mut hc.bottom_right),
         "dock.position" => assign(DOCK_POS, DOCK_POS_VALUES, v, &mut cfg.dock.position),
         "dock.icon_size" => assign(DOCK_ICONS, DOCK_ICON_VALUES, v, &mut cfg.dock.icon_size),
+        "wm.corners" => assign(WM_CORNERS, WM_CORNER_VALUES, v, &mut cfg.wm.corners),
         "bar.quick_action" => {
             let SettingValue::Choice(key) = v else { return false };
             if !QUICK.iter().any(|c| c.0 == key) {
@@ -511,6 +665,10 @@ fn set_choice(cfg: &mut Config, id: &str, v: &SettingValue) -> bool {
 }
 
 fn set_text(cfg: &mut Config, id: &str, t: &str) -> bool {
+    if id == "wm.exclude_exes" {
+        cfg.wm.exclude_exes = parse_exes(t);
+        return true;
+    }
     // Empty `everything_exe` means auto-detect a standard install.
     if (t.is_empty() && id != "everything_exe") || (id.ends_with("hotkey") && crate::hotkeys::parse(t).is_none()) {
         return false;
@@ -580,7 +738,22 @@ mod tests {
             assert!(section_index(s.section).is_some(), "{}", s.section);
         }
         let ids: Vec<&str> = SECTIONS.iter().map(|s| s.id).collect();
-        assert_eq!(ids, ["quick", "appearance", "bar", "launcher", "desktop", "media", "gaming", "advanced"]);
+        let aether = ["quick", "appearance", "bar", "launcher", "desktop", "media", "gaming", "advanced"];
+        let system = [
+            "system_display",
+            "system_sound",
+            "system_network",
+            "system_personalization",
+            "system_apps",
+            "system_power",
+            "system_about",
+        ];
+        // The AetherShell keys keep their indices; System follows in its own rail group.
+        assert_eq!(ids, [&aether[..], &system[..]].concat());
+        let group = |g| group_sections(g).map(|i| SECTIONS[i].id).collect::<Vec<_>>();
+        assert_eq!(group(Group::AetherShell), aether);
+        assert_eq!(group(Group::System), system);
+        assert_eq!(section_index("system"), section_index("system_display"), "Win+I lands on Display");
         // v5.1 entry points (`settings_window::open_section`).
         assert_eq!(section_index("top_bar"), section_index("bar"));
         assert_eq!(section_index("quick_setup"), Some(0));
@@ -785,5 +958,33 @@ mod tests {
         assert_eq!(display_text("preferred_terminal", "wt.exe"), "wt");
         assert_eq!(display_text("preferred_terminal", ""), "");
         assert_eq!(display_text("obs.host", "obs.example.com"), "obs.example.com");
+    }
+
+    #[test]
+    fn first_wm_enable_seeds_a_visible_look_and_later_ones_keep_choices() {
+        let mut cfg = Config::default();
+        assert!(!cfg.wm.enabled && !cfg.wm.focus_border && cfg.wm.corners == WmCorners::Default);
+        assert!(set(&mut cfg, "wm.enabled", &SettingValue::Bool(true)));
+        assert!(cfg.wm.focus_border && cfg.wm.caption_tint && cfg.wm.corners == WmCorners::Round);
+        assert!(!cfg.wm.dark_titlebars, "dark title bars stay opt-in");
+        // Off, then a choice of the user's, then on again: nothing is re-seeded.
+        assert!(set(&mut cfg, "wm.enabled", &SettingValue::Bool(false)));
+        cfg.wm.focus_border = false;
+        cfg.wm.caption_tint = false;
+        cfg.wm.corners = WmCorners::Square;
+        assert!(set(&mut cfg, "wm.enabled", &SettingValue::Bool(true)));
+        assert!(!cfg.wm.focus_border && !cfg.wm.caption_tint && cfg.wm.corners == WmCorners::Square);
+        // Sub-flags explain their gate while the styler is off.
+        cfg.wm.enabled = false;
+        assert!(hidden_note(&cfg, "wm.focus_border").is_some());
+        assert!(hidden_note(&cfg, "shell.hard_lock").is_some(), "Full Shell lock needs Full Shell");
+        cfg.desktop.taskbar_mode = TaskbarMode::Replace;
+        cfg.replace_win_key = true;
+        assert!(hidden_note(&cfg, "shell.hard_lock").is_none());
+        // Excluded apps: trimmed, lower-case, deduped; empty clears.
+        assert!(set(&mut cfg, "wm.exclude_exes", &SettingValue::Text("Game.exe; app.exe, game.exe".into())));
+        assert_eq!(cfg.wm.exclude_exes, ["game.exe", "app.exe"]);
+        assert!(set(&mut cfg, "wm.exclude_exes", &SettingValue::Text(String::new())));
+        assert!(cfg.wm.exclude_exes.is_empty());
     }
 }

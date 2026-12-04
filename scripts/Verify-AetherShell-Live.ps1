@@ -1,6 +1,11 @@
 <#
 .SYNOPSIS
     Automated + guided Default-desktop verification gate script for AetherShell.
+.DESCRIPTION
+    The strict gates (Medium IL, no vendor GPU DLLs, memory / handle budgets, idle CPU) apply to
+    the main shell only: the `aether-shell` process that owns the `AetherShellBar` window. Other
+    `aether-shell` processes (Files / Photos / Video role subprocesses) are listed as a census
+    with warnings, never failures.
 .PARAMETER IdleCpu
     Also measure idle CPU: the TotalProcessorTime delta over -IdleSeconds must average
     <= 0.5% of one logical CPU. Leave the desktop untouched while it runs. With AETHER_DIAG=1 set
@@ -77,7 +82,61 @@ public static class AetherTokenIl {
 "@
 }
 
-$existing = Get-Process -Name 'aether-shell' -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not ('AetherShellMain' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class AetherShellMain {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    // PID of the process that owns the top bar window (the main shell); 0 when there is none.
+    public static int BarPid() {
+        IntPtr bar = FindWindowW("AetherShellBar", null);
+        if (bar == IntPtr.Zero) return 0;
+        uint pid;
+        GetWindowThreadProcessId(bar, out pid);
+        return (int)pid;
+    }
+}
+"@
+}
+
+function Get-MainShell {
+    $barPid = [AetherShellMain]::BarPid()
+    if ($barPid -eq 0) { return $null }
+    Get-Process -Id $barPid -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'aether-shell' }
+}
+
+# Every other aether-shell process is a role subprocess (or a stray): reported, never failed.
+function Write-ProcessCensus([int]$MainPid) {
+    $others = @(Get-Process -Name 'aether-shell' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $MainPid })
+    if ($others.Count -eq 0) {
+        Write-Host "[INFO] Census: no other aether-shell processes."
+        return
+    }
+    foreach ($o in $others) {
+        $notes = @()
+        try {
+            $o.Refresh()
+            $notes += ("{0:N1} MB private, {1} handles" -f ($o.PrivateMemorySize64 / 1MB), $o.HandleCount)
+            $rid = [AetherTokenIl]::GetIntegrityRid($o.Handle)
+            if ($rid -ne 0x2000) { $notes += ("IL 0x{0:X} (expected Medium)" -f $rid) }
+            $gpu = @($o.Modules | Where-Object { $_.ModuleName -match '^(amd|ati|nv|ig)' })
+            if ($gpu.Count -gt 0) { $notes += "GPU DLLs: $($gpu.ModuleName -join ', ')" }
+        } catch {
+            $notes += "not inspectable ($($_.Exception.Message))"
+        }
+        Write-Warning ("Census: aether-shell PID {0} is not the main shell: {1}" -f $o.Id, ($notes -join ' | '))
+    }
+}
+
+$existing = Get-MainShell
+$strays = @(Get-Process -Name 'aether-shell' -ErrorAction SilentlyContinue)
+if (-not $existing -and $strays.Count -gt 0) {
+    Write-Warning "aether-shell is running (PID $($strays.Id -join ', ')) but no process owns an AetherShellBar window."
+}
 if ($existing) {
     $canInspect = $true
     try {
@@ -95,8 +154,27 @@ if ($existing) {
 $proc = $existing
 $startedHere = $false
 if (-not $proc -and -not $SkipLaunch) {
-    $proc = Start-Process -FilePath $exePath -PassThru
+    $launched = Start-Process -FilePath $exePath -PassThru
     $startedHere = $true
+    # The main shell is whoever creates the bar (normally the process just started).
+    $deadline = (Get-Date).AddSeconds(15)
+    while (-not $proc -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+        $proc = Get-MainShell
+        $launched.Refresh()
+        if ($launched.HasExited -and -not $proc) {
+            throw "aether-shell exited before showing its bar (code $($launched.ExitCode))"
+        }
+    }
+    if (-not $proc) {
+        throw "aether-shell PID $($launched.Id) started but no AetherShellBar window appeared within 15 s"
+    }
+    if ($proc.Id -ne $launched.Id) {
+        Write-Warning "The bar belongs to PID $($proc.Id), not the launched PID $($launched.Id); verifying PID $($proc.Id)."
+    }
+}
+if ($proc) {
+    Write-Host "[INFO] Main shell: PID $($proc.Id) (owns AetherShellBar)"
 }
 
 if ($proc) {
@@ -131,6 +209,7 @@ if ($proc) {
         throw "HandleCount exceeded 850 budget: $maxHnd"
     }
     Write-Host "[PASS] Integrity=Medium (0x2000) | 0 amd*/ati*/nv*/ig* GPU driver DLLs | Peak Private WS: $maxPriv MB (<=220 target) | Peak Handles: $maxHnd (<=850)" -ForegroundColor Green
+    Write-ProcessCensus -MainPid $proc.Id
 
     if ($IdleCpu) {
         $cores = [Environment]::ProcessorCount
