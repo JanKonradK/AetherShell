@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 aether-types = { path = "../aether-types" }
 dirs = { workspace = true }
+parking_lot = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

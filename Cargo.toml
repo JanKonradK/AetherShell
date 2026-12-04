@@ -18,6 +18,9 @@ members = [
     "crates/aether-lens",
     "crates/aether-wm",
     "crates/aether-oleio",
+    "crates/aether-explorer",
+    "crates/aether-imaging",
+    "crates/aether-photos",
     "crates/aether-shell",
 ]
 

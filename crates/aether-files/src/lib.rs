@@ -2,8 +2,10 @@
 
 pub mod everything;
 pub mod launchers;
+pub mod listing;
 pub mod scanner;
 pub mod share;
+pub mod thumbs;
 mod util;
 
 pub use everything::{

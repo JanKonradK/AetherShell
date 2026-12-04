@@ -15,6 +15,7 @@ aether-ai = { path = "../aether-ai" }
 aether-audio = { path = "../aether-audio" }
 aether-config = { path = "../aether-config" }
 aether-connectivity = { path = "../aether-connectivity" }
+aether-explorer = { path = "../aether-explorer" }
 aether-files = { path = "../aether-files" }
 aether-games = { path = "../aether-games" }
 aether-launcher = { path = "../aether-launcher" }
@@ -22,6 +23,7 @@ aether-lens = { path = "../aether-lens" }
 aether-media = { path = "../aether-media" }
 aether-obs = { path = "../aether-obs" }
 aether-oleio = { path = "../aether-oleio" }
+aether-photos = { path = "../aether-photos" }
 aether-schedule = { path = "../aether-schedule" }
 aether-system = { path = "../aether-system" }
 aether-types = { path = "../aether-types" }

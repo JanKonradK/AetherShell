@@ -1035,7 +1035,10 @@ impl Shared {
                     loud: true,
                 });
             }
-            Ok(FlushStatus::Written) => diag::bump(Counter::ConfigFlushes),
+            Ok(FlushStatus::Written) => {
+                diag::bump(Counter::ConfigFlushes);
+                crate::app::broadcast_role_config_changed();
+            }
             _ => {}
         }
     }

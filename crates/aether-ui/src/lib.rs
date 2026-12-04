@@ -11,6 +11,7 @@ pub mod motion;
 pub mod overlay;
 pub mod pacer;
 pub mod present;
+pub mod role_host;
 pub mod scene;
 pub mod shadow;
 pub mod text_input;

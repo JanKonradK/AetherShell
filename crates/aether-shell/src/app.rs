@@ -1993,6 +1993,31 @@ pub fn launch_lens(arg: &str) {
     });
 }
 
+/// Top-level window classes of the app roles that reload config on [`aether_ui::role_host::config_changed_msg`].
+pub const ROLE_HOST_CLASSES: [&str; 3] = ["AetherFilesHost", "AetherPhotosHost", "AetherVideoHost"];
+
+/// Starts `aether-shell.exe <role flag> <extra_args...>` (paths stay separate OS arguments) and
+/// lets it take the foreground. Returns the child PID.
+// First callers (Win+E, Hub "Open folder", Lens "Edit") land in M2-W2.
+#[allow(dead_code)]
+pub fn launch_role(role: aether_types::AppRole, extra_args: &[std::ffi::OsString]) -> Result<u32, String> {
+    // SAFETY: plain call. A user action just reached us, so we may hand the foreground on.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let pid = sys::process::spawn_self_role(role, extra_args)?;
+    // SAFETY: plain call naming the process we just started.
+    unsafe {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+    Ok(pid)
+}
+
+/// After a successful config flush: role windows re-load `ConfigStore` and tokens.
+pub fn broadcast_role_config_changed() {
+    aether_ui::role_host::broadcast_config_changed(&ROLE_HOST_CLASSES);
+}
+
 /// Flips `config.replace_win_key`, updates hook state, and surfaces a 3s Dynamic Island toast.
 pub fn toggle_win_key() {
     edit_config(|c| c.replace_win_key = !c.replace_win_key);

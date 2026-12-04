@@ -66,11 +66,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether-explorer"
+version = "0.5.0"
+dependencies = [
+ "aether-config",
+ "aether-files",
+ "aether-oleio",
+ "aether-system",
+ "aether-types",
+ "aether-ui",
+ "parking_lot",
+ "walkdir",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "aether-files"
 version = "0.5.0"
 dependencies = [
  "aether-types",
  "dirs",
+ "parking_lot",
  "windows 0.61.3",
 ]
 
@@ -83,6 +100,17 @@ dependencies = [
  "serde",
  "serde_json",
  "windows 0.61.3",
+]
+
+[[package]]
+name = "aether-imaging"
+version = "0.5.0"
+dependencies = [
+ "aether-ui",
+ "image",
+ "parking_lot",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -148,6 +176,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aether-photos"
+version = "0.5.0"
+dependencies = [
+ "aether-config",
+ "aether-files",
+ "aether-imaging",
+ "aether-oleio",
+ "aether-system",
+ "aether-types",
+ "aether-ui",
+ "parking_lot",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "aether-schedule"
 version = "0.5.0"
 dependencies = [
@@ -167,6 +211,7 @@ dependencies = [
  "aether-audio",
  "aether-config",
  "aether-connectivity",
+ "aether-explorer",
  "aether-files",
  "aether-games",
  "aether-launcher",
@@ -174,6 +219,7 @@ dependencies = [
  "aether-media",
  "aether-obs",
  "aether-oleio",
+ "aether-photos",
  "aether-schedule",
  "aether-system",
  "aether-types",

@@ -105,6 +105,10 @@ fn main() {
             deelevate::DeElevateStatus::Continue { running_elevated } => running_elevated,
         }
     };
+    // App roles: medium IL (OLE drag and drop), never the single-instance shell mutex (T9).
+    if let Some(code) = roles::try_run_app_role(&args) {
+        std::process::exit(code);
+    }
 
     // SAFETY: process-wide setup before any window exists. The mutex handle intentionally lives
     // until process exit; retry briefly so a de-elevated child waits for its parent to exit.

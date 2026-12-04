@@ -18,6 +18,7 @@ pub mod metrics;
 pub mod notify_state;
 pub mod policy;
 pub mod power;
+pub mod process;
 pub mod productivity;
 pub mod recycle;
 mod reg;

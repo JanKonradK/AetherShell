@@ -1,0 +1,24 @@
+[package]
+name = "aether-imaging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aether-ui = { path = "../aether-ui" }
+image = { workspace = true }
+parking_lot = { workspace = true }
+windows-core = { workspace = true }
+# WIC only through `CoCreateInstance(CLSID_WICImagingFactory)`: never the Imaging D2D interop
+# feature and never a flat WIC function (both import `windowscodecs.dll`; PE gate + CI grep).
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+] }

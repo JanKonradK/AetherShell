@@ -4,6 +4,7 @@
 //! `--guard`, `--restore-windows` (alias `--restore-taskbar`), `--probe-tray` and
 //! `--reset-appearance` before mutex acquisition, and validates `--preset full-shell|companion`
 //! (forwarded to a running instance with `WM_COPYDATA`, else applied after startup).
+//! App roles (`--files`, `--photos`) go through [`try_run_app_role`] after de-elevation.
 
 use std::path::PathBuf;
 
@@ -150,6 +151,17 @@ pub fn try_run_role(args: &[String]) -> Option<i32> {
     }
 }
 
+/// App roles (`--files`, `--photos`), dispatched after de-elevation and before the single-instance
+/// mutex (T9): they run at medium IL for OLE drag and drop and never hold the shell mutex.
+/// `--video` is not mapped until M3.
+pub fn try_run_app_role(args: &[String]) -> Option<i32> {
+    match args.get(1).map(String::as_str)? {
+        "--files" => Some(aether_explorer::run_role(args)),
+        "--photos" => Some(aether_photos::run_role(args)),
+        _ => None,
+    }
+}
+
 fn attach_parent_console() {
     // SAFETY: best-effort console attachment when invoked from a terminal.
     unsafe {
@@ -277,6 +289,24 @@ mod tests {
         assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--guard"), s("0")]), Some(2));
         assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--preset"), s("gamer")]), Some(2));
         assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--preset")]), Some(2));
+    }
+
+    #[test]
+    fn app_roles_dispatch_only_on_the_first_argument() {
+        let args = |v: &[&str]| v.iter().map(|x| s(x)).collect::<Vec<_>>();
+        assert_eq!(try_run_app_role(&args(&["exe"])), None);
+        assert_eq!(try_run_app_role(&args(&["exe", "--files"])), Some(2), "M2-W0 stub");
+        assert_eq!(try_run_app_role(&args(&["exe", "--photos", r"C: b.png"])), Some(2), "M2-W0 stub");
+        assert_eq!(try_run_app_role(&args(&["exe", "--video", "a.mp4"])), None, "M3");
+        assert_eq!(try_run_app_role(&args(&["exe", "--no-deelevate", "--files"])), None);
+        assert_eq!(try_run_app_role(&args(&["exe", "--lens"])), None);
+        // App roles are not auxiliary roles: the pre-mutex aux dispatcher leaves them alone.
+        assert_eq!(try_run_role(&args(&["exe", "--files"])), None);
+        assert_eq!(try_run_role(&args(&["exe", "--photos"])), None);
+        for role in aether_types::AppRole::ALL {
+            let mapped = try_run_app_role(&args(&["exe", role.flag()])).is_some();
+            assert_eq!(mapped, role != aether_types::AppRole::Video, "{role:?}");
+        }
     }
 
     #[test]
