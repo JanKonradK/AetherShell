@@ -147,6 +147,16 @@ pub enum Cmd {
         c1: u32,
         vertical: bool,
     },
+    /// v6.0: 4-stop rotated linear-gradient rounded-rect / squircle perimeter stroke (used by the
+    /// Apple-Intelligence / Circle-to-Search luminous aura with zero circles and zero allocations).
+    GradStrokeRect {
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        angle_deg: f32,
+        stops: [(f32, u32); 4],
+        live: bool,
+    },
     Line {
         a: (f32, f32),
         b: (f32, f32),
@@ -237,6 +247,11 @@ pub fn fade(cmds: &mut Vec<Cmd>, t: f32) {
                 a(c0);
                 a(c1);
             }
+            Cmd::GradStrokeRect { stops, .. } => {
+                for (_, col) in stops.iter_mut() {
+                    a(col);
+                }
+            }
             Cmd::Spark { color, fill, .. } => {
                 a(color);
                 a(fill);
@@ -256,6 +271,7 @@ impl Cmd {
             | Cmd::FillRectLive { rect, radius, .. }
             | Cmd::StrokeRectLive { rect, radius, .. }
             | Cmd::GradRectLive { rect, radius, .. }
+            | Cmd::GradStrokeRect { rect, radius, .. }
             | Cmd::BitmapRounded { rect, radius, .. } => Some((*rect, *radius)),
             _ => None,
         }
@@ -269,6 +285,7 @@ impl Cmd {
             | Cmd::FillRectLive { rect, .. }
             | Cmd::StrokeRectLive { rect, .. }
             | Cmd::GradRectLive { rect, .. }
+            | Cmd::GradStrokeRect { rect, .. }
             | Cmd::Text { rect, .. }
             | Cmd::Bitmap { rect, .. }
             | Cmd::BitmapRounded { rect, .. }
@@ -459,6 +476,30 @@ impl<A> Canvas<A> {
             color,
             fill,
             base_y,
+        });
+    }
+
+    /// Draws a 4-stop rotated linear-gradient rounded-rect / squircle stroke (clamped radius,
+    /// zero circles).
+    pub fn grad_stroke(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        angle_deg: f32,
+        stops: [(f32, u32); 4],
+        live: bool,
+    ) {
+        if width <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        self.push(Cmd::GradStrokeRect {
+            rect,
+            radius: rect.clamped_radius(radius),
+            width,
+            angle_deg,
+            stops,
+            live,
         });
     }
 

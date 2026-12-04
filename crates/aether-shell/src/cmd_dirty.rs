@@ -47,6 +47,7 @@ fn base_key(cmd: &Cmd) -> u64 {
         | Cmd::FillRectLive { rect, .. }
         | Cmd::StrokeRectLive { rect, .. }
         | Cmd::GradRectLive { rect, .. }
+        | Cmd::GradStrokeRect { rect, .. }
         | Cmd::Bitmap { rect, .. }
         | Cmd::BitmapRounded { rect, .. }
         | Cmd::PushClip(rect) => h_rect(&mut h, rect),
@@ -93,6 +94,16 @@ fn content(cmd: &Cmd, h: &mut DefaultHasher) {
             h.write_u32(*c0);
             h.write_u32(*c1);
             vertical.hash(h);
+        }
+        Cmd::GradStrokeRect { radius, width, angle_deg, stops, live, .. } => {
+            h_f(h, *radius);
+            h_f(h, *width);
+            h_f(h, *angle_deg);
+            for (pos, col) in stops {
+                h_f(h, *pos);
+                h.write_u32(*col);
+            }
+            live.hash(h);
         }
         Cmd::Line { color, width, .. } => {
             h.write_u32(*color);
@@ -149,7 +160,9 @@ fn raw_bounds(cmd: &Cmd) -> Option<Rect> {
         | Cmd::Bitmap { rect, .. }
         | Cmd::BitmapRounded { rect, .. }
         | Cmd::BitmapLive { rect, .. } => Some(*rect),
-        Cmd::StrokeRect { rect, width, .. } | Cmd::StrokeRectLive { rect, width, .. } => {
+        Cmd::StrokeRect { rect, width, .. }
+        | Cmd::StrokeRectLive { rect, width, .. }
+        | Cmd::GradStrokeRect { rect, width, .. } => {
             let w = width.max(0.0);
             Some(Rect::new(rect.x - w, rect.y - w, rect.w + 2.0 * w, rect.h + 2.0 * w))
         }

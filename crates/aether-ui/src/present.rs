@@ -633,6 +633,7 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
                 | Cmd::FillRectLive { rect, .. }
                 | Cmd::StrokeRectLive { rect, .. }
                 | Cmd::GradRectLive { rect, .. }
+                | Cmd::GradStrokeRect { rect, .. }
                 | Cmd::Bitmap { rect, .. }
                 | Cmd::BitmapRounded { rect, .. }
                 | Cmd::BitmapLive { rect, .. } => hits_rect(rect),
@@ -670,6 +671,14 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
             Cmd::GradRectLive { rect, radius, c0, c1, vertical } => {
                 Cmd::GradRectLive { rect: mv(rect), radius: *radius, c0: *c0, c1: *c1, vertical: *vertical }
             }
+            Cmd::GradStrokeRect { rect, radius, width, angle_deg, stops, live } => Cmd::GradStrokeRect {
+                rect: mv(rect),
+                radius: *radius,
+                width: *width,
+                angle_deg: *angle_deg,
+                stops: *stops,
+                live: *live,
+            },
             Cmd::Line { a, b, color, width } => Cmd::Line { a: pt(*a), b: pt(*b), color: *color, width: *width },
             Cmd::Text { rect, text, role, color, align } => {
                 Cmd::Text { rect: mv(rect), text: text.clone(), role: *role, color: *color, align: *align }

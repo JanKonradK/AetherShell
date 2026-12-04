@@ -531,6 +531,13 @@ pub fn render_cmds(
                         fill_local(gfx, rt, rect, *radius, smoothing, &gb.into());
                     }
                 }
+                Cmd::GradStrokeRect { rect, radius, width, stops, live, .. } if *width > 0.0 => {
+                    // W1A renders the full 4-stop rotated gradient; keep W0.1 compilable cleanly.
+                    brush.SetColor(&color(stops[0].1));
+                    let sm = if *live { 0.0 } else { smoothing };
+                    stroke_shape(gfx, rt, rect, *radius, sm, *width, &brush);
+                }
+                Cmd::GradStrokeRect { .. } => {}
                 Cmd::Line { a, b, color: col, width } => {
                     brush.SetColor(&color(*col));
                     rt.DrawLine(vec2(*a), vec2(*b), &brush, *width, None);
