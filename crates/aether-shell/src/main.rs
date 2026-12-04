@@ -49,9 +49,6 @@ mod window_move;
 mod worker;
 
 use aether_system as sys;
-// v6.0-M1-W0: linked now so every gate (PE imports, census) covers them; wired by M1-W2.
-use aether_oleio as _;
-use aether_wm as _;
 use aether_types::HubTab;
 use windows::core::w;
 use windows::Win32::Foundation::{
@@ -219,6 +216,7 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
         let _ = ChangeWindowMessageFilterEx(bar, WM_COPYDATA, MSGFLT_ALLOW, None);
     }
     shared.set_bar(bar);
+    shell_guard::set_notify(bar);
     // Session lock / display-off pause the frame pacer from the very first frame.
     frame::install(bar);
     frame::on_pause_change(app::on_bar_pause);
@@ -235,6 +233,9 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     app::sync_hot_corners();
     app::sync_dock();
     app::sync_taskbar();
+    // v6.0: hard lock / frozen hosts (only under Replace + Win key) and the window styler.
+    app::sync_shell_guard();
+    app::sync_wm();
     if let Some(ref bad) = unparseable {
         app::warn_config_unparseable(bad);
     }
@@ -353,7 +354,6 @@ fn on_timer(hwnd: HWND, id: usize) {
         app::TIMER_LAYOUT => app::refresh_layout(),
         app::TIMER_REPOSITION => app::reposition_bar(),
         app::TIMER_TOAST => app::tick_replay_toast(),
-        app::TIMER_TASKBAR_CONFIRM => app::expire_taskbar_confirm(),
         app::TIMER_REC_PULSE => app::rec_pulse_tick(),
         app::TIMER_BAR_TIP => app::sync_bar_tip(),
         app::TIMER_CARD => app::tick_capture_card(),
@@ -675,7 +675,23 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 let _ = DestroyWindow(hwnd);
                 return LRESULT(0);
             }
+            // A frozen host must never block shutdown ("This app is preventing shutdown"): resume
+            // before Windows asks every window, not only once the session really ends.
+            WM_QUERYENDSESSION => {
+                shell_guard::resume_now();
+                return LRESULT(1);
+            }
+            WM_APP_GUARD_EVENT => {
+                if let Some((text, ok)) = shell_guard::event_text(wp.0) {
+                    app::set_bar_toast(text.into(), ok);
+                }
+                if wp.0 == shell_guard::EVENT_WATCHDOG {
+                    settings_window::refresh_config();
+                }
+            }
             WM_ENDSESSION if wp.0 != 0 => {
+                shell_guard::stop_and_resume();
+                app::stop_wm();
                 with_app(|a| {
                     a.taskbar.restore_on_exit();
                 });
@@ -699,6 +715,9 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 for h in extra {
                     let _ = DestroyWindow(h);
                 }
+                shell_guard::stop_and_resume();
+                app::stop_wm();
+                confirm_banner::hide();
                 with_app(|a| {
                     a.taskbar.restore_on_exit();
                     a.tray_menu.dismiss();
@@ -738,7 +757,15 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     a.tray.show(hwnd);
                 });
                 app::schedule_reposition();
-                taskbar_ctl::reassert();
+                // A mode that never applied (logon race: no tray yet) is applied now, not only
+                // re-asserted (which does nothing while the controller is still untouched).
+                let drifted = with_app(|a| a.taskbar.current_mode()).is_some_and(|m| m != app::config().desktop.taskbar_mode);
+                if drifted {
+                    app::sync_taskbar();
+                    app::sync_shell_guard();
+                } else {
+                    taskbar_ctl::reassert();
+                }
                 dock::on_display_change();
             }
             _ => {}

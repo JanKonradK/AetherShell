@@ -10,9 +10,15 @@ use std::hash::{Hash, Hasher};
 use aether_types::{DesignTokens, ThemePalette};
 use aether_ui::icons::CachedIcon;
 use aether_ui::scene::{Align, BitmapData, Canvas, Cmd, FontRole, Rect};
+use aether_ui::AuraFrame;
 
 use super::layout::{DockGeom, IND_R, LABEL_R, MARGIN};
 use super::state::TileKey;
+
+/// Extra room around a tile for its luminous aura (rim + softened bloom), in DIP.
+pub const AURA_PAD: f32 = 6.0;
+/// The Dock aura blooms at this share of a full surface bloom, so it stays inside [`AURA_PAD`].
+pub const AURA_BLOOM_SCALE: f32 = 0.3;
 
 /// Unseen badge: a rounded rect (never a circle).
 pub const BADGE_H: f32 = 16.0;
@@ -114,6 +120,8 @@ pub struct TileView {
     pub badge: u32,
     /// Keyboard selection fill.
     pub selected: bool,
+    /// Luminous aura on launch / activation (`intensity == 0` draws nothing).
+    pub aura: AuraFrame,
 }
 
 impl TileView {
@@ -127,13 +135,17 @@ impl TileView {
         self.art.sig(&mut h);
         (self.plate, self.badge, self.selected).hash(&mut h);
         self.indicator.map(|(w, c)| (((w * 64.0).round()) as i32, c)).hash(&mut h);
+        for v in [self.aura.intensity, self.aura.angle_deg, self.aura.bloom] {
+            ((v * 256.0).round() as i32).hash(&mut h);
+        }
         h.finish()
     }
 
     /// Everything this tile may paint this frame: its slot column from the screen edge to past
-    /// the lifted icon and badge.
+    /// the lifted icon, badge and aura.
     pub fn bounds(&self, g: &DockGeom) -> Rect {
-        g.place(0.0, self.main - 4.0, MARGIN + g.thick + self.lift.max(0.0) + 8.0, g.slot() + 8.0)
+        let pad = 4.0 + AURA_PAD;
+        g.place(0.0, self.main - pad, MARGIN + g.thick + self.lift.max(0.0) + 8.0 + AURA_PAD, g.slot() + 2.0 * pad)
     }
 }
 
@@ -219,6 +231,13 @@ fn draw_tile(c: &mut Canvas<TileKey>, tokens: &DesignTokens, g: &DockGeom, t: &T
         });
         // Text never scales: the monogram letter and the badge follow the moved rect at 1:1.
         let moved = transformed(ir, ir, scale, off);
+        if t.aura.intensity > 0.0 {
+            // Rim on the icon edge; the bloom is softened so it stays inside the tile bounds.
+            let aura = AuraFrame { bloom: t.aura.bloom * AURA_BLOOM_SCALE, ..t.aura };
+            let rect = moved.inset(1.0, 1.0);
+            let r = (icon_r * scale).min(0.4 * rect.w.min(rect.h));
+            aether_ui::widgets::draw_luminous_aura(c, rect, r, aura, t.aura.bloom > 0.0);
+        }
         if let TileArt::Monogram { initial, color } = &t.art {
             c.text(moved, initial.to_string(), FontRole::Title, *color, Align::Center);
         }
@@ -366,6 +385,8 @@ mod tests {
                 indicator: (i == 1 || i == 2).then_some((IND_ACTIVE, 5)),
                 badge: if i == 4 { 3 } else { 0 },
                 selected: i == 0,
+                // The lifted, magnified tile is mid-bloom (worst case for its bounds).
+                aura: if i == 1 { AuraFrame { intensity: 1.0, angle_deg: 40.0, bloom: 1.0 } } else { AuraFrame::default() },
             })
             .collect();
         let label = LabelView { rect: g.label_rect(g.tiles[1].1 + g.slot() * 0.5, 120.0), text: "Terminal".into(), alpha: 1.0 };
@@ -383,7 +404,7 @@ mod tests {
             for cmd in &c.cmds {
                 let (rect, radius) = match cmd {
                     Cmd::FillRect { rect, radius, .. } | Cmd::StrokeRect { rect, radius, .. } | Cmd::GradRect { rect, radius, .. } => (*rect, *radius),
-                    Cmd::BitmapRounded { rect, radius, .. } => (*rect, *radius),
+                    Cmd::BitmapRounded { rect, radius, .. } | Cmd::GradStrokeRect { rect, radius, .. } => (*rect, *radius),
                     _ => continue,
                 };
                 rects += 1;
@@ -432,6 +453,48 @@ mod tests {
     }
 
     #[test]
+    fn a_blooming_aura_stays_inside_its_tile_bounds() {
+        for pos in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
+            let (g, c) = scene(pos);
+            let main = g.tiles[1].1;
+            let view = TileView {
+                key: g.tiles[1].0.key,
+                main,
+                rest: main,
+                lift: LIFT,
+                scale: 1.0,
+                magnify: MAG_PEAK,
+                alpha: 1.0,
+                art: TileArt::Placeholder,
+                plate: false,
+                indicator: None,
+                badge: 0,
+                selected: false,
+                aura: AuraFrame { intensity: 1.0, angle_deg: 0.0, bloom: 1.0 },
+            };
+            let b = view.bounds(&g);
+            let strokes: Vec<(Rect, f32)> = c
+                .cmds
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    Cmd::GradStrokeRect { rect, width, .. } => Some((*rect, *width)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(strokes.len(), 3, "{pos:?}: bloom, glow and rim");
+            for (r, w) in strokes {
+                let outer = r.inset(-w * 0.5, -w * 0.5);
+                assert!(outer.x >= b.x - 0.5 && outer.y >= b.y - 0.5, "{pos:?}: {outer:?} outside {b:?}");
+                assert!(outer.right() <= b.right() + 0.5 && outer.bottom() <= b.bottom() + 0.5, "{pos:?}: {outer:?} outside {b:?}");
+            }
+            // At rest (no bloom) the rim is static (squircle path, not live).
+            let rest = TileView { aura: AuraFrame { intensity: 0.35, angle_deg: 0.0, bloom: 0.0 }, ..view.clone() };
+            assert_ne!(rest.sig(), view.sig());
+            assert_eq!(TileView { aura: AuraFrame::default(), ..view.clone() }.sig(), TileView { aura: AuraFrame::default(), ..view }.sig());
+        }
+    }
+
+    #[test]
     fn signatures_track_visual_changes() {
         let (g, _) = scene(DockPosition::Left);
         let base = TileView {
@@ -447,6 +510,7 @@ mod tests {
             indicator: None,
             badge: 0,
             selected: false,
+            aura: AuraFrame::default(),
         };
         let lifted = TileView { lift: 2.0, ..base.clone() };
         assert_ne!(base.sig(), lifted.sig());
@@ -496,6 +560,7 @@ mod tests {
                         indicator: Some((IND_ACTIVE, 5)),
                         badge: 0,
                         selected: false,
+                        aura: AuraFrame::default(),
                     })
                     .collect();
                 let tokens = DesignTokens::from_config(&aether_types::Config::default());

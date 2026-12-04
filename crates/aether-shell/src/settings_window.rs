@@ -674,6 +674,7 @@ fn apply(e: Effects) {
     }
     if e.taskbar {
         app::sync_taskbar_with_confirm(true);
+        sync_guard_timer();
     }
     if e.icons {
         if let Err(err) = desktop_preset::sync_desktop_icons() {
@@ -1212,7 +1213,7 @@ mod seam_tests {
     }
 }
 
-/// Applies a preset through `desktop_preset` (verified, crash-safe); a real OS change opens the 10 s
+/// Applies a preset through `desktop_preset` (verified, crash-safe); a real OS change opens the 30 s
 /// Keep/Revert bar.
 fn apply_preset(id: PresetId) {
     let result = desktop_preset::apply(id);

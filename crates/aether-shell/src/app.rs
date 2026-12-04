@@ -55,7 +55,7 @@ pub const TIMER_LAYOUT: usize = 2;
 pub const TIMER_REPOSITION: usize = 3;
 pub const TIMER_HOT_CORNERS: usize = 4;
 pub const TIMER_TOAST: usize = 5;
-pub const TIMER_TASKBAR_CONFIRM: usize = 6;
+// 6 was `TIMER_TASKBAR_CONFIRM` (v5.x); the single Keep/Revert session lives in `confirm` (v6.0).
 /// One-shot step of the recording square's breathing alpha; armed only while it is visible.
 pub const TIMER_REC_PULSE: usize = 7;
 /// Delay before the bar tooltip shows.
@@ -1588,18 +1588,110 @@ pub fn on_chord(wp: usize) {
     }
 }
 
-/// v6.0: starts, updates or stops the window styler (`aether_wm`) to match `config.wm`.
-/// M1-W0 stub; W2A implements it.
-pub(crate) fn sync_wm() {}
+thread_local! {
+    /// The running window styler / tiler (`aether_wm`), UI thread only.
+    static WM: std::cell::RefCell<Option<aether_wm::WmHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Game focus mirrored for the wm thread (non-zero pauses it).
+fn wm_game() -> &'static std::sync::Arc<std::sync::atomic::AtomicU8> {
+    static GAME: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicU8>> = std::sync::OnceLock::new();
+    GAME.get_or_init(|| std::sync::Arc::new(std::sync::atomic::AtomicU8::new(shared().game_focus())))
+}
+
+/// Styler colours from the active palette tokens (`COLORREF`).
+fn wm_colors(cfg: &Config) -> aether_wm::WmColors {
+    let pal = cfg.theme.palette();
+    let cr = |rgba: u32| aether_ui::dwm::colorref(rgba).0;
+    aether_wm::WmColors { accent: cr(pal.accent), border: cr(pal.border), caption: cr(pal.panel_bg), text: cr(pal.text) }
+}
+
+/// Whether the wm thread is wanted: the styler or the tiling chords are on.
+pub(crate) fn wm_wanted(cfg: &Config) -> bool {
+    cfg.wm.enabled || cfg.wm.tiling_chords
+}
+
+/// v6.0: starts, updates or stops the window styler (`aether_wm`) to match `config.wm`. Stopping
+/// restores every window it touched.
+pub(crate) fn sync_wm() {
+    let cfg = config();
+    let want = wm_wanted(&cfg);
+    let colors = wm_colors(&cfg);
+    WM.with(|w| {
+        let mut w = w.borrow_mut();
+        match (want, w.as_ref()) {
+            (true, Some(h)) => h.update(&cfg.wm, colors),
+            (true, None) => *w = Some(aether_wm::start(&cfg.wm, colors, wm_game().clone())),
+            (false, Some(_)) => {
+                if let Some(h) = w.take() {
+                    h.stop_and_restore();
+                }
+            }
+            (false, None) => {}
+        }
+    });
+    // Win+Alt chords route only while `wm.tiling_chords` is on.
+    sync_win_key();
+}
+
+/// Exit / end session: stops the styler and restores every window.
+pub(crate) fn stop_wm() {
+    if let Some(h) = WM.with(|w| w.borrow_mut().take()) {
+        h.stop_and_restore();
+    }
+}
 
 /// v6.0: brings the shell guard (hard lock, frozen hosts) in line with the live config.
 pub(crate) fn sync_shell_guard() {
     crate::shell_guard::sync(&config());
 }
 
-/// v6.0: a Win+Alt tiling chord (`wm.tiling_chords`). M1-W0 stub; W2A forwards it to `aether_wm`.
+/// v6.0: a Win+Alt tiling chord (`wm.tiling_chords`): tiled on the wm thread, never here.
 pub(crate) fn wm_tile(cmd: aether_types::TileCmd) {
-    let _ = cmd;
+    if !config().wm.tiling_chords {
+        return;
+    }
+    if WM.with(|w| w.borrow().is_none()) {
+        sync_wm();
+    }
+    WM.with(|w| {
+        if let Some(h) = w.borrow().as_ref() {
+            h.tile(cmd);
+        }
+    });
+}
+
+/// Whether `raw` belongs to a configured or detected game (the Window Picker never offers the
+/// experimental styler actions for it). `false` without a running worker (tests).
+pub(crate) fn is_game_window(raw: isize) -> bool {
+    let Some(s) = worker::current() else { return false };
+    let mut pid = 0u32;
+    // SAFETY: stateless window query.
+    unsafe {
+        GetWindowThreadProcessId(HWND(raw as *mut _), Some(&mut pid));
+    }
+    if pid == 0 {
+        return false;
+    }
+    let census = s.census.lock().clone();
+    let Some(name) = census.name_of(pid) else { return false };
+    let active = s.game.lock().active_game.clone();
+    let games = s.config.lock().game_executables.clone();
+    is_game_exe(name, &games, active.as_deref())
+}
+
+/// v6.0 Window Picker: a per-window action (`hwnd` raw, never a game window).
+pub(crate) fn wm_window_action(hwnd: isize, action: aether_wm::WinAction) {
+    let started = WM.with(|w| w.borrow().is_some());
+    if !started {
+        let cfg = config();
+        WM.with(|w| *w.borrow_mut() = Some(aether_wm::start(&cfg.wm, wm_colors(&cfg), wm_game().clone())));
+    }
+    WM.with(|w| {
+        if let Some(h) = w.borrow().as_ref() {
+            h.window_action(hwnd, action);
+        }
+    });
 }
 
 // ---- Shared actions ------------------------------------------------------------------------
@@ -1999,57 +2091,41 @@ pub fn sync_taskbar() {
     sync_taskbar_with_confirm(false);
 }
 
+/// Applies `config.desktop.taskbar_mode`. With `arm_confirm` (Settings ▸ Desktop) a real change
+/// away from `Untouched` opens the single 30 s Keep/Revert session (`confirm`, banner + tray row).
 pub fn sync_taskbar_with_confirm(arm_confirm: bool) {
-    let target = config().desktop.taskbar_mode;
-    let bar = windows().bar;
+    let cfg = config();
+    let target = cfg.desktop.taskbar_mode;
     let result = with_app(|a| {
         let prev = a.taskbar.current_mode();
         if prev == target {
             return Ok(None);
         }
         a.taskbar.apply_mode(target)?;
-        if target == aether_types::TaskbarMode::Untouched || !arm_confirm {
-            a.taskbar.confirm_guard.confirm();
-            Ok(Some(false))
-        } else {
-            a.taskbar.confirm_guard.arm(prev, Instant::now());
-            Ok(Some(true))
-        }
+        Ok(Some(prev))
     });
     match result {
-        Some(Ok(Some(true))) => {
-            let secs = crate::taskbar_ctl::CONFIRM_SECS;
-            // SAFETY: own bar window; one-shot confirmation deadline.
-            unsafe {
-                SetTimer(Some(bar), TIMER_TASKBAR_CONFIRM, (secs * 1000) as u32, None);
+        Some(Ok(Some(prev))) => {
+            // Lock and freeze follow the mode that is really enforced now.
+            sync_shell_guard();
+            if arm_confirm && target != aether_types::TaskbarMode::Untouched {
+                crate::confirm::arm_taskbar(prev, &cfg);
+                set_bar_toast("Taskbar changed \u{2014} Keep or Revert within 30 s".into(), true);
+            } else if crate::confirm::session().is_some_and(|s| s.kind == crate::confirm::Kind::Taskbar) {
+                // Back to untouched (or a non-interactive sync): nothing left to confirm.
+                crate::confirm::keep();
             }
-            set_bar_toast(format!("Taskbar updated — Keep changes in Settings within {secs} s"), true);
         }
-        Some(Ok(Some(false))) => {
-            stop_timer(bar, TIMER_TASKBAR_CONFIRM);
-        }
-        Some(Err(e)) => {
-            stop_timer(bar, TIMER_TASKBAR_CONFIRM);
-            set_bar_toast(e, false);
-        }
+        Some(Err(e)) => set_bar_toast(e, false),
         _ => {}
     }
 }
 
+/// Appearance-guard Keep in Settings also keeps a pending taskbar-only change (a preset session
+/// is the banner's decision).
 pub fn confirm_taskbar_change() {
-    with_app(|a| {
-        a.taskbar.confirm_guard.confirm();
-    });
-    stop_timer(windows().bar, TIMER_TASKBAR_CONFIRM);
-}
-
-pub fn expire_taskbar_confirm() {
-    let revert_to = with_app(|a| a.taskbar.confirm_guard.revert_if_expired(Instant::now())).flatten();
-    if let Some(prev) = revert_to {
-        edit_config(|c| c.desktop.taskbar_mode = prev);
-        sync_taskbar_with_confirm(false);
-        crate::settings_window::refresh_config();
-        set_bar_toast("Taskbar change reverted".into(), true);
+    if crate::confirm::session().is_some_and(|s| s.kind == crate::confirm::Kind::Taskbar) {
+        crate::confirm::keep();
     }
 }
 
@@ -2460,6 +2536,7 @@ pub fn refresh_game_focus(fg: HWND) {
     GAME_MONITOR.set(mon);
     if prev != focus {
         shared().set_game_focus(focus);
+        wm_game().store(focus, std::sync::atomic::Ordering::Release);
     }
     refresh_live_slot(fg);
     update_suspension();

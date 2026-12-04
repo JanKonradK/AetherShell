@@ -14,28 +14,15 @@
 //!
 //! Call only on the UI thread while `APP` is not borrowed (every step syncs through `app::`).
 
-use std::cell::RefCell;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use aether_types::{MonitorTarget, OsChange, PresetId, PresetPlan, TaskbarMode};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use crate::app;
+use crate::confirm;
 
-/// Keep/Revert window after a preset is applied (single v6.0 window, shared with the taskbar).
-pub const CONFIRM_SECS: u64 = aether_types::CONFIRM_SECS;
-
-/// An applied preset waiting for Keep.
-struct Pending {
-    plan: PresetPlan,
-    deadline: Instant,
-    timer: usize,
-}
-
-thread_local! {
-    static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
-}
+/// Keep/Revert window after a preset is applied (single v6.0 window owned by [`crate::confirm`]).
+pub const CONFIRM_SECS: u64 = confirm::CONFIRM_SECS;
 
 /// Startup: rolls back an interrupted (or never confirmed) preset apply. Runs before any OS
 /// surface is synced, so the first sync already uses `before`.
@@ -127,8 +114,8 @@ fn check_probe(plan: &PresetPlan, probe: OsProbe) -> Result<(), String> {
 /// Applies `id`: verified step-by-step apply with full rollback, then a [`CONFIRM_SECS`] Keep/Revert window
 /// ([`keep`] / [`revert`]); unconfirmed presets revert on their own.
 pub fn apply(id: PresetId) -> Result<(), String> {
-    if PENDING.with(|p| p.borrow().is_some()) {
-        revert();
+    if confirm::is_pending() {
+        confirm::revert();
     }
     let plan = plan(id);
     if plan.is_noop() {
@@ -142,7 +129,7 @@ pub fn apply(id: PresetId) -> Result<(), String> {
             return Err(format!("Preset not applied: {e}"));
         }
     }
-    arm_confirm(plan);
+    confirm::arm(plan);
     Ok(())
 }
 
@@ -165,7 +152,7 @@ fn apply_change(change: OsChange) -> Result<(), String> {
             verify_hook(on)?;
         }
         OsChange::HideDesktopIcons(_) => sync_desktop_icons()?,
-        // One bar per monitor (W2A `reconcile_bars`) or back on `restore_monitor`.
+        // One bar per monitor or back on `restore_monitor`.
         OsChange::BarAllMonitors(_) => app::reposition_bar(),
         // v6.0: the shell guard enforces lock/freeze only while the taskbar is replaced.
         OsChange::HardLock(_) | OsChange::FreezeStart(_) | OsChange::FreezeSearch(_) | OsChange::FreezeWidgets(_) => {
@@ -237,11 +224,12 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
     }
 }
 
-/// Restores `before` everywhere (shell guard first so frozen hosts resume before the taskbar
-/// returns, then taskbar, bar, icons, hooks, styler) and clears the plan. `apply_to` also restores
-/// `restore_monitor` (T4).
-fn rollback(plan: &PresetPlan) {
+/// Restores `before` everywhere (frozen hosts resumed and the hard lock released first, then the
+/// shell guard re-synced, taskbar, bar, icons, hooks, styler) and clears the plan. `apply_to` also
+/// restores `restore_monitor` (T4).
+pub(crate) fn rollback(plan: &PresetPlan) {
     app::edit_config(|c| plan.before.apply_to(c));
+    crate::shell_guard::resume_now();
     app::sync_shell_guard();
     app::sync_taskbar();
     app::reposition_bar();
@@ -255,66 +243,32 @@ fn rollback(plan: &PresetPlan) {
     let _ = aether_config::clear_pending();
 }
 
-fn arm_confirm(plan: PresetPlan) {
-    // SAFETY: thread timer owned by the UI thread; killed on keep/revert.
-    let timer = unsafe { SetTimer(None, 0, (CONFIRM_SECS * 1000) as u32, Some(on_confirm_timer)) };
-    PENDING.with(|p| {
-        *p.borrow_mut() = Some(Pending { plan, deadline: Instant::now() + Duration::from_secs(CONFIRM_SECS), timer });
-    });
-}
-
-unsafe extern "system" fn on_confirm_timer(_: HWND, _: u32, id: usize, _: u32) {
-    let _ = KillTimer(None, id);
-    if revert_if_expired(Instant::now()) {
-        app::set_bar_toast("Desktop preset reverted".into(), true);
-    }
-}
-
-fn take_pending() -> Option<Pending> {
-    let p = PENDING.with(|p| p.borrow_mut().take())?;
-    if p.timer != 0 {
-        // SAFETY: id came from SetTimer on this thread.
-        unsafe {
-            let _ = KillTimer(None, p.timer);
-        }
-    }
-    Some(p)
-}
-
-/// "Keep changes": the preset becomes permanent and the plan is cleared.
+/// "Keep changes": the pending change becomes permanent and the plan is cleared.
 pub fn keep() -> bool {
-    let kept = take_pending().is_some();
-    if kept {
-        let _ = aether_config::clear_pending();
-    }
-    kept
+    confirm::keep()
 }
 
-/// "Revert": restores the state before the last preset.
+/// "Revert": restores the state before the pending change.
+#[cfg(test)]
 pub fn revert() -> bool {
-    match take_pending() {
-        Some(p) => {
-            rollback(&p.plan);
-            true
-        }
-        None => false,
-    }
+    confirm::revert()
 }
 
 /// Reverts once the Keep window has passed.
+#[cfg(test)]
 pub fn revert_if_expired(now: Instant) -> bool {
-    let expired = PENDING.with(|p| p.borrow().as_ref().is_some_and(|p| now >= p.deadline));
-    expired && revert()
+    confirm::revert_if_expired(now)
 }
 
 /// Seconds left to confirm, `None` when nothing is pending.
 pub fn remaining_secs(now: Instant) -> Option<u64> {
-    PENDING.with(|p| p.borrow().as_ref().map(|p| p.deadline.saturating_duration_since(now).as_secs_f32().ceil() as u64))
+    confirm::remaining_secs(now)
 }
 
 /// The preset waiting for Keep, if any.
+#[cfg(test)]
 pub fn pending_preset() -> Option<PresetId> {
-    PENDING.with(|p| p.borrow().as_ref().map(|p| p.plan.preset))
+    confirm::pending_preset()
 }
 
 #[cfg(test)]
@@ -489,8 +443,9 @@ mod tests {
 
     #[test]
     fn nothing_pending_by_default() {
+        use std::time::Duration;
         assert!(!revert_if_expired(Instant::now() + Duration::from_secs(60)));
         assert!(remaining_secs(Instant::now()).is_none() && pending_preset().is_none());
-        assert!(!keep());
+        assert!(!keep() && !revert());
     }
 }

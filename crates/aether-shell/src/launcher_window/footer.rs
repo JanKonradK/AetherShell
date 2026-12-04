@@ -164,8 +164,14 @@ pub(super) fn windows_menu() -> MenuModel {
     m.separator();
     let all = LauncherAction::OpenSystemSetting(ALL_SETTINGS.into());
     m.push("All settings", Some("Win+I"), "\u{E713}", false, MenuCmd::Run { title: "Settings".into(), action: all });
+    m.separator();
+    // Escape hatch: Windows Start for one visit, even while Full Shell freezes it.
+    m.push(WINDOWS_START_LABEL, None, "\u{E782}", false, MenuCmd::WindowsStart);
     m
 }
+
+/// Escape-hatch row at the end of `Windows ▾`.
+pub const WINDOWS_START_LABEL: &str = "Windows Start\u{2026}";
 
 /// `Power ⏻`: Lock, Sleep / Hibernate when supported, Sign out…, then Restart… and Shut down….
 pub(super) fn power_menu(caps: PowerCaps) -> MenuModel {
@@ -228,8 +234,10 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(labels, ["Display", "Sound", "Network", "Bluetooth", "Mouse", "Apps", "Windows Update", "All settings"]);
-        assert!(m.cmds.iter().all(|c| matches!(c, MenuCmd::Run { action: LauncherAction::OpenSystemSetting(u), .. } if u.starts_with("ms-settings:"))));
+        assert_eq!(labels, ["Display", "Sound", "Network", "Bluetooth", "Mouse", "Apps", "Windows Update", "All settings", WINDOWS_START_LABEL]);
+        let (hatch, pages) = m.cmds.split_last().unwrap();
+        assert!(matches!(hatch, MenuCmd::WindowsStart));
+        assert!(pages.iter().all(|c| matches!(c, MenuCmd::Run { action: LauncherAction::OpenSystemSetting(u), .. } if u.starts_with("ms-settings:"))));
     }
 
     #[test]

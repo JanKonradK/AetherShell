@@ -37,12 +37,7 @@ pub enum DropAction {
 
 /// Takes ownership of a `WM_APP_DOCK_DROP` payload so it is always freed exactly once.
 pub(super) fn take_payload(lp: LPARAM) -> Option<DropPayload> {
-    if lp.0 == 0 {
-        return None;
-    }
-    // SAFETY: `ole_drop` posts `Box::into_raw(Box<DropPayload>)` and gives up ownership; each
-    // message is delivered exactly once.
-    Some(*unsafe { Box::from_raw(lp.0 as *mut DropPayload) })
+    crate::ole_drop::take_payload(lp)
 }
 
 /// Drop zones (screen px) for the Dock canvas at `origin`. `takes_files(key)`: the app tile can

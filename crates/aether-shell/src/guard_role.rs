@@ -12,6 +12,10 @@
 //! v5.1: the journal also records Full Shell's hidden desktop icons (`desktop_icons_hidden`). The
 //! replay shows them again, and the last-resort fallback calls `desktop_icons::set_hidden(false)`
 //! when the owner's journal says they were hidden, so a crash never leaves an empty desktop.
+//!
+//! v6.0 restore order (guard EOF and `--restore-windows`): resume frozen shell hosts first (from
+//! the journal, then by name as a last resort), re-enable and show the trays, restore auto-hide
+//! and the desktop icons, then (`--restore-windows`) reset window-styler attributes.
 
 use std::io::Read;
 use std::os::windows::io::{FromRawHandle, RawHandle};
@@ -123,6 +127,10 @@ pub fn run_guard_role(args: &[String]) -> i32 {
     let journal = crate::taskbar_ctl::default_journal_path();
     let mut show = || {
         let icons = crate::taskbar_ctl::journal_hides_icons(&journal, owner_pid);
+        // The journal could not be replayed: never leave a host suspended.
+        if journal_may_freeze(&journal) {
+            crate::shell_guard::host_freeze::resume_all_by_name();
+        }
         last_resort(icons, &mut crate::taskbar_ctl::show_hidden_trays, &mut crate::taskbar_ctl::show_desktop_icons)
     };
     let mut ours = || {
@@ -156,6 +164,14 @@ fn restore_with_retry(
     1
 }
 
+/// Whether hosts might still be suspended: the journal lists frozen hosts or cannot be read.
+fn journal_may_freeze(path: &std::path::Path) -> bool {
+    match crate::taskbar_ctl::read_journal_at(path) {
+        Some(j) => !j.frozen.is_empty(),
+        None => path.exists(),
+    }
+}
+
 /// Shows the trays and, when the owner's journal hid them, the desktop icons. `true` when a tray exists.
 fn last_resort(icons_hidden: bool, show_trays: &mut dyn FnMut() -> bool, show_icons: &mut dyn FnMut() -> bool) -> bool {
     let trays = show_trays();
@@ -167,10 +183,18 @@ fn last_resort(icons_hidden: bool, show_trays: &mut dyn FnMut() -> bool, show_ic
 
 /// Explicit CLI emergency recovery (`--restore-taskbar`).
 pub fn restore_taskbar_role() -> i32 {
-    match crate::taskbar_ctl::restore_taskbar_emergency() {
+    // Hosts first: journaled ones (pid + create time verified) and, as the explicit emergency,
+    // every allowlisted host by name (a resume of a running host is a no-op).
+    if let Some(j) = crate::taskbar_ctl::read_journal_at(&crate::taskbar_ctl::default_journal_path()) {
+        crate::shell_guard::host_freeze::resume_journaled(&j.frozen);
+    }
+    crate::shell_guard::host_freeze::resume_all_by_name();
+    let code = match crate::taskbar_ctl::restore_taskbar_emergency() {
         Ok(()) => 0,
         Err(_) => 1,
-    }
+    };
+    aether_wm::restore_all_best_effort();
+    code
 }
 
 #[cfg(test)]

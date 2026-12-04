@@ -31,7 +31,7 @@ use aether_types::{
     LauncherCategory, LauncherItem, LauncherMode, PowerAction, SurfaceStyle, ThemePalette,
 };
 use aether_ui::icons::{CachedIcon, IconSource, IconStore};
-use aether_ui::motion::{FadeThrough, FlingTracker, SelectionPill, SmoothScroll, SurfaceReveal};
+use aether_ui::motion::{AuraBloom, AuraFrame, FadeThrough, FlingTracker, SelectionPill, SmoothScroll, SurfaceReveal};
 use aether_ui::overlay::menu::{ContextMenuHost, MenuEntry, MenuOutcome, MenuState};
 use aether_ui::pacer::{self, FrameToken, RateCap, WM_AETHER_FRAME};
 use aether_ui::present::{LayeredSurface, Presented};
@@ -327,6 +327,10 @@ pub struct Launcher {
     body_cache: BodyCache,
     /// Bumped whenever `home` or `catalog` is replaced.
     inputs_gen: u64,
+    /// Luminous boot sweep around the window on open / mode switch (off at rest).
+    aura: AuraBloom,
+    /// Search field aura: boot sweep, then a soft pulse per edit (dirty rect only).
+    search_aura: AuraBloom,
 }
 
 /// Body inputs derived from the config, the blank-query results and the app catalog. Paints reuse
@@ -389,11 +393,30 @@ impl Launcher {
         self.fade.set_animate(on);
         self.seg_pill.set_animate(on);
         self.tile_fx.set_animate(on);
+        self.aura.set_animate(on);
+        self.search_aura.set_animate(on);
     }
 
-    /// Steps every body spring; `true` while one moves.
+    /// Steps every body spring; `true` while one moves. An aura that was moving at the start of
+    /// the frame counts, so the frame landing on rest still paints.
     fn step_body(&mut self, dt: f32) -> bool {
-        [self.pill.step(dt), self.scroll.step(dt), self.fade.step(dt), self.seg_pill.step(dt), self.tile_fx.step(dt)].contains(&true)
+        let aura = self.aura.is_moving() | self.search_aura.is_moving();
+        self.aura.step(dt);
+        self.search_aura.step(dt);
+        [self.pill.step(dt), self.scroll.step(dt), self.fade.step(dt), self.seg_pill.step(dt), self.tile_fx.step(dt), aura]
+            .contains(&true)
+    }
+
+    /// Boot sweep around the frame and the search field (open / mode switch).
+    fn boot_aura(&mut self) {
+        self.aura.set_rest(0.0);
+        self.search_aura.set_rest(0.0);
+        self.aura.trigger();
+        self.search_aura.trigger();
+    }
+
+    fn aura_moving(&self) -> bool {
+        self.aura.is_moving() || self.search_aura.is_moving()
     }
 
     /// Takes over search results, grouped by section. A `patch` completes the current list (an
@@ -515,6 +538,24 @@ fn segment_rect(tab: AppsTab) -> Rect {
 }
 
 /// `radius` clamped to `0.4 * min(w, h)` of `r`.
+/// Search field outline the search aura follows (DIPs).
+pub(crate) const SEARCH_AURA_RECT: Rect = Rect::new(10.0, 8.0, WIDTH - 20.0, SEARCH_H - 16.0);
+
+/// Aura commands drawn over the composed frame: the window rim (boot sweep) and the search field
+/// (boot sweep, typing pulse). Nothing at rest, so an idle launcher draws none of it.
+fn aura_cmds(tokens: &DesignTokens, frame: AuraFrame, search: AuraFrame) -> Vec<UiCmd> {
+    if frame.intensity <= 0.0 && search.intensity <= 0.0 {
+        return Vec::new();
+    }
+    let mut c: aether_ui::scene::Canvas<()> = aether_ui::scene::Canvas::new(tokens.clone(), None);
+    let ui = |r: Rect| UiRect::new(r.x, r.y, r.w, r.h);
+    let s = SEARCH_AURA_RECT;
+    aether_ui::widgets::draw_luminous_aura(&mut c, ui(s), clamp_radius(tokens.pill_radius, s), search, search.bloom > 0.0);
+    let root = Rect::new(0.0, 0.0, WIDTH, HEIGHT).inset(1.5, 1.5);
+    aether_ui::widgets::draw_luminous_aura(&mut c, ui(root), clamp_radius(tokens.window_radius - 1.5, root), frame, frame.bloom > 0.0);
+    c.cmds
+}
+
 fn clamp_radius(radius: f32, r: Rect) -> f32 {
     radius.min(0.4 * r.w.min(r.h)).max(0.0)
 }
@@ -1429,6 +1470,10 @@ enum MenuCmd {
     LockPc,
     /// Forgets the dragged position and returns to the default spot.
     ResetPosition,
+    /// "Windows Start…" escape hatch: Windows Start for one visit.
+    WindowsStart,
+    /// Window Picker: a per-window action on the `aether-wm` thread.
+    Window(isize, aether_wm::WinAction),
 }
 
 /// Menu rows plus the command behind each [`ActionId`].
@@ -1545,7 +1590,26 @@ fn row_menu(item: &LauncherItem, cfg: &Config) -> MenuModel {
             m.run(label, shortcut, &item.title, action);
         }
     }
+    if let LauncherAction::FocusWindow(raw) = item.action {
+        m.separator();
+        for (label, glyph, a) in window_actions(app::is_game_window(raw)) {
+            m.push(label, None, glyph, false, MenuCmd::Window(raw, a));
+        }
+    }
     m.trim()
+}
+
+/// Window Picker per-window actions. The experimental ones (opacity, borderless) are never
+/// offered for a game window.
+pub(crate) fn window_actions(game: bool) -> Vec<(&'static str, &'static str, aether_wm::WinAction)> {
+    use aether_wm::WinAction as W;
+    let mut v = vec![("Keep on top", "\u{E718}", W::ToggleTopmost), ("Center", "\u{E799}", W::Center)];
+    if !game {
+        v.push(("Translucent (experimental)", "\u{E790}", W::Opacity(217)));
+        v.push(("Opaque", "\u{E790}", W::Opacity(255)));
+        v.push(("Toggle borderless (experimental)", "\u{E740}", W::ToggleBorderless));
+    }
+    v
 }
 
 /// Two-letter code whose native label is `label`.
@@ -1894,6 +1958,7 @@ fn show_mode(mode: LauncherMode, prefix: &str) {
         l.fling.reset();
         l.note_edit();
         l.reveal.show();
+        l.boot_aura();
         if animate {
             kick(l, hwnd);
         }
@@ -1940,13 +2005,22 @@ fn switch_mode(mode: LauncherMode) {
         l.scroll_x = 0.0;
         l.confirm = None;
         l.note_edit();
-        if l.fade.is_moving() {
+        l.boot_aura();
+        if l.fade.is_moving() || l.aura_moving() {
             kick(l, hwnd);
         }
     });
     run_search();
     paint();
     claim_focus(hwnd);
+}
+
+/// "Windows Start…": resumes a frozen Start, lets it past the Win-key bounce-back for 10 s and
+/// opens it with a tagged Ctrl+Esc. Start is frozen again once it loses the foreground.
+fn open_windows_start() {
+    crate::shell_guard::open_start_hatch();
+    crate::win_key::allow_windows_start(Duration::from_secs(10));
+    crate::win_key::send_tagged_ctrl_esc();
 }
 
 pub fn hide() {
@@ -2445,6 +2519,14 @@ fn run_menu_cmd(cmd: MenuCmd) {
             power_ui::run(PowerAction::Lock);
         }
         MenuCmd::ResetPosition => reset_position(),
+        MenuCmd::WindowsStart => {
+            leave();
+            open_windows_start();
+        }
+        MenuCmd::Window(raw, action) => {
+            leave();
+            app::wm_window_action(raw, action);
+        }
         MenuCmd::TrayExtra(x) => {
             leave();
             tray::run_extra(x);
@@ -2822,7 +2904,12 @@ pub fn paint() {
         let top = l.rest.1 + appbar::scale_px(l.reveal.offset(RISE_DIP), dpi);
         let rx = l.rest.0;
         let alpha = l.reveal.alpha();
-        let ui_cmds = compose_ui_cmds(&canvas.cmds, &icons);
+        let mut ui_cmds = compose_ui_cmds(&canvas.cmds, &icons);
+        ui_cmds.extend(aura_cmds(&tokens, l.aura.frame(), l.search_aura.frame()));
+        let moving = moving || l.aura_moving();
+        if moving {
+            kick(l, hwnd);
+        }
         // Only what changed since the last frame is rendered and committed (caret, pill, hover).
         let dirty = l.diff.diff(&ui_cmds, (WIDTH, HEIGHT), dpi as f32 / 96.0).as_present();
         let frame = aether_ui::present::Frame {
@@ -3105,6 +3192,11 @@ fn edit(f: impl FnOnce(&mut TextInput) -> bool) {
         let changed = f(&mut a.launcher.input);
         if changed {
             a.launcher.note_edit();
+            // Typing pulses the search field aura (its rect only).
+            a.launcher.search_aura.pulse();
+            if a.launcher.search_aura.is_moving() {
+                kick(&mut a.launcher, app::windows().launcher);
+            }
         }
         changed
     });
@@ -3794,6 +3886,9 @@ mod tests {
         pill: Option<Rect>,
         /// Pixel scroll of the list.
         scroll: Option<f32>,
+        /// Window rim and search field aura frames.
+        aura: AuraFrame,
+        search_aura: AuraFrame,
     }
 
     impl Fixture {
@@ -3889,7 +3984,9 @@ mod tests {
 
         /// The committed display list (icons spliced in), as `paint` presents it.
         fn ui_cmds(&self) -> Vec<UiCmd> {
-            compose_ui_cmds(&self.build().0.cmds, &self.icons)
+            let mut cmds = compose_ui_cmds(&self.build().0.cmds, &self.icons);
+            cmds.extend(aura_cmds(&DesignTokens::from_config(&self.cfg), self.aura, self.search_aura));
+            cmds
         }
     }
 
@@ -3978,6 +4075,59 @@ mod tests {
                 Presented::Full => panic!("blink {i} committed a full frame"),
             }
         }
+    }
+
+    #[test]
+    fn typing_pulse_redraws_only_the_search_band_and_auras_rest_at_zero() {
+        use aether_ui::dirty::Dirty;
+        let mut a = AuraBloom::default();
+        a.pulse();
+        let mut f = Fixture { query: "no", ..Default::default() };
+        let full_px = i64::from(appbar::scale_px(WIDTH, 96)) * i64::from(appbar::scale_px(HEIGHT, 96));
+        let mut diff = crate::cmd_dirty::CmdDirty::default();
+        diff.diff(&f.ui_cmds(), (WIDTH, HEIGHT), 1.0);
+        let mut steps = 0;
+        while a.step(1.0 / 60.0) {
+            f.search_aura = a.frame();
+            match diff.diff(&f.ui_cmds(), (WIDTH, HEIGHT), 1.0) {
+                Dirty::Rect(r) => {
+                    assert!(r.b <= (SEARCH_H + 14.0) as i32, "pulse {steps} leaves the search band: {r:?}");
+                    assert!(r.area() * 4 < full_px, "pulse {steps}: {r:?}");
+                }
+                Dirty::None => {}
+                Dirty::Full => panic!("pulse {steps} redrew the whole launcher"),
+            }
+            steps += 1;
+        }
+        assert!(steps > 10);
+        // Settled: no aura command at all, and the caret blink stays a dirty rect.
+        f.search_aura = a.frame();
+        assert_eq!(a.frame().intensity, 0.0);
+        assert!(aura_cmds(&DesignTokens::from_config(&f.cfg), AuraFrame::default(), a.frame()).is_empty());
+        diff.diff(&f.ui_cmds(), (WIDTH, HEIGHT), 1.0);
+        f.caret_off = true;
+        assert!(matches!(diff.diff(&f.ui_cmds(), (WIDTH, HEIGHT), 1.0), Dirty::Rect(_)));
+        // The boot sweep draws clamped rounded strokes only (zero circles).
+        let boot = aura_cmds(&DesignTokens::from_config(&f.cfg), AuraFrame { intensity: 1.0, angle_deg: 30.0, bloom: 1.0 }, AuraFrame { intensity: 1.0, angle_deg: 0.0, bloom: 0.5 });
+        assert_eq!(boot.len(), 6);
+        for c in &boot {
+            let UiCmd::GradStrokeRect { rect, radius, .. } = c else { panic!("unexpected {c:?}") };
+            assert!(*radius <= 0.4 * rect.w.min(rect.h) + 1e-3);
+        }
+    }
+
+    #[test]
+    fn window_picker_menu_offers_wm_actions_but_never_experimental_ones_for_games() {
+        use aether_wm::WinAction as W;
+        let all = window_actions(false);
+        assert!(all.iter().any(|(_, _, a)| *a == W::ToggleTopmost) && all.iter().any(|(_, _, a)| *a == W::Center));
+        assert!(all.iter().any(|(_, _, a)| matches!(a, W::Opacity(_))) && all.iter().any(|(_, _, a)| *a == W::ToggleBorderless));
+        let game = window_actions(true);
+        assert!(game.iter().all(|(_, _, a)| matches!(a, W::ToggleTopmost | W::Center)), "{game:?}");
+        let item = window_items(&[PickerWindow { hwnd: 77, app: "notes".into(), title: "Notes".into() }], "")[0].clone();
+        let m = row_menu(&item, &Config::default());
+        assert!(m.cmds.iter().any(|c| matches!(c, MenuCmd::Window(77, W::Center))));
+        assert!(m.cmds.iter().any(|c| matches!(c, MenuCmd::Window(77, W::ToggleTopmost))));
     }
 
     #[test]
@@ -4618,6 +4768,9 @@ mod tests {
         l.tile_fx.hover(Some(2));
         l.tile_fx.press.press(2);
         l.tile_fx.press.release_all();
+        l.boot_aura();
+        l.search_aura.pulse();
+        assert!(l.aura_moving());
         l.frames = Some(pacer::subscribe(HWND::default(), RateCap::Monitor));
         let mut n = 0;
         loop {
@@ -4630,7 +4783,9 @@ mod tests {
             n += 1;
             assert!(n < 180, "settles within 3 s (fling + rubber band included)");
         }
+        assert!(!l.aura_moving() && l.aura.frame().intensity == 0.0 && l.search_aura.frame().intensity == 0.0);
         crate::control_center::pop::test_util::assert_zero_subscribers();
+        assert_eq!(aether_ui::pacer::subscribers(), 0);
     }
 
     #[test]

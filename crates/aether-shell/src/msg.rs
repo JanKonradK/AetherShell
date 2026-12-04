@@ -77,12 +77,10 @@ pub const WM_APP_WIFI: u32 = WM_APP + 73;
 pub const WM_APP_BT: u32 = WM_APP + 74;
 /// External volume change (`IAudioEndpointVolumeCallback` without our context GUID).
 pub const WM_APP_VOLUME_EXT: u32 = WM_APP + 75;
-// v6.0 seams (M1-W0). Unused until their M1-W2 owners post or dispatch them.
+// v6.0 shell messages.
 /// Keep/Revert session tick or state change (`confirm`).
-#[allow(dead_code)]
 pub const WM_APP_CONFIRM: u32 = WM_APP + 80;
 /// Shell guard event (taskbar re-hidden, host frozen/resumed, watchdog) from its thread.
-#[allow(dead_code)]
 pub const WM_APP_GUARD_EVENT: u32 = WM_APP + 81;
 /// Window styler/tiler event from the `aether-wm` thread.
 #[allow(dead_code)]

@@ -9,9 +9,15 @@
 //!   in atomics and is only ever touched by the hook thread.
 //! - Zero `VK_TAB` or `VK_F24` routing or synthesis: every Tab event passes (Win+Tab, Alt+Tab,
 //!   Ctrl+Tab) under every option combination; the mask uses Probe A VKs (`0xE8`, `F20..F13`).
-//! - Win+L, Win+G, Win+I, Win+E, Win+Tab, Win+arrows, Win+Ctrl+... and anything not in the table pass.
+//! - Win+L, Win+G, Win+Tab, Win+arrows, Win+Ctrl+... and anything not in the tables pass; Win+E,
+//!   Win+I and the Win+Alt tiling chords pass unless their own switch is on.
 //! - A swallowed Win chord injects the mask key while Win is still down, so its release never
 //!   opens Start.
+//! - With `replace_win_key`, every Win release that did not chord with another key is masked: a
+//!   quick tap (<= 350 ms, no mouse) opens the App Menu, a longer hold is swallowed silently, so
+//!   Start never opens from the Win key. Untagged injected Win presses route like physical ones.
+//! - Start / Search coming up anyway is bounced back with a tagged `Esc` (at most once per
+//!   500 ms) unless the Launcher's "Windows Start…" hatch granted [`allow_windows_start`].
 //!
 //! UIPI: a low-level hook of this (medium integrity) process is not called while an elevated
 //! window has the foreground, so Windows handles every key there as usual. That is accepted; the
@@ -27,8 +33,9 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, SetThreadPriority, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -112,6 +119,24 @@ pub const OSD_KEYS: [(u16, ShellChord); 6] = [
     (VK_MEDIA_PREV_CODE, ShellChord::MediaPrev),
 ];
 
+/// Win+Alt tiling chords (only with `wm.tiling_chords`): arrows, C (center) and F (maximize).
+/// Never contains `VK_TAB` or `VK_F24` (test-enforced).
+pub const WIN_ALT_CHORDS: [(u16, ShellChord); 6] = [
+    (0x25, ShellChord::TileLeft),
+    (0x27, ShellChord::TileRight),
+    (0x26, ShellChord::TileUp),
+    (0x28, ShellChord::TileDown),
+    (b'C' as u16, ShellChord::TileCenter),
+    (b'F' as u16, ShellChord::TileMax),
+];
+
+/// Aether Files ships in M2: until then Win+E always stays Windows', whatever `apps.files_win_e` says.
+const FILES_APP_READY: bool = false;
+
+fn win_alt_chord(vk: u16) -> Option<ShellChord> {
+    WIN_ALT_CHORDS.iter().find(|(k, _)| *k == vk).map(|(_, c)| *c)
+}
+
 const fn is_volume(vk: u16) -> bool {
     matches!(vk, VK_VOLUME_UP_CODE | VK_VOLUME_DOWN_CODE | VK_VOLUME_MUTE_CODE)
 }
@@ -191,11 +216,25 @@ pub struct RouterOpts {
     pub replace_osd: bool,
     /// With `replace_osd`: media keys still reach Windows (SMTC).
     pub pass_media_keys: bool,
+    /// v6.0: Win+E opens Aether Files (`apps.files_win_e`).
+    pub files_e: bool,
+    /// v6.0: Win+I opens Settings ▸ System (`apps.settings_win_i`).
+    pub settings_i: bool,
+    /// v6.0: Win+Alt tiling chords (`wm.tiling_chords`).
+    pub tiling: bool,
 }
 
 impl RouterOpts {
-    pub const OFF: Self =
-        Self { win_key: false, win_s: false, shell_chords: false, replace_osd: false, pass_media_keys: false };
+    pub const OFF: Self = Self {
+        win_key: false,
+        win_s: false,
+        shell_chords: false,
+        replace_osd: false,
+        pass_media_keys: false,
+        files_e: false,
+        settings_i: false,
+        tiling: false,
+    };
 
     /// The routing `cfg` asks for; everything off while a game is active.
     pub fn from_config(cfg: &Config, game: bool) -> Self {
@@ -208,17 +247,20 @@ impl RouterOpts {
             shell_chords: cfg.desktop.shell_chords,
             replace_osd: cfg.desktop.replace_osd,
             pass_media_keys: cfg.desktop.pass_media_keys,
+            files_e: cfg.apps.files_win_e && FILES_APP_READY,
+            settings_i: cfg.apps.settings_win_i,
+            tiling: cfg.wm.tiling_chords,
         }
     }
 
     /// Anything to route at all (the hook is installed only then).
     pub const fn any(self) -> bool {
-        self.win_key || self.win_s || self.shell_chords || self.replace_osd
+        self.uses_win() || self.replace_osd
     }
 
     /// Routes Win chords (needs the Start-menu mask hotkey and the self-heal watch).
     pub const fn uses_win(self) -> bool {
-        self.win_key || self.win_s || self.shell_chords
+        self.win_key || self.win_s || self.shell_chords || self.files_e || self.settings_i || self.tiling
     }
 
     const fn pack(self) -> u8 {
@@ -227,6 +269,9 @@ impl RouterOpts {
             | (self.shell_chords as u8) << 2
             | (self.replace_osd as u8) << 3
             | (self.pass_media_keys as u8) << 4
+            | (self.files_e as u8) << 5
+            | (self.settings_i as u8) << 6
+            | (self.tiling as u8) << 7
     }
 
     const fn unpack(b: u8) -> Self {
@@ -236,11 +281,14 @@ impl RouterOpts {
             shell_chords: b & 4 != 0,
             replace_osd: b & 8 != 0,
             pass_media_keys: b & 16 != 0,
+            files_e: b & 32 != 0,
+            settings_i: b & 64 != 0,
+            tiling: b & 128 != 0,
         }
     }
 }
 
-/// `hook_wanted(cfg, game) = !game && (replace_win_key || replace_win_s || shell_chords || replace_osd)`.
+/// `hook_wanted(cfg, game) = !game && (any Win switch || replace_osd)`.
 /// During games the hook is unhooked entirely, so no game ever sees a swallowed key.
 pub fn hook_wanted(cfg: &Config, game: bool) -> bool {
     RouterOpts::from_config(cfg, game).any()
@@ -282,6 +330,8 @@ pub struct ChordRouter {
     win_vk: u8,
     /// A bare tap is still possible.
     armed: bool,
+    /// Another key went down during this Win hold (Windows will not open Start on its release).
+    chorded: bool,
     /// The mask was injected during this Win hold.
     masked: bool,
     down_ms: u32,
@@ -302,6 +352,7 @@ impl ChordRouter {
         if vk == VK_TAB_CODE {
             if ev.down {
                 self.armed = false;
+                self.chorded = true;
             }
             return Step::PASS;
         }
@@ -312,18 +363,23 @@ impl ChordRouter {
             return Step::PASS;
         }
         if is_win(vk) {
-            if !ev.injected && self.win_vk == 0 {
+            // Untagged injected Win presses (remappers, macro pads) route like physical ones.
+            if self.win_vk == 0 {
                 self.win_vk = vk as u8;
                 self.down_ms = ev.time_ms;
                 self.masked = false;
+                self.chorded = false;
                 self.armed = o.win_key && !ev.mods.keys() && !ev.mods.mouse;
             } else if ev.mods.mouse {
                 self.armed = false;
             }
             return Step::PASS;
         }
-        // Any other key down: a bare tap is no longer possible.
+        // Any other key down: a bare tap is no longer possible, and the hold is a chord.
         self.armed = false;
+        if self.win_vk != 0 {
+            self.chorded = true;
+        }
         if self.is_swallowed(vk) {
             if let Some(step) = self.repeat(ev, o) {
                 return step;
@@ -343,9 +399,20 @@ impl ChordRouter {
         }
         let win = self.win_vk != 0;
         let (shift, ctrl, alt) = (ev.mods.shift, ev.mods.ctrl, ev.mods.alt);
+        if win && alt && !ctrl && !shift && o.tiling {
+            if let Some(chord) = win_alt_chord(vk) {
+                return self.win_fire(vk, chord);
+            }
+        }
         if win && !ctrl && !alt {
             if o.win_s && vk == b'S' as u16 && !shift {
                 return self.win_fire(vk, ShellChord::Spotlight);
+            }
+            if o.files_e && vk == b'E' as u16 && !shift {
+                return self.win_fire(vk, ShellChord::Files);
+            }
+            if o.settings_i && vk == b'I' as u16 && !shift {
+                return self.win_fire(vk, ShellChord::Settings);
             }
             if o.shell_chords {
                 if vk == VK_F23_CODE && shift {
@@ -373,24 +440,28 @@ impl ChordRouter {
             self.set_swallowed(vk, false);
             return Step { route: Route::Swallow, inject: Inject::None };
         }
-        if !is_win(vk) || ev.injected {
+        if !is_win(vk) {
             return Step::PASS;
         }
         let matched = self.win_vk == vk as u8;
+        if !matched {
+            return Step::PASS;
+        }
         let tap = o.win_key
             && self.armed
-            && matched
+            && !self.chorded
             && !ev.mods.mouse
             && !ev.mods.keys()
             && ev.time_ms.wrapping_sub(self.down_ms) <= MAX_TAP_MS;
-        if matched {
-            self.win_vk = 0;
-            self.masked = false;
-            self.down_ms = 0;
-        }
-        self.armed = false;
+        // A lone Win release would open Start: with `win_key` it is always masked.
+        let lone = o.win_key && !self.chorded;
+        self.reset_hold();
         if tap {
             return Step { route: Route::Fire(ShellChord::AppMenu), inject: Inject::MaskThenWinUp(vk) };
+        }
+        if lone {
+            // Long hold, mouse or modifier: swallowed silently, Start stays closed.
+            return Step { route: Route::Swallow, inject: Inject::MaskThenWinUp(vk) };
         }
         Step::PASS
     }
@@ -446,6 +517,7 @@ impl ChordRouter {
     pub fn reset_hold(&mut self) {
         self.win_vk = 0;
         self.armed = false;
+        self.chorded = false;
         self.masked = false;
         self.down_ms = 0;
     }
@@ -457,7 +529,11 @@ impl ChordRouter {
 
     /// `(hold word, swallow bitset)`, stored lock-free by the hook.
     pub const fn to_bits(&self) -> (u64, [u64; 4]) {
-        let hold = (self.win_vk as u64) | (self.armed as u64) << 8 | (self.masked as u64) << 9 | (self.down_ms as u64) << 32;
+        let hold = (self.win_vk as u64)
+            | (self.armed as u64) << 8
+            | (self.masked as u64) << 9
+            | (self.chorded as u64) << 10
+            | (self.down_ms as u64) << 32;
         (hold, self.swallowed)
     }
 
@@ -466,6 +542,7 @@ impl ChordRouter {
             win_vk: (hold & 0xFF) as u8,
             armed: hold & (1 << 8) != 0,
             masked: hold & (1 << 9) != 0,
+            chorded: hold & (1 << 10) != 0,
             down_ms: (hold >> 32) as u32,
             swallowed,
         }
@@ -499,9 +576,42 @@ const RECONF_FORCE: usize = 1;
 const RECONF_WAIT: Duration = Duration::from_millis(250);
 /// Minimum gap between two self-heals.
 const HEAL_COOLDOWN: Duration = Duration::from_secs(5);
-/// Windows surfaces that only come up when the hook was lost: Start, and the shell flyouts
-/// (Quick Settings, Notification Center) that Win+A / Win+N open.
-const HEAL_HOSTS: [&str; 2] = ["StartMenuExperienceHost.exe", "ShellExperienceHost.exe"];
+/// Windows surfaces that only come up when the hook was lost: Start, Search, and the shell
+/// flyouts (Quick Settings, Notification Center) that Win+A / Win+N open.
+const HEAL_HOSTS: [&str; 3] = ["StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "SearchHost.exe"];
+/// Hosts bounced back with a tagged `Esc` while the bare Win key is replaced.
+const BOUNCE_HOSTS: [&str; 2] = ["StartMenuExperienceHost.exe", "SearchHost.exe"];
+/// Minimum gap between two bounce-backs.
+const BOUNCE_COOLDOWN: Duration = Duration::from_millis(500);
+/// Last bounce-back (foreground callback only).
+static LAST_BOUNCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// Windows Start may show until then (Launcher "Windows Start…" hatch).
+static ALLOW_START_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Lets Windows Start / Search come up for `dur` without being bounced back (escape hatch).
+pub fn allow_windows_start(dur: Duration) {
+    *ALLOW_START_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + dur);
+}
+
+/// The escape-hatch allow token is live.
+pub fn windows_start_allowed() -> bool {
+    ALLOW_START_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t)
+}
+
+/// Ends the allow token early (Start lost the foreground).
+pub fn revoke_windows_start() {
+    *ALLOW_START_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Bounce Start / Search back: only with the bare Win replacement on, no allow token, and at most
+/// once per [`BOUNCE_COOLDOWN`].
+pub fn should_bounce(win_key: bool, allowed: bool, foreground_exe: &str, since_last: Option<Duration>) -> bool {
+    let file = foreground_exe.rsplit(['\\', '/']).next().unwrap_or(foreground_exe);
+    win_key
+        && !allowed
+        && BOUNCE_HOSTS.iter().any(|h| file.eq_ignore_ascii_case(h))
+        && since_last.is_none_or(|d| d >= BOUNCE_COOLDOWN)
+}
 
 fn opts_now() -> RouterOpts {
     RouterOpts::unpack(OPTS.load(Ordering::Acquire))
@@ -839,6 +949,11 @@ fn hook_thread(tx: std::sync::mpsc::Sender<u32>) {
         let _ = PeekMessageW(&mut dummy, None, 0, 0, PM_NOREMOVE);
     }
     let tid = unsafe { GetCurrentThreadId() };
+    // SAFETY: raises this dedicated hook thread only; the LL proc is lock-free and allocation-free,
+    // so a time-critical thread keeps Windows' hook timeout far away.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
     HOOK_TID.store(tid, Ordering::Release);
     let _ = tx.send(tid);
     let mut hook: Option<HHOOK> = None;
@@ -889,14 +1004,22 @@ fn process_image(hwnd: HWND) -> Option<String> {
     }
 }
 
-/// Foreground changed (hook thread, out of context): heals a lost hook when Start or a shell
-/// flyout shows.
+/// Foreground changed (hook thread, out of context): bounces Start / Search back and heals a lost
+/// hook when Start or a shell flyout shows.
 extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
-    let want = opts_now().uses_win();
+    let opts = opts_now();
+    let want = opts.uses_win();
     if !want || hwnd.0.is_null() {
         return;
     }
     let Some(exe) = process_image(hwnd) else { return };
+    {
+        let mut last = LAST_BOUNCE.lock().unwrap_or_else(|e| e.into_inner());
+        if should_bounce(opts.win_key, windows_start_allowed(), &exe, last.map(|t| t.elapsed())) {
+            *last = Some(Instant::now());
+            send_tagged_esc();
+        }
+    }
     let mut last = LAST_HEAL.lock().unwrap_or_else(|e| e.into_inner());
     if !should_heal(want, &exe, last.map(|t| t.elapsed())) {
         return;
@@ -995,6 +1118,29 @@ fn kb_input(vk: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
+/// A tagged `Esc` press: closes Start / Search without the hook routing it.
+fn send_tagged_esc() {
+    let seq = [kb_input(VK_ESC_CODE, KEYBD_EVENT_FLAGS(0)), kb_input(VK_ESC_CODE, KEYEVENTF_KEYUP)];
+    // SAFETY: fixed-size valid INPUT slice.
+    unsafe {
+        let _ = SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// A tagged `Ctrl+Esc`: opens Windows Start past the hook (Launcher escape hatch).
+pub fn send_tagged_ctrl_esc() {
+    let seq = [
+        kb_input(VK_CONTROL.0, KEYBD_EVENT_FLAGS(0)),
+        kb_input(VK_ESC_CODE, KEYBD_EVENT_FLAGS(0)),
+        kb_input(VK_ESC_CODE, KEYEVENTF_KEYUP),
+        kb_input(VK_CONTROL.0, KEYEVENTF_KEYUP),
+    ];
+    // SAFETY: fixed-size valid INPUT slice.
+    unsafe {
+        let _ = SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// Emits a tagged Probe A mask keystroke (`0xE8`, or bound `F20..F13`) so Windows treats a Win press as chorded
 /// and suppresses the Start Menu when physical `Win` releases.
 fn send_mask_key() {
@@ -1026,15 +1172,16 @@ mod tests {
     const RWIN: u16 = VK_RWIN.0;
 
     fn opts(win_key: bool, win_s: bool, shell_chords: bool, replace_osd: bool, pass_media_keys: bool) -> RouterOpts {
-        RouterOpts { win_key, win_s, shell_chords, replace_osd, pass_media_keys }
+        RouterOpts { win_key, win_s, shell_chords, replace_osd, pass_media_keys, ..RouterOpts::OFF }
     }
 
-    /// Every one of the 32 option combinations.
+    /// Every one of the 256 option combinations.
     fn all_opts() -> impl Iterator<Item = RouterOpts> {
-        (0u8..32).map(RouterOpts::unpack)
+        (0u8..=255).map(RouterOpts::unpack)
     }
 
-    const FULL: RouterOpts = RouterOpts { win_key: true, win_s: true, shell_chords: true, replace_osd: true, pass_media_keys: false };
+    const FULL: RouterOpts =
+        RouterOpts { win_key: true, win_s: true, shell_chords: true, replace_osd: true, ..RouterOpts::OFF };
     const TAP_ONLY: RouterOpts = RouterOpts { win_key: true, ..RouterOpts::OFF };
 
     fn d(vk: u16, t: u32) -> KeyEv {
@@ -1078,11 +1225,24 @@ mod tests {
         assert_eq!(r.on_event(u(LWIN, 1120), TAP_ONLY), Route::Pass);
 
         r.step(d(LWIN, 1000), TAP_ONLY);
-        assert_eq!(r.on_event(u(LWIN, 1500), TAP_ONLY), Route::Pass, "held too long");
+        assert_eq!(
+            r.step(u(LWIN, 1500), TAP_ONLY),
+            Step { route: Route::Swallow, inject: Inject::MaskThenWinUp(LWIN) },
+            "held too long: swallowed silently, Start stays closed"
+        );
 
         r.step(d(RWIN, 2000), TAP_ONLY);
         let mouse = Mods { mouse: true, ..Mods::NONE };
-        assert_eq!(r.on_event(KeyEv::up(RWIN, mouse, 2100), TAP_ONLY), Route::Pass);
+        assert_eq!(
+            r.step(KeyEv::up(RWIN, mouse, 2100), TAP_ONLY),
+            Step { route: Route::Swallow, inject: Inject::MaskThenWinUp(RWIN) }
+        );
+        // Win+click (mouse held at the press) never taps either.
+        r.step(KeyEv::down(LWIN, mouse, 2200), TAP_ONLY);
+        assert_eq!(r.on_event(u(LWIN, 2250), TAP_ONLY), Route::Swallow);
+        // Without the replacement a long hold is Windows'.
+        r.step(d(LWIN, 3000), RouterOpts::OFF);
+        assert_eq!(r.step(u(LWIN, 3600), RouterOpts::OFF), Step::PASS);
         // The tap timer survives the 32-bit tick wrap.
         r.step(d(LWIN, u32::MAX - 50), TAP_ONLY);
         assert_eq!(r.on_event(u(LWIN, 100), TAP_ONLY), Route::Fire(ShellChord::AppMenu));
@@ -1169,6 +1329,89 @@ mod tests {
     }
 
     #[test]
+    fn every_unchorded_win_release_is_masked_when_the_win_key_is_replaced() {
+        for o in all_opts().filter(|o| o.win_key) {
+            for (dt, mods) in [(100, Mods::NONE), (349, Mods::NONE), (351, Mods::NONE), (2000, Mods::NONE), (50, Mods::SHIFT)] {
+                let mut r = ChordRouter::default();
+                r.step(KeyEv::down(LWIN, mods, 1000), o);
+                let up = r.step(u(LWIN, 1000 + dt), o);
+                assert_eq!(up.inject, Inject::MaskThenWinUp(LWIN), "{dt} {mods:?} {o:?}");
+                let fire = dt <= MAX_TAP_MS && mods == Mods::NONE;
+                assert_eq!(up.route == Route::Fire(ShellChord::AppMenu), fire, "{dt} {mods:?}");
+                assert_eq!(r, ChordRouter::default());
+            }
+            // Chorded with a key Windows owns (Win+L): the release is Windows'.
+            let [_, k, _, wu] = chord(o, b'L' as u16, Mods::NONE);
+            assert_eq!((k, wu), (Step::PASS, Step::PASS));
+        }
+    }
+
+    #[test]
+    fn untagged_injected_win_routes_like_a_physical_press() {
+        let mut down = d(LWIN, 0);
+        down.injected = true;
+        let mut up = u(LWIN, 100);
+        up.injected = true;
+        let mut r = ChordRouter::default();
+        r.step(down, TAP_ONLY);
+        assert_eq!(r.held_win(), LWIN);
+        assert_eq!(r.on_event(up, TAP_ONLY), Route::Fire(ShellChord::AppMenu));
+        // Injected Win + S still reaches Spotlight.
+        let ws = opts(false, true, false, false, false);
+        let mut r = ChordRouter::default();
+        r.step(down, ws);
+        assert_eq!(r.on_event(d(b'S' as u16, 10), ws), Route::Fire(ShellChord::Spotlight));
+    }
+
+    #[test]
+    fn win_e_win_i_and_win_alt_tiling_route_only_with_their_switch() {
+        let files = RouterOpts { files_e: true, ..RouterOpts::OFF };
+        let settings = RouterOpts { settings_i: true, ..RouterOpts::OFF };
+        let tiling = RouterOpts { tiling: true, ..RouterOpts::OFF };
+        assert_eq!(chord(files, b'E' as u16, Mods::NONE)[1].route, Route::Fire(ShellChord::Files));
+        assert_eq!(chord(settings, b'I' as u16, Mods::NONE)[1].route, Route::Fire(ShellChord::Settings));
+        for (vk, want) in WIN_ALT_CHORDS {
+            let [_, k, ku, wu] = chord(tiling, vk, Mods::ALT);
+            assert_eq!(k, Step { route: Route::Fire(want), inject: Inject::Mask });
+            assert!(want.tile_cmd().is_some());
+            assert_eq!((ku.route, wu.route), (Route::Swallow, Route::Pass));
+            // Plain Win+arrow (Snap) and Win+Alt+Shift stay Windows'.
+            assert!(chord(tiling, vk, Mods::NONE).iter().all(|s| s.route == Route::Pass));
+            assert!(chord(tiling, vk, Mods { alt: true, shift: true, ..Mods::NONE }).iter().all(|s| s.route == Route::Pass));
+        }
+        // Win+Alt+G / R (Game Bar) pass even with tiling on.
+        for vk in [b'G' as u16, b'R' as u16, b'A' as u16] {
+            assert!(chord(tiling, vk, Mods::ALT).iter().all(|s| s.route == Route::Pass));
+        }
+        // M1: `apps.files_win_e` never routes until Aether Files ships.
+        let mut cfg = Config::default();
+        cfg.apps.files_win_e = true;
+        cfg.apps.settings_win_i = true;
+        cfg.wm.tiling_chords = true;
+        let o = RouterOpts::from_config(&cfg, false);
+        assert!(!o.files_e && o.settings_i && o.tiling && o.uses_win());
+        assert_eq!(RouterOpts::from_config(&cfg, true), RouterOpts::OFF);
+    }
+
+    #[test]
+    fn start_and_search_bounce_back_only_without_the_allow_token() {
+        let start = r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe";
+        let search = r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\SearchHost.exe";
+        assert!(should_bounce(true, false, start, None));
+        assert!(should_bounce(true, false, search, Some(Duration::from_millis(600))));
+        assert!(!should_bounce(true, false, start, Some(Duration::from_millis(100))), "rate-limited");
+        assert!(!should_bounce(true, true, start, None), "hatch allow token");
+        assert!(!should_bounce(false, false, start, None), "Win key not replaced");
+        assert!(!should_bounce(true, false, r"C:\Windows\explorer.exe", None));
+        assert!(should_heal(true, search, None), "SearchHost heals a lost hook");
+        assert!(!windows_start_allowed());
+        allow_windows_start(Duration::from_secs(10));
+        assert!(windows_start_allowed());
+        revoke_windows_start();
+        assert!(!windows_start_allowed());
+    }
+
+    #[test]
     fn windows_system_chords_always_pass() {
         let system: [(u16, Mods); 12] = [
             (b'L' as u16, Mods::NONE),
@@ -1186,6 +1429,11 @@ mod tests {
         ];
         for o in all_opts() {
             for (vk, mods) in system {
+                let own = (o.settings_i && vk == b'I' as u16 && mods == Mods::NONE)
+                    || (o.files_e && vk == b'E' as u16 && mods == Mods::NONE);
+                if own {
+                    continue;
+                }
                 assert!(chord(o, vk, mods).iter().all(|s| s.route == Route::Pass), "{vk:#x} {mods:?} {o:?}");
             }
         }
@@ -1224,7 +1472,8 @@ mod tests {
             .map(|c| c.0)
             .chain(WIN_SWALLOW)
             .chain(OSD_KEYS.iter().map(|k| k.0))
-            .chain([VK_ESC_CODE, VK_F23_CODE, b'S' as u16]);
+            .chain(WIN_ALT_CHORDS.iter().map(|k| k.0))
+            .chain([VK_ESC_CODE, VK_F23_CODE, b'S' as u16, b'E' as u16, b'I' as u16]);
         for vk in vks {
             assert!(vk != VK_TAB.0 && vk != VK_F24.0, "{vk:#x}");
         }
@@ -1294,7 +1543,7 @@ mod tests {
         injected_win.injected = true;
         let mut fresh = ChordRouter::default();
         assert_eq!(fresh.on_event(injected_win, FULL), Route::Pass);
-        assert_eq!(fresh.held_win(), 0);
+        assert_eq!(fresh.held_win(), RWIN, "untagged injected Win holds like a physical one");
     }
 
     #[test]
@@ -1302,6 +1551,7 @@ mod tests {
         let mut r = ChordRouter::default();
         r.step(d(RWIN, 0xDEAD_BEEF), FULL);
         r.step(d(b'7' as u16, 1), FULL);
+        assert!(r.chorded && r.masked);
         r.step(d(VK_VOLUME_UP_CODE, 2), FULL);
         let (hold, sw) = r.to_bits();
         assert_eq!(ChordRouter::from_bits(hold, sw), r);
@@ -1326,6 +1576,7 @@ mod tests {
         }
         cfg.desktop.pass_media_keys = true;
         assert!(!hook_wanted(&cfg, false), "pass_media_keys alone routes nothing");
+        assert_eq!(all_opts().count(), 256);
         for o in all_opts() {
             assert_eq!(RouterOpts::unpack(o.pack()), o);
         }

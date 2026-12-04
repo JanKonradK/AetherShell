@@ -117,10 +117,22 @@ pub enum TrayExtra {
     /// "Restore Windows desktop": applies and keeps the Companion preset (every OS replacement
     /// off); listed while any replacement is on.
     RestoreTaskbar,
+    /// Keeps the pending 30 s change (same as the banner's primary button); listed only while a
+    /// Keep/Revert banner is up.
+    KeepPending,
 }
 
 const EXTRA_BASE: usize = 200;
-const EXTRAS: [TrayExtra; 3] = [TrayExtra::AppMenu, TrayExtra::MakeDesktop, TrayExtra::RestoreTaskbar];
+const EXTRAS: [TrayExtra; 4] =
+    [TrayExtra::AppMenu, TrayExtra::MakeDesktop, TrayExtra::RestoreTaskbar, TrayExtra::KeepPending];
+
+/// Label of the Keep row for a pending session of `kind`.
+fn keep_label(kind: crate::confirm::Kind) -> &'static str {
+    match kind {
+        crate::confirm::Kind::Preset(aether_types::PresetId::FullShell) => "Keep Full Shell",
+        _ => "Keep changes",
+    }
+}
 
 pub fn extra_command(id: usize) -> Option<TrayExtra> {
     EXTRAS.get(id.checked_sub(EXTRA_BASE)?).copied()
@@ -131,6 +143,7 @@ fn extra_entry(x: TrayExtra) -> MenuEntry {
         TrayExtra::AppMenu => ("Open App Menu", '\u{E8FC}'),
         TrayExtra::MakeDesktop => ("Make AetherShell your desktop", '\u{E7F4}'),
         TrayExtra::RestoreTaskbar => ("Restore Windows desktop", '\u{E7C4}'),
+        TrayExtra::KeepPending => (crate::confirm::session().map_or("Keep changes", |s| keep_label(s.kind)), '\u{E73E}'),
     };
     let id = EXTRA_BASE + EXTRAS.iter().position(|e| *e == x).unwrap_or(0);
     MenuEntry::Action {
@@ -153,6 +166,10 @@ fn with_extras(entries: &mut Vec<MenuEntry>, cfg: &aether_types::Config) {
     let row = if aether_types::OsSurfaceState::from_config(cfg).all_off() { TrayExtra::MakeDesktop } else { TrayExtra::RestoreTaskbar };
     let exit_group = entries.iter().rposition(|e| matches!(e, MenuEntry::Separator)).unwrap_or(entries.len());
     entries.insert(exit_group, extra_entry(row));
+    if crate::confirm::is_pending() {
+        // First row: the change reverts on its own unless kept.
+        entries.insert(0, extra_entry(TrayExtra::KeepPending));
+    }
 }
 
 /// Runs a [`TrayExtra`] row.
@@ -162,8 +179,7 @@ pub fn run_extra(x: TrayExtra) {
         TrayExtra::MakeDesktop => match crate::desktop_preset::apply(aether_types::PresetId::FullShell) {
             Ok(()) => {
                 let secs = crate::desktop_preset::CONFIRM_SECS;
-                crate::app::set_bar_toast(format!("AetherShell is your desktop \u{2014} keep it in Settings within {secs} s"), true);
-                crate::settings_window::open_section(crate::settings_window::SettingsSection::QuickSetup);
+                crate::app::set_bar_toast(format!("AetherShell is your desktop \u{2014} Keep or Revert on the banner within {secs} s"), true);
             }
             Err(e) => crate::app::set_bar_toast(e, false),
         },
@@ -174,6 +190,11 @@ pub fn run_extra(x: TrayExtra) {
             }
             Err(e) => crate::app::set_bar_toast(e, false),
         },
+        TrayExtra::KeepPending => {
+            if crate::confirm::keep() {
+                crate::app::set_bar_toast("Kept".into(), true);
+            }
+        }
     }
 }
 
@@ -459,7 +480,11 @@ mod tests {
         }
         assert_eq!(extra_command(EXTRA_BASE + 1), Some(TrayExtra::MakeDesktop));
         assert_eq!(extra_command(EXTRA_BASE + 2), Some(TrayExtra::RestoreTaskbar));
-        assert_eq!(extra_command(EXTRA_BASE + 3), None);
+        assert_eq!(extra_command(EXTRA_BASE + 3), Some(TrayExtra::KeepPending));
+        assert_eq!(extra_command(EXTRA_BASE + 4), None);
+        assert!(!labels(&e).iter().any(|s| s.starts_with("Keep")), "no Keep row without a pending change");
+        assert_eq!(keep_label(crate::confirm::Kind::Preset(aether_types::PresetId::FullShell)), "Keep Full Shell");
+        assert_eq!(keep_label(crate::confirm::Kind::Taskbar), "Keep changes");
     }
 
     #[test]

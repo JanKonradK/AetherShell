@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use aether_types::{DesignTokens, DockAppItem, DockPosition, HubTab, LauncherMode, ThemePalette};
 use aether_ui::icons::{self as ui_icons, CachedIcon, IconSource, IconStore, Slot, FAILED_RETRY};
-use aether_ui::motion::{preset, Motion, SelectionPill, SlotSprings, Spring, SurfaceReveal, MAX_DT};
+use aether_ui::motion::{preset, AuraBloom, Motion, SelectionPill, SlotSprings, Spring, SurfaceReveal, MAX_DT};
 use aether_ui::overlay::menu::{ContextMenuHost, MenuOutcome, MenuState};
 use aether_ui::pacer::{FrameInfo, RateCap};
 use aether_ui::present::{Frame, LayeredSurface, RectPx};
@@ -204,6 +204,8 @@ pub(super) struct DockState {
     launching: Launching,
     pub cycle: CycleRing,
     flash: Vec<TileKey>,
+    /// Per-tile luminous aura (launch / activation bloom, soft rim while active).
+    auras: HashMap<TileKey, AuraBloom>,
     pub drag: Option<DragState>,
     drop_hover: Option<TileKey>,
     spring: SpringLoad,
@@ -251,6 +253,7 @@ impl Default for DockState {
             launching: Launching::default(),
             cycle: CycleRing::default(),
             flash: Vec::new(),
+            auras: HashMap::new(),
             drag: None,
             drop_hover: None,
             spring: SpringLoad::default(),
@@ -406,11 +409,12 @@ pub fn show() {
         s.label.pill.set_animate(animate);
         s.policy.locked = locked;
         s.fs_hidden = false;
-        if s.groups.is_empty() {
-            let mut groups = build_groups(&cfg.dock.pin_apps, cached.unwrap_or_default());
-            apply_names(&mut groups);
-            s.groups = Arc::new(groups);
-        }
+        // Always merge the live windows: pinned and unpinned running apps both show, even when
+        // the groups were built earlier (Win+1..9 while hidden, or a pins-only first show).
+        let mut groups = merged_groups(&cfg.dock.pin_apps, cached.map(mru_sorted), &s.groups);
+        apply_names(&mut groups);
+        s.groups = Arc::new(groups);
+        sync_auras(&mut s.auras, &s.groups, animate);
         s.paint_cache.full = true;
     });
     if locked {
@@ -878,16 +882,102 @@ fn on_windows_ready() {
         let running: Vec<String> = s.groups.iter().filter(|g| g.is_running()).map(|g| g.identity()).collect();
         let settled = s.launching.settle(|id| running.iter().any(|r| r == id), now);
         s.flash.retain(|k| s.groups.iter().any(|g| g.key() == *k && g.is_running()));
-        changed || settled
-    })
-    .unwrap_or(false);
-    if changed && is_visible() {
+        let ind = sync_indicators(s);
+        let aura = sync_auras(&mut s.auras, &s.groups, s.motion.enabled);
+        (changed || settled, ind || aura)
+    });
+    let Some((changed, moving)) = changed else { return };
+    if !is_visible() {
+        return;
+    }
+    if changed {
         relayout();
         paint();
         if stacks::open_kind().is_some_and(|k| matches!(k, PopKind::Windows(_))) {
             stacks::close(true);
         }
+    } else if moving {
+        paint();
     }
+    if changed || moving {
+        request_frames();
+    }
+}
+
+/// Retargets every app tile's running-indicator spring; `true` when one moved.
+fn sync_indicators(s: &mut DockState) -> bool {
+    let keys: Vec<TileKey> = s.groups.iter().map(DockGroup::key).collect();
+    let mut moved = false;
+    for k in keys {
+        let w = indicator_target(s, k).map_or(0.0, |(w, _)| w);
+        moved |= (s.motion.get((k, CH_IND)) - w).abs() > 0.01;
+        s.motion.to((k, CH_IND), w, preset::HOVER);
+    }
+    moved
+}
+
+/// Soft rim left on the active app's tile once its bloom settles.
+pub(super) const AURA_REST: f32 = 0.35;
+
+/// Pinned apps plus every live window: `cached` (fresh enumeration) when present, else the
+/// windows the current groups already know. Pure.
+pub(super) fn merged_groups(pins: &[String], cached: Option<Vec<DockAppItem>>, current: &[DockGroup]) -> Vec<DockGroup> {
+    let running = cached.unwrap_or_else(|| current.iter().flat_map(|g| g.windows.clone()).collect());
+    build_groups(pins, running)
+}
+
+/// Brings the per-tile auras in line with the groups: an app that just became active blooms and
+/// keeps a soft rest rim; an inactive one fades to off; gone or settled-off tiles are dropped.
+/// `true` when a bloom started or a rim changed. Pure (no window, no pacer).
+pub(super) fn sync_auras(auras: &mut HashMap<TileKey, AuraBloom>, groups: &[DockGroup], animate: bool) -> bool {
+    let mut changed = false;
+    for g in groups {
+        let k = g.key();
+        let active = g.is_running() && g.is_active();
+        match auras.get_mut(&k) {
+            Some(a) => {
+                a.set_animate(animate);
+                if active && a.rest() == 0.0 {
+                    a.trigger();
+                    a.set_rest(AURA_REST);
+                    changed = true;
+                } else if !active && a.rest() > 0.0 {
+                    a.set_rest(0.0);
+                    changed = true;
+                }
+            }
+            None if active => {
+                let mut a = AuraBloom::default();
+                a.set_animate(animate);
+                a.trigger();
+                a.set_rest(AURA_REST);
+                auras.insert(k, a);
+                changed = true;
+            }
+            None => {}
+        }
+    }
+    auras.retain(|k, a| groups.iter().any(|g| g.key() == *k) && (a.is_moving() || a.rest() > 0.0));
+    changed
+}
+
+/// Launch bloom on `key` (rim off afterwards unless the app becomes active).
+fn aura_launch(auras: &mut HashMap<TileKey, AuraBloom>, key: TileKey, animate: bool) {
+    let a = auras.entry(key).or_default();
+    a.set_animate(animate);
+    a.trigger();
+}
+
+/// Advances every aura; `true` while any was moving at the start of the frame (the frame that
+/// lands on rest still paints).
+fn step_auras(auras: &mut HashMap<TileKey, AuraBloom>, dt: f32) -> bool {
+    let mut any = false;
+    for a in auras.values_mut() {
+        any |= a.is_moving();
+        a.step(dt);
+    }
+    auras.retain(|_, a| a.is_moving() || a.rest() > 0.0);
+    any
 }
 
 /// Foreground changed: MRU, active indicators, popover (B8), fullscreen concealment (B5) and the
@@ -929,11 +1019,19 @@ fn on_foreground(fg: HWND) {
                 s.flash.retain(|f| *f != k);
             }
         }
-        changed
-    })
-    .unwrap_or(false);
+        let known = s.groups.iter().any(|g| g.windows.iter().any(|w| w.hwnd == raw));
+        let ind = sync_indicators(s);
+        let aura = sync_auras(&mut s.auras, &s.groups, s.motion.enabled);
+        (changed || ind || aura, known)
+    });
+    let (changed, known) = changed.unwrap_or((false, true));
     if changed && is_visible() {
         paint();
+        request_frames();
+    }
+    // A window the Dock has never seen (a new unpinned app): enumerate so its tile appears.
+    if !known && own.class == autohide::FgClass::Foreign {
+        request_windows();
     }
     check_fullscreen(root);
 }
@@ -1009,6 +1107,7 @@ pub(super) fn relayout() {
         let live: Vec<TileKey> = g.tiles.iter().map(|(t, _)| t.key).collect();
         s.slots.retain(|k| live.contains(k));
         s.motion.retain(|(k, _)| live.contains(k));
+        s.auras.retain(|k, _| live.contains(k));
         if let Some(d) = &s.drag {
             if !live.contains(&d.key) {
                 s.drag = None;
@@ -1098,6 +1197,7 @@ pub fn on_frame(info: FrameInfo) {
         content |= s.slots.step(dt);
         content |= s.label.pill.step(dt);
         content |= s.label.fade.step(dt);
+        content |= step_auras(&mut s.auras, dt);
         let done = !s.visible && s.reveal.is_hidden();
         (reveal, content, done)
     });
@@ -1312,6 +1412,7 @@ pub(super) fn paint() {
                     indicator,
                     badge,
                     selected: kb_sel == Some(k),
+                    aura: s.auras.get(&k).map(AuraBloom::frame).unwrap_or_default(),
                 });
             }
             s.paint_cache.hover = hover_amt;
@@ -1848,6 +1949,7 @@ fn launch(key: TileKey, target: String, ident: String) {
         let ok = s.launching.begin(&ident, Instant::now());
         if ok {
             s.motion.kick((key, CH_BOUNCE), BOUNCE_KICK, preset::BOUNCE);
+            aura_launch(&mut s.auras, key, s.motion.enabled);
             if let Some((w, _)) = indicator_target(s, key) {
                 s.motion.to((key, CH_IND), w, preset::HOVER);
             }
@@ -2287,6 +2389,12 @@ mod tests {
             s.label.fade.set(1.0);
             s.label.pill.to(Rect::new(0.0, 0.0, 80.0, 28.0));
             s.label.pill.to(Rect::new(60.0, 0.0, 80.0, 28.0));
+            // A launch bloom and an activation bloom (with its rest rim) in flight too.
+            aura_launch(&mut s.auras, TileKey::Trash, true);
+            let mut a = AuraBloom::default();
+            a.trigger();
+            a.set_rest(AURA_REST);
+            s.auras.insert(TileKey::Apps, a);
         });
         FRAMES_ON.store(true, Ordering::Release);
         frame::request(Client::Dock, RateCap::Monitor);
@@ -2328,6 +2436,69 @@ mod tests {
         }
         assert!(!is_excluded_class("Chrome_WidgetWin_1"));
         assert!(!is_excluded_class("ApplicationFrameWindow"));
+    }
+
+    fn item(hwnd: isize, exe: &str, active: bool) -> DockAppItem {
+        DockAppItem { hwnd, pid: hwnd as u32, title: exe.into(), exe_path: format!(r"C:\Apps\{exe}.exe"), is_active: active, ..DockAppItem::default() }
+    }
+
+    #[test]
+    fn pinned_and_unpinned_running_apps_both_show() {
+        let pins = vec![r"C:\Apps\editor.exe".to_string(), r"C:\Apps\mail.exe".to_string()];
+        // A pins-only Dock (built before the first enumeration) gains the live windows on merge.
+        let first = merged_groups(&pins, Some(Vec::new()), &[]);
+        assert_eq!(first.len(), 2);
+        assert!(first.iter().all(|g| !g.is_running()));
+        let live = vec![item(10, "editor", false), item(20, "browser", true), item(30, "terminal", false)];
+        let merged = merged_groups(&pins, Some(live), &first);
+        assert_eq!(merged.len(), 4, "2 pins (one running) + 2 unpinned running apps: {merged:?}");
+        assert!(merged.iter().filter(|g| g.is_running()).count() == 3);
+        assert!(merged.iter().any(|g| g.spec.is_none() && g.windows.iter().any(|w| w.hwnd == 20)));
+        assert!(merged.iter().any(|g| g.spec.is_some() && g.windows.iter().any(|w| w.hwnd == 10)));
+        // No fresh enumeration: the known windows survive a re-merge.
+        let again = merged_groups(&pins, None, &merged);
+        assert_eq!(again, merged);
+    }
+
+    #[test]
+    fn auras_bloom_on_activation_rest_while_active_and_release_the_pacer() {
+        let pins = vec![r"C:\Apps\editor.exe".to_string()];
+        let mut groups = build_groups(&pins, vec![item(10, "editor", false), item(20, "browser", true)]);
+        let mut auras = HashMap::new();
+        assert!(sync_auras(&mut auras, &groups, true));
+        let active = groups.iter().find(|g| g.is_active()).unwrap().key();
+        assert_eq!(auras.len(), 1);
+        assert!(auras[&active].is_moving());
+        // Settles in finite frames to a static rest rim: zero motion, the pacer can stop.
+        let mut n = 0;
+        while step_auras(&mut auras, 1.0 / 60.0) {
+            n += 1;
+            assert!(n < 120);
+        }
+        assert!(!auras[&active].is_moving());
+        assert!((auras[&active].frame().intensity - AURA_REST).abs() < 1e-6);
+        assert_eq!(auras[&active].frame().bloom, 0.0);
+        assert!(!sync_auras(&mut auras, &groups, true), "steady state changes nothing");
+        // Focus moves to the editor: it blooms, the browser rim goes off and is dropped.
+        for g in &mut groups {
+            for w in &mut g.windows {
+                w.is_active = w.hwnd == 10;
+            }
+        }
+        assert!(sync_auras(&mut auras, &groups, true));
+        while step_auras(&mut auras, 1.0 / 60.0) {}
+        assert_eq!(auras.len(), 1);
+        assert!(!auras.contains_key(&active));
+        // Animations off: blooms jump straight to rest (never moving).
+        let mut still = HashMap::new();
+        sync_auras(&mut still, &groups, false);
+        assert!(still.values().all(|a| !a.is_moving()));
+        assert!(!step_auras(&mut still, 1.0 / 60.0));
+        // A launch bloom on an inactive tile ends fully off and is dropped.
+        aura_launch(&mut still, TileKey::Trash, true);
+        while step_auras(&mut still, 1.0 / 60.0) {}
+        assert!(!still.contains_key(&TileKey::Trash));
+        assert_eq!(aether_ui::pacer::subscribers(), 0);
     }
 
     #[test]

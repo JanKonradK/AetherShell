@@ -15,21 +15,26 @@
 //! - `Replace` = verified `ABS_AUTOHIDE` + `SW_HIDE`: auto-hide releases the 48 px work-area strip
 //!   Explorer would otherwise keep reserved for a hidden taskbar.
 //! - Every auto-hide write is read back through `ABM_GETSTATE`; a mismatch is an error, never `true`.
-//! - While `Replace` is active, a rate-limited out-of-context `EVENT_OBJECT_SHOW` hook (Explorer's
-//!   pid only) re-hides `Shell_TrayWnd` / `Shell_SecondaryTrayWnd`; [`reassert`] retries at 0.5 s and
-//!   2 s after Explorer restarts or displays change. [`peek_tray`] shows the tray temporarily.
+//! - While `Replace` is active, the `shell_guard` thread keeps `Shell_TrayWnd` /
+//!   `Shell_SecondaryTrayWnd` hidden (uncapped WinEvent watcher, storm detector, optional hard lock);
+//!   [`reassert`] retries at 0.5 s, 2 s and 5 s after Explorer restarts or displays change.
+//!   [`peek_tray`] shows the tray until the first foreign foreground change or 8 s.
+//! - v6.0 additive journal fields: `tray_lock` (trays disabled / pushed to the z-bottom) and
+//!   `frozen` (suspended shell hosts). Every restore path resumes frozen hosts first, then
+//!   re-enables the trays, then shows them.
+//! - Mode state lives in atomics (timers and other threads never borrow `APP`).
 
 use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::Duration;
 
-use aether_types::TaskbarMode;
+use aether_types::{FrozenHost, TaskbarMode, TrayLockJournal};
 use serde::{Deserialize, Serialize};
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     VK_LWIN,
@@ -38,15 +43,15 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, KillTimer,
-    SetTimer, ShowWindowAsync, EVENT_OBJECT_SHOW, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    EnumWindows, FindWindowW, GetClassNameW, IsWindow, IsWindowVisible, KillTimer, SetTimer, ShowWindowAsync, SW_HIDE,
+    SW_SHOWNOACTIVATE,
 };
 
 use crate::guard_role::{spawn_guard, GuardHandle};
 use crate::win_key::HOOK_TAG;
 
-/// Keep/Revert window after a taskbar mode change (single v6.0 window).
+/// Keep/Revert window after a taskbar mode change (single v6.0 window owned by `confirm`).
+#[cfg(test)]
 pub const CONFIRM_SECS: u64 = aether_types::CONFIRM_SECS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +65,12 @@ pub struct TaskbarJournal {
     /// field: v5.0 ignores it, and v5.0 journals read as `false`.
     #[serde(default)]
     pub desktop_icons_hidden: bool,
+    /// v6.0: the shell guard disabled the trays / pushed them to the z-bottom (additive).
+    #[serde(default)]
+    pub tray_lock: TrayLockJournal,
+    /// v6.0: shell hosts suspended by the shell guard, journaled before each suspend (additive).
+    #[serde(default)]
+    pub frozen: Vec<FrozenHost>,
 }
 
 impl TaskbarJournal {
@@ -71,52 +82,54 @@ impl TaskbarJournal {
             owner_pid: std::process::id(),
             written_epoch: chrono::Utc::now().timestamp().max(0) as u64,
             desktop_icons_hidden,
+            tray_lock: TrayLockJournal::default(),
+            frozen: Vec::new(),
         }
+    }
+
+    /// `self` with the guard's fields (`tray_lock`, `frozen`) carried over from `old`.
+    fn carry(mut self, old: Option<&TaskbarJournal>) -> Self {
+        if let Some(o) = old {
+            self.tray_lock = o.tray_lock;
+            self.frozen.clone_from(&o.frozen);
+        }
+        self
+    }
+
+    /// Nothing for a restore to do beyond the taskbar mode and icons.
+    fn guard_idle(&self) -> bool {
+        self.tray_lock == TrayLockJournal::default() && self.frozen.is_empty()
     }
 }
 
-/// 10-second Keep/Revert guard for opt-in taskbar mode transitions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TaskbarConfirmGuard {
-    previous_mode: Option<TaskbarMode>,
-    deadline: Option<Instant>,
+/// Serialises read-modify-write of the journal between the UI and the guard threads.
+static JOURNAL_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Guard thread: changes the guard's fields of the live journal (created as `Untouched` when the
+/// taskbar has none). A no-op change never creates a journal.
+pub fn update_journal(f: impl FnOnce(&mut TaskbarJournal)) -> Result<(), String> {
+    let _g = JOURNAL_LOCK.lock();
+    let path = default_journal_path();
+    let existing = read_journal_at(&path);
+    let had = existing.is_some();
+    if !had && path.exists() {
+        // Unparseable: never overwrite it (kept for manual inspection).
+        return Err("Corrupt taskbar journal".into());
+    }
+    let mut j = existing.unwrap_or_else(|| TaskbarJournal::new(TaskbarMode::Untouched, query_autohide_state().unwrap_or(false), false));
+    let before = j.clone();
+    f(&mut j);
+    if j == before || (!had && j.guard_idle()) {
+        return Ok(());
+    }
+    write_journal_at(&path, &j)
 }
 
-impl TaskbarConfirmGuard {
-    /// Starts or extends the countdown while preserving the original unconfirmed `previous_mode`.
-    pub fn arm(&mut self, prev: TaskbarMode, now: Instant) {
-        if self.previous_mode.is_none() {
-            self.previous_mode = Some(prev);
-        }
-        self.deadline = Some(now + Duration::from_secs(CONFIRM_SECS));
-    }
-
-    pub fn confirm(&mut self) -> bool {
-        let had = self.previous_mode.take().is_some();
-        self.deadline = None;
-        had
-    }
-
-    #[cfg(test)]
-    pub fn is_active(&self) -> bool {
-        self.previous_mode.is_some()
-    }
-
-    #[cfg(test)]
-    pub fn remaining_secs(&self, now: Instant) -> Option<u64> {
-        let d = self.deadline?;
-        self.previous_mode?;
-        Some(d.saturating_duration_since(now).as_secs())
-    }
-
-    pub fn revert_if_expired(&mut self, now: Instant) -> Option<TaskbarMode> {
-        let deadline = self.deadline?;
-        if now < deadline {
-            return None;
-        }
-        self.deadline = None;
-        self.previous_mode.take()
-    }
+/// Writes a controller journal, keeping the guard's fields of the journal on disk.
+fn write_controller_journal(path: &Path, j: TaskbarJournal) -> Result<(), String> {
+    let _g = JOURNAL_LOCK.lock();
+    let j = j.carry(read_journal_at(path).as_ref());
+    write_journal_at(path, &j)
 }
 
 #[derive(Default)]
@@ -125,7 +138,6 @@ pub struct TaskbarController {
     /// AetherShell hid the desktop icons (journaled).
     icons_hidden: bool,
     guard: Option<GuardHandle>,
-    pub confirm_guard: TaskbarConfirmGuard,
 }
 
 impl TaskbarController {
@@ -141,12 +153,25 @@ impl TaskbarController {
         if mode == self.current_mode {
             return Ok(());
         }
+        let leaving_replace = self.current_mode == TaskbarMode::Replace && mode != TaskbarMode::Replace;
+        if leaving_replace {
+            crate::shell_guard::set_replace(false);
+            crate::shell_guard::tray_lock::release();
+        }
         if mode == TaskbarMode::Untouched {
-            if self.icons_hidden {
+            let res = if self.icons_hidden {
                 // Icons stay hidden: put the taskbar back but keep the journal for the icons.
-                restore_taskbar_keep_icons(&default_journal_path())?;
+                restore_taskbar_keep_icons(&default_journal_path())
             } else {
-                restore_from_journal()?;
+                restore_from_journal().map(|_| ())
+            };
+            if let Err(e) = res {
+                if leaving_replace {
+                    crate::shell_guard::set_replace(true);
+                }
+                return Err(e);
+            }
+            if !self.icons_hidden {
                 self.guard = None;
             }
             self.current_mode = TaskbarMode::Untouched;
@@ -166,7 +191,7 @@ impl TaskbarController {
         }
 
         let journal = TaskbarJournal::new(mode, prev_autohide, self.icons_hidden);
-        write_journal_at(&journal_path, &journal)?;
+        write_controller_journal(&journal_path, journal)?;
 
         if let Err(e) = self.ensure_guard() {
             if !had_journal {
@@ -188,6 +213,9 @@ impl TaskbarController {
             if !had_journal {
                 // Nothing was ours before this call: put Explorer back exactly as journaled.
                 let _ = restore_from_journal_at(&journal_path, None);
+            }
+            if leaving_replace {
+                crate::shell_guard::set_replace(true);
             }
             return Err(format!("Taskbar change failed: {e}"));
         }
@@ -218,12 +246,12 @@ impl TaskbarController {
         if !hide {
             restore_icons()?;
             self.icons_hidden = false;
-            ICONS_HIDDEN.with(|c| c.set(false));
+            ICONS_HIDDEN.store(false, Ordering::Release);
             return match read_journal_at(&path) {
                 // The taskbar still needs its journal: keep it, without the icons flag.
-                Some(mut j) if self.current_mode != TaskbarMode::Untouched => {
+                Some(mut j) if self.current_mode != TaskbarMode::Untouched || !j.guard_idle() => {
                     j.desktop_icons_hidden = false;
-                    write_journal_at(&path, &j)
+                    write_controller_journal(&path, j)
                 }
                 Some(_) => {
                     self.guard = None;
@@ -241,10 +269,10 @@ impl TaskbarController {
             // Taskbar untouched: record its live auto-hide so a v5.0 restore of this journal is a no-op.
             None => TaskbarJournal::new(self.current_mode, query_autohide_state().unwrap_or(false), true),
         };
-        write_journal_at(&path, &journal)?;
+        write_controller_journal(&path, journal.clone())?;
         let undo = |path: &Path| {
             if had_journal {
-                let _ = write_journal_at(path, &TaskbarJournal { desktop_icons_hidden: false, ..journal.clone() });
+                let _ = write_controller_journal(path, TaskbarJournal { desktop_icons_hidden: false, ..journal.clone() });
             } else {
                 let _ = fs::remove_file(path);
             }
@@ -261,18 +289,20 @@ impl TaskbarController {
             return Err(format!("Desktop icons: {e}"));
         }
         self.icons_hidden = true;
-        ICONS_HIDDEN.with(|c| c.set(true));
+        ICONS_HIDDEN.store(true, Ordering::Release);
         Ok(())
     }
 
     /// Clean exit / `WM_ENDSESSION`: taskbar and desktop icons back exactly as journaled.
     pub fn restore_on_exit(&mut self) {
+        // Frozen hosts first, then the lock, then the taskbar (v6.0 restore order).
+        crate::shell_guard::stop_and_resume();
         if self.current_mode != TaskbarMode::Untouched || self.icons_hidden {
             let _ = restore_from_journal();
             self.current_mode = TaskbarMode::Untouched;
             self.icons_hidden = false;
         }
-        ICONS_HIDDEN.with(|c| c.set(false));
+        ICONS_HIDDEN.store(false, Ordering::Release);
         set_active(TaskbarMode::Untouched, false);
         self.guard = None;
     }
@@ -293,68 +323,90 @@ fn remove_journal(path: &Path) -> Result<(), String> {
     }
 }
 
-/// `apply_mode(Untouched)` while the icons stay hidden: shows the trays, restores auto-hide, and
-/// rewrites the journal as `Untouched` with the live auto-hide state (a later restore, also by
-/// v5.0, then only shows the icons / changes nothing).
+/// `apply_mode(Untouched)` while the icons stay hidden: resumes frozen hosts, unlocks and
+/// shows the trays, restores auto-hide, and rewrites the journal as `Untouched` (clearing
+/// `tray_lock` and `frozen`) with the live auto-hide state.
 fn restore_taskbar_keep_icons(path: &Path) -> Result<(), String> {
     let Some(j) = read_journal_at(path) else { return Ok(()) };
-    if j.mode != TaskbarMode::Untouched {
+    if !j.frozen.is_empty() {
+        crate::shell_guard::host_freeze::resume_journaled(&j.frozen);
+    }
+    if j.mode != TaskbarMode::Untouched || j.tray_lock != TrayLockJournal::default() {
         let trays = collect_tray_hwnds();
         if trays.is_empty() {
             return Err("Explorer taskbar unavailable; retaining journal".into());
         }
-        show_tray_hwnds(&trays);
-        set_autohide_state(j.prev_autohide)
-            .map_err(|e| format!("Could not restore taskbar auto-hide ({e}); retaining journal"))?;
+        crate::shell_guard::tray_lock::unlock(&trays);
+        if j.mode != TaskbarMode::Untouched {
+            show_tray_hwnds(&trays);
+            set_autohide_state(j.prev_autohide)
+                .map_err(|e| format!("Could not restore taskbar auto-hide ({e}); retaining journal"))?;
+        }
     }
-    write_journal_at(path, &TaskbarJournal { mode: TaskbarMode::Untouched, ..j })
+    let updated = TaskbarJournal {
+        mode: TaskbarMode::Untouched,
+        tray_lock: TrayLockJournal::default(),
+        frozen: Vec::new(),
+        ..j
+    };
+    let _g = JOURNAL_LOCK.lock();
+    write_journal_at(path, &updated)
 }
 
+/// Mode the UI thread last applied successfully (mirrors `TaskbarController::current_mode`, so
+/// timers and other threads never need to borrow `APP`). `0` Untouched, `1` AutoHide, `2` Replace.
+static ACTIVE: AtomicU8 = AtomicU8::new(0);
+/// Auto-hide state before we took over (rewritten into the journal if it goes missing).
+static PREV_AUTOHIDE: AtomicBool = AtomicBool::new(false);
+/// The controller hides the desktop icons (mirrors `TaskbarController::icons_hidden`).
+static ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
-    /// Mode the UI thread last applied successfully (mirrors `TaskbarController::current_mode`, so
-    /// timers and WinEvent callbacks never need to borrow `APP`).
-    static ACTIVE: Cell<TaskbarMode> = const { Cell::new(TaskbarMode::Untouched) };
-    /// Auto-hide state before we took over (rewritten into the journal if it goes missing).
-    static PREV_AUTOHIDE: Cell<bool> = const { Cell::new(false) };
-    /// `TrayPeek` is showing the tray: the watcher and reassert leave it alone.
-    static PEEKING: Cell<bool> = const { Cell::new(false) };
-    /// `EVENT_OBJECT_SHOW` hook and the Explorer pid it is scoped to.
-    static SHOW_HOOK: Cell<Option<(HWINEVENTHOOK, u32)>> = const { Cell::new(None) };
-    /// Watcher rate limit: window start and hides performed in it.
-    static HIDE_BUDGET: Cell<Option<(Instant, u32)>> = const { Cell::new(None) };
-    /// Pending reassert retry timers (thread timers, `hwnd = NULL`).
+    /// Pending reassert retry timers (UI-thread timers, `hwnd = NULL`).
     static RETRY_TIMERS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
-    /// The controller hides the desktop icons (mirrors `TaskbarController::icons_hidden`).
-    static ICONS_HIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
+const fn mode_bits(m: TaskbarMode) -> u8 {
+    match m {
+        TaskbarMode::Untouched => 0,
+        TaskbarMode::AutoHide => 1,
+        TaskbarMode::Replace => 2,
+    }
+}
+
+const fn mode_of(b: u8) -> TaskbarMode {
+    match b {
+        1 => TaskbarMode::AutoHide,
+        2 => TaskbarMode::Replace,
+        _ => TaskbarMode::Untouched,
+    }
+}
+
+fn active() -> TaskbarMode {
+    mode_of(ACTIVE.load(Ordering::Acquire))
 }
 
 /// Retry schedule after `TaskbarCreated` / `WM_DISPLAYCHANGE`; the 5 s pass catches 24H2
 /// secondary trays and desktop windows that Explorer recreates late.
 const RETRY_MS: [u32; 3] = [500, 2_000, 5_000];
-/// Immediate re-hides allowed per window before the watcher defers to [`reassert`].
-const HIDE_BURST: u32 = 4;
-const HIDE_WINDOW: Duration = Duration::from_secs(1);
-
 fn set_active(mode: TaskbarMode, prev_autohide: bool) {
-    ACTIVE.with(|a| a.set(mode));
-    PREV_AUTOHIDE.with(|p| p.set(prev_autohide));
-    if mode != TaskbarMode::Replace {
-        PEEKING.with(|p| p.set(false));
-    }
-    sync_show_hook(mode == TaskbarMode::Replace);
+    ACTIVE.store(mode_bits(mode), Ordering::Release);
+    PREV_AUTOHIDE.store(prev_autohide, Ordering::Release);
+    // The guard thread watches and locks the trays only while they are replaced.
+    crate::shell_guard::set_replace(mode == TaskbarMode::Replace);
 }
 
 /// Mode currently enforced on Explorer.
 #[cfg(test)]
 pub fn active_mode() -> TaskbarMode {
-    ACTIVE.with(Cell::get)
+    active()
 }
 
 /// `TaskbarCreated` / `WM_DISPLAYCHANGE`: re-applies the active mode (and hidden desktop icons)
 /// now, then again at 0.5 s, 2 s and 5 s (Explorer recreates secondary trays and the desktop
 /// late). Calls within the window are debounced: the retry schedule restarts instead of stacking.
 pub fn reassert() {
-    if ACTIVE.with(Cell::get) == TaskbarMode::Untouched && !ICONS_HIDDEN.with(Cell::get) {
+    if active() == TaskbarMode::Untouched && !ICONS_HIDDEN.load(Ordering::Acquire) {
         return;
     }
     let _ = reassert_now();
@@ -398,9 +450,9 @@ unsafe extern "system" fn on_retry_timer(_: HWND, _: u32, id: usize, _: u32) {
 /// Re-applies the active mode without touching the controller: journal present (rewritten from
 /// the cached previous state if it vanished), verified auto-hide, trays hidden for `Replace`.
 fn reassert_now() -> Result<(), String> {
-    let mode = ACTIVE.with(Cell::get);
-    let icons = ICONS_HIDDEN.with(Cell::get);
-    if (mode == TaskbarMode::Untouched && !icons) || PEEKING.with(Cell::get) {
+    let mode = active();
+    let icons = ICONS_HIDDEN.load(Ordering::Acquire);
+    if (mode == TaskbarMode::Untouched && !icons) || is_peeking() {
         return Ok(());
     }
     let path = default_journal_path();
@@ -408,9 +460,9 @@ fn reassert_now() -> Result<(), String> {
         let prev = if mode == TaskbarMode::Untouched {
             query_autohide_state().unwrap_or(false)
         } else {
-            PREV_AUTOHIDE.with(Cell::get)
+            PREV_AUTOHIDE.load(Ordering::Acquire)
         };
-        write_journal_at(&path, &TaskbarJournal::new(mode, prev, icons))?;
+        write_controller_journal(&path, TaskbarJournal::new(mode, prev, icons))?;
     }
     // Explorer restarts with its icons visible: hide them again (journal already says so).
     let icons_result = if icons { aether_system::desktop_icons::set_hidden(true).map(|_| ()) } else { Ok(()) };
@@ -425,116 +477,28 @@ fn reassert_now() -> Result<(), String> {
     if mode == TaskbarMode::Replace {
         hide_tray_hwnds(&trays);
     }
-    sync_show_hook(mode == TaskbarMode::Replace);
+    // Re-scopes the guard's watcher to a restarted Explorer and re-applies the lock.
+    crate::shell_guard::set_replace(mode == TaskbarMode::Replace);
     icons_result
 }
 
 /// Whether the hidden tray is currently peeking.
 pub fn is_peeking() -> bool {
-    PEEKING.with(Cell::get)
+    crate::shell_guard::tray_lock::is_peeking()
 }
 
 /// `TrayPeek`: `true` shows the hidden tray (`SW_SHOWNA`, no focus change) while `Replace` is
-/// active; `false` ends the peek and re-hides it through [`reassert`].
+/// active, until the first foreign foreground change or 8 s; `false` ends the peek (re-hidden by
+/// the guard).
 pub fn peek_tray(show: bool) {
-    if ACTIVE.with(Cell::get) != TaskbarMode::Replace {
+    if active() != TaskbarMode::Replace {
         return;
     }
     if show {
-        PEEKING.with(|p| p.set(true));
-        // SAFETY: async show of verified tray windows without activation.
-        unsafe {
-            for h in collect_tray_hwnds() {
-                let _ = ShowWindowAsync(h, SW_SHOWNA);
-            }
-        }
+        crate::shell_guard::tray_lock::start_peek();
     } else {
-        PEEKING.with(|p| p.set(false));
+        crate::shell_guard::tray_lock::end_peek();
         reassert();
-    }
-}
-
-/// Installs (or re-scopes after an Explorer restart) / removes the `EVENT_OBJECT_SHOW` watcher.
-fn sync_show_hook(want: bool) {
-    let explorer_pid = if want { find_primary_tray().map(window_pid).unwrap_or(0) } else { 0 };
-    let current = SHOW_HOOK.with(Cell::get);
-    if let Some((hook, pid)) = current {
-        if want && pid == explorer_pid && explorer_pid != 0 {
-            return;
-        }
-        // SAFETY: hook installed by this thread.
-        unsafe {
-            let _ = UnhookWinEvent(hook);
-        }
-        SHOW_HOOK.with(|h| h.set(None));
-    }
-    if !want || explorer_pid == 0 {
-        return;
-    }
-    // SAFETY: out-of-context hook scoped to Explorer's pid; callbacks arrive on this thread's
-    // message loop; unhooked when Replace ends.
-    let hook = unsafe {
-        SetWinEventHook(
-            EVENT_OBJECT_SHOW,
-            EVENT_OBJECT_SHOW,
-            None,
-            Some(on_object_show),
-            explorer_pid,
-            0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-        )
-    };
-    if !hook.is_invalid() {
-        SHOW_HOOK.with(|h| h.set(Some((hook, explorer_pid))));
-    }
-}
-
-fn window_pid(hwnd: HWND) -> u32 {
-    let mut pid = 0u32;
-    // SAFETY: out-pointer.
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    pid
-}
-
-fn is_tray_class(hwnd: HWND) -> bool {
-    let mut cls = [0u16; 64];
-    // SAFETY: fixed buffer.
-    let n = unsafe { GetClassNameW(hwnd, &mut cls) };
-    let name = String::from_utf16_lossy(&cls[..n.max(0) as usize]);
-    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
-}
-
-/// Takes one unit of the watcher's hide budget; `false` once the burst is spent.
-fn take_hide_budget(now: Instant) -> bool {
-    let (start, used) = match HIDE_BUDGET.with(Cell::get) {
-        Some((start, used)) if now.duration_since(start) < HIDE_WINDOW => (start, used),
-        _ => (now, 0),
-    };
-    HIDE_BUDGET.with(|b| b.set(Some((start, used + 1))));
-    used < HIDE_BURST
-}
-
-unsafe extern "system" fn on_object_show(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    hwnd: HWND,
-    id_object: i32,
-    id_child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    // OBJID_WINDOW / CHILDID_SELF only: the tray window itself, not its children.
-    if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
-        return;
-    }
-    if ACTIVE.with(Cell::get) != TaskbarMode::Replace || PEEKING.with(Cell::get) || !is_tray_class(hwnd) {
-        return;
-    }
-    if take_hide_budget(Instant::now()) {
-        let _ = ShowWindowAsync(hwnd, SW_HIDE);
-    } else {
-        // Explorer keeps re-showing: stop fighting per event, settle through the retry schedule.
-        schedule_retries();
     }
 }
 
@@ -592,11 +556,19 @@ pub fn restore_from_journal_at(path: &Path, expected_owner: Option<u32>) -> Resu
             return Ok(false);
         }
     }
-    if j.mode != TaskbarMode::Untouched {
+    // v6.0 order: resume frozen hosts, then unlock the trays, then show them.
+    if !j.frozen.is_empty() {
+        crate::shell_guard::host_freeze::resume_journaled(&j.frozen);
+    }
+    if j.mode != TaskbarMode::Untouched || j.tray_lock != TrayLockJournal::default() {
         let tray_hwnds = collect_tray_hwnds();
         if tray_hwnds.is_empty() {
             return Err("Explorer taskbar unavailable; retaining journal".into());
         }
+        crate::shell_guard::tray_lock::unlock(&tray_hwnds);
+    }
+    if j.mode != TaskbarMode::Untouched {
+        let tray_hwnds = collect_tray_hwnds();
         show_tray_hwnds(&tray_hwnds);
         set_autohide_state(j.prev_autohide)
             .map_err(|e| format!("Could not restore taskbar auto-hide ({e}); retaining journal"))?;
@@ -638,6 +610,7 @@ pub fn restore_taskbar_emergency() -> Result<(), String> {
 /// Showing is always the safe direction, so this needs no journal.
 pub fn show_hidden_trays() -> bool {
     let trays = collect_tray_hwnds();
+    crate::shell_guard::tray_lock::unlock(&trays);
     for &hwnd in &trays {
         // SAFETY: read-only visibility query + non-blocking async restore on shell tray window.
         unsafe {
@@ -770,7 +743,7 @@ fn autohide_bits(current: u32, autohide: bool) -> u32 {
     }
 }
 
-fn collect_tray_hwnds() -> Vec<HWND> {
+pub(crate) fn collect_tray_hwnds() -> Vec<HWND> {
     let mut out = Vec::new();
     // SAFETY: read-only window enumeration of verified `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` classes.
     unsafe {
@@ -847,6 +820,8 @@ mod tests {
             owner_pid: 42,
             written_epoch: 1_700_000_000,
             desktop_icons_hidden: false,
+            tray_lock: TrayLockJournal::default(),
+            frozen: Vec::new(),
         };
         write_journal_at(&path, &j).unwrap();
         assert_eq!(read_journal_at(&path), Some(j.clone()));
@@ -887,6 +862,8 @@ mod tests {
             owner_pid: 7,
             written_epoch: 1_800_000_000,
             desktop_icons_hidden: true,
+            tray_lock: TrayLockJournal { disabled: true, z_bottom: true },
+            frozen: vec![FrozenHost { name: "SearchHost.exe".into(), pid: 77, create_time: 5 }],
         };
         write_journal_at(&path, &v51).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
@@ -937,44 +914,59 @@ mod tests {
     }
 
     #[test]
-    fn watcher_budget_limits_bursts() {
-        let t0 = Instant::now();
-        HIDE_BUDGET.with(|b| b.set(None));
-        assert!((0..HIDE_BURST).all(|_| take_hide_budget(t0)));
-        assert!(!take_hide_budget(t0 + Duration::from_millis(500)));
-        assert!(take_hide_budget(t0 + HIDE_WINDOW + Duration::from_millis(1)));
-    }
-
-    #[test]
     fn untouched_default_never_touches_explorer() {
         assert_eq!(active_mode(), TaskbarMode::Untouched);
         // No-ops while untouched: no timers, no hook, no journal writes.
         reassert();
         peek_tray(true);
-        assert!(RETRY_TIMERS.with(Cell::get) == [0; 3] && SHOW_HOOK.with(Cell::get).is_none());
-        assert!(!PEEKING.with(Cell::get));
+        assert!(RETRY_TIMERS.with(Cell::get) == [0; 3]);
+        assert!(!is_peeking());
     }
 
     #[test]
-    fn confirm_guard_preserves_original_mode_and_times_out() {
-        let t0 = Instant::now();
-        let mut g = TaskbarConfirmGuard::default();
-        assert!(!g.is_active());
-        g.arm(TaskbarMode::Untouched, t0);
-        // Second mode transition before Keep/Expiry must keep original Untouched!
-        g.arm(TaskbarMode::AutoHide, t0 + Duration::from_secs(2));
-        assert!(g.is_active());
-        assert_eq!(g.remaining_secs(t0 + Duration::from_secs(6)), Some(CONFIRM_SECS - 4));
-        assert_eq!(g.revert_if_expired(t0 + Duration::from_secs(9)), None);
-        assert_eq!(
-            g.revert_if_expired(t0 + Duration::from_secs(CONFIRM_SECS + 2)),
-            Some(TaskbarMode::Untouched)
-        );
-        assert!(!g.is_active());
+    fn v60_journal_adds_tray_lock_and_frozen_and_reads_v51_journals() {
+        let (dir, path) = temp_journal("v60");
+        // A v5.1 journal (no guard fields) parses with both defaulted.
+        let v51_raw = r#"{"schema_version":1,"mode":"replace","prev_autohide":false,"owner_pid":3,"written_epoch":1,"desktop_icons_hidden":true}"#;
+        let j: TaskbarJournal = serde_json::from_str(v51_raw).expect("v6.0 parses a v5.1 journal");
+        assert_eq!((j.tray_lock, j.frozen.len()), (TrayLockJournal::default(), 0));
+        assert!(j.guard_idle());
+        // The v6.0 fields round-trip and a v5.0 reader still parses the file.
+        let frozen = vec![FrozenHost { name: "StartMenuExperienceHost.exe".into(), pid: 4242, create_time: 99 }];
+        let v60 = TaskbarJournal { tray_lock: TrayLockJournal { disabled: true, z_bottom: true }, frozen: frozen.clone(), ..j };
+        write_journal_at(&path, &v60).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"tray_lock\"") && raw.contains("\"frozen\"") && raw.contains("StartMenuExperienceHost.exe"));
+        assert_eq!(read_journal_at(&path), Some(v60.clone()));
+        let old: V50Journal = serde_json::from_str(&raw).expect("v5.0 still parses v6.0");
+        assert_eq!(old.owner_pid, 3);
+        assert!(!v60.guard_idle());
+        // Controller rewrites keep the guard's fields.
+        let fresh = TaskbarJournal::new(TaskbarMode::AutoHide, true, false).carry(Some(&v60));
+        assert_eq!((fresh.tray_lock, fresh.frozen), (v60.tray_lock, frozen));
+        assert_eq!(TaskbarJournal::new(TaskbarMode::AutoHide, true, false).carry(None).frozen.len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        g.arm(TaskbarMode::AutoHide, t0);
-        assert!(g.confirm());
-        assert!(!g.is_active());
-        assert_eq!(g.revert_if_expired(t0 + Duration::from_secs(20)), None);
+    #[test]
+    fn untouched_journal_with_stale_frozen_hosts_restores_and_drops_them() {
+        let (dir, path) = temp_journal("stale");
+        // pid 0 never matches a live process: the stale entry is dropped, the journal removed.
+        let j = TaskbarJournal {
+            frozen: vec![FrozenHost { name: "SearchHost.exe".into(), pid: 0, create_time: 1 }],
+            ..TaskbarJournal::new(TaskbarMode::Untouched, false, false)
+        };
+        write_journal_at(&path, &j).unwrap();
+        assert_eq!(restore_from_journal_at(&path, Some(std::process::id())), Ok(true));
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_bits_round_trip() {
+        for m in [TaskbarMode::Untouched, TaskbarMode::AutoHide, TaskbarMode::Replace] {
+            assert_eq!(mode_of(mode_bits(m)), m);
+        }
+        assert_eq!(CONFIRM_SECS, 30);
     }
 }
