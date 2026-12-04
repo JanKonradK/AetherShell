@@ -120,6 +120,8 @@ struct DibBuffer {
     mem_dc: HDC,
     hbmp: HBITMAP,
     prev_obj: HGDIOBJ,
+    /// Top-down 32 bpp pixels (`w * h * 4` bytes), owned by `hbmp`.
+    bits: *mut u8,
     w: i32,
     h: i32,
 }
@@ -161,6 +163,7 @@ impl DibBuffer {
                 mem_dc,
                 hbmp,
                 prev_obj,
+                bits: bits.cast(),
                 w,
                 h,
             })
@@ -533,6 +536,62 @@ impl RetainedSurface {
         self.last = Some((w, h, dpi));
         self.force_full = false;
         Ok(region.map_or(Presented::Full, Presented::Dirty))
+    }
+
+    /// Scrolls the retained pixels inside `rect_px` by `dy_px` rows (positive moves content down,
+    /// negative up) with an in-place `memmove` of the DIB rows, clears the strip that scrolled into
+    /// view and returns it. Render that strip next ([`Self::render`] with `Some(strip)` and the
+    /// scrolled scene), then blit `rect_px`: a list scroll then repaints a strip instead of the
+    /// whole surface. `None` before the first frame or for a rect outside the surface (render in
+    /// full); an empty rect for `dy_px == 0`.
+    pub fn scroll(&mut self, rect_px: RectPx, dy_px: i32) -> Option<RectPx> {
+        let (Some(dib), true) = (self.dib.as_ref(), self.has_frame()) else { return None };
+        if dib.bits.is_null() {
+            return None;
+        }
+        let r = RectPx::new(rect_px.l.max(0), rect_px.t.max(0), rect_px.r.min(dib.w), rect_px.b.min(dib.h));
+        if r.is_empty() {
+            return None;
+        }
+        if dy_px == 0 {
+            return Some(RectPx::default());
+        }
+        let stride = dib.w as usize * 4;
+        let (x0, row_bytes) = (r.l as usize * 4, r.width() as usize * 4);
+        let full_rows = r.l == 0 && r.r == dib.w;
+        let exposed = if dy_px.unsigned_abs() >= r.height() as u32 {
+            r
+        } else if dy_px > 0 {
+            RectPx::new(r.l, r.t, r.r, r.t + dy_px)
+        } else {
+            RectPx::new(r.l, r.b + dy_px, r.r, r.b)
+        };
+        // SAFETY: every offset stays inside the `w * h * 4` byte DIB owned by `dib`; GDI and D2D
+        // are flushed first, and `ptr::copy` allows the overlapping source / destination.
+        unsafe {
+            let _ = GdiFlush();
+            let base = dib.bits;
+            let row = |y: i32| base.add(y as usize * stride + x0);
+            if exposed != r {
+                let moved = r.height() - dy_px.abs();
+                let (src_t, dst_t) = if dy_px > 0 { (r.t, r.t + dy_px) } else { (r.t - dy_px, r.t) };
+                if full_rows {
+                    std::ptr::copy(row(src_t), row(dst_t), moved as usize * stride);
+                } else if dy_px > 0 {
+                    for i in (0..moved).rev() {
+                        std::ptr::copy(row(src_t + i), row(dst_t + i), row_bytes);
+                    }
+                } else {
+                    for i in 0..moved {
+                        std::ptr::copy(row(src_t + i), row(dst_t + i), row_bytes);
+                    }
+                }
+            }
+            for y in exposed.t..exposed.b {
+                std::ptr::write_bytes(row(y), 0, row_bytes);
+            }
+        }
+        Some(exposed)
     }
 
     /// Copies `rc_paint` of the retained frame to `hdc` (`BitBlt SRCCOPY`); `false` (painting
@@ -1667,5 +1726,277 @@ mod tests {
             assert!((first >> 16) & 0xFF > 0xC0 && first & 0xFF < 0x40, "{first:08X}");
             assert!((last >> 16) & 0xFF < 0x40 && last & 0xFF > 0xC0, "{last:08X}");
         }
+    }
+    /// Renders frames of `cmds` into a 64x64 premultiplied buffer with persistent resources.
+    fn render_frames(gfx: &Gfx, res: &mut TargetResources, frames: &[&[Cmd]]) -> Vec<u32> {
+        let tokens = DesignTokens::from_config(&Config::default());
+        let dib = DibBuffer::new(64, 64).unwrap();
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let rc = RECT { left: 0, top: 0, right: 64, bottom: 64 };
+        // SAFETY: software target bound to a live 64x64 DIB; pixels are read back after a GDI flush.
+        unsafe {
+            let dc = gfx.factory.CreateDCRenderTarget(&props).unwrap();
+            dc.BindDC(dib.mem_dc, &rc).unwrap();
+            let rt: ID2D1RenderTarget = dc.cast().unwrap();
+            for cmds in frames {
+                render_cmds(gfx, &rt, res, &tokens, 0, cmds).unwrap();
+            }
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(dib.bits.cast::<u32>(), 64 * 64).to_vec()
+        }
+    }
+
+    fn solid(key: u64, w: u32, h: u32, bgra: [u8; 4]) -> std::sync::Arc<BitmapData> {
+        std::sync::Arc::new(BitmapData { key, width: w, height: h, bgra: bgra.repeat((w * h) as usize).into() })
+    }
+
+    #[test]
+    fn bitmap_live_keeps_one_bitmap_per_slot_and_uploads_only_new_generations() {
+        let gfx = Gfx::new().unwrap();
+        let mut res = TargetResources::default();
+        let rect = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let live = |gen: u64, bmp: &std::sync::Arc<BitmapData>, src: Option<Rect>| {
+            vec![Cmd::BitmapLive { rect, src, slot: 9, gen, bitmap: bmp.clone() }]
+        };
+        let red = solid(1, 8, 8, [0, 0, 0xFF, 0xFF]);
+        let px = render_frames(&gfx, &mut res, &[&live(1, &red, None)]);
+        assert_eq!(px[32 * 64 + 32], 0xFFFF_0000);
+        assert_eq!((res.live_creates, res.live_uploads), (1, 0));
+        // Same generation: nothing is uploaded, whatever the payload's key.
+        let px = render_frames(&gfx, &mut res, &[&live(1, &red, None), &live(1, &red, None)]);
+        assert_eq!(px[32 * 64 + 32], 0xFFFF_0000);
+        assert_eq!((res.live_creates, res.live_uploads), (1, 0));
+        // New generation of the same size: one in-place CopyFromMemory, no new bitmap.
+        let blue = solid(2, 8, 8, [0xFF, 0, 0, 0xFF]);
+        let px = render_frames(&gfx, &mut res, &[&live(2, &blue, None)]);
+        assert_eq!(px[32 * 64 + 32], 0xFF00_00FF);
+        assert_eq!((res.live_creates, res.live_uploads), (1, 1));
+        assert!(res.bitmaps.is_empty(), "live slots never use the keyed bitmap cache");
+        // `src` draws a sub-rectangle (zoom / pan): the top-right quadrant fills the rect.
+        // 8x8 bitmap: left half red, right half green.
+        let halves: Vec<u8> = (0..64).flat_map(|i| if i % 8 < 4 { [0, 0, 0xFF, 0xFF] } else { [0, 0xFF, 0, 0xFF] }).collect();
+        let quads = std::sync::Arc::new(BitmapData { key: 3, width: 8, height: 4 * 2, bgra: halves.into() });
+        let px = render_frames(&gfx, &mut res, &[&live(3, &quads, None)]);
+        assert_eq!((res.live_creates, res.live_uploads), (1, 2), "same size: uploaded in place");
+        assert_eq!((px[32 * 64 + 8], px[32 * 64 + 56]), (0xFFFF_0000, 0xFF00_FF00));
+        let px = render_frames(&gfx, &mut res, &[&live(3, &quads, Some(Rect::new(4.0, 0.0, 4.0, 8.0)))]);
+        assert_eq!(px[32 * 64 + 32], 0xFF00_FF00, "only the green half is drawn");
+        assert!(px.iter().all(|p| (p >> 8) & 0xFF >= 0x80), "zoomed into the right half");
+        let small = solid(4, 2, 2, [0, 0xFF, 0, 0xFF]);
+        render_frames(&gfx, &mut res, &[&live(5, &small, None)]);
+        assert_eq!((res.live_creates, res.live_uploads), (2, 2), "size change: one new bitmap");
+        // A source rect outside the bitmap draws nothing.
+        let px = render_frames(&gfx, &mut res, &[&live(3, &quads, Some(Rect::new(20.0, 20.0, 2.0, 2.0)))]);
+        assert!(px.iter().all(|p| *p == 0));
+        // Faded below half: dropped like the other bitmaps.
+        let mut faded = live(4, &quads, None);
+        crate::scene::fade(&mut faded, 0.3);
+        assert!(faded.is_empty());
+    }
+
+    fn grad_stroke(angle_deg: f32, alpha: u8, live: bool) -> Vec<Cmd> {
+        let a = |c: u32| (c & 0xFFFF_FF00) | u32::from(alpha);
+        vec![Cmd::GradStrokeRect {
+            rect: Rect::new(4.0, 4.0, 56.0, 56.0),
+            radius: 12.0,
+            width: 4.0,
+            angle_deg,
+            stops: [(0.0, a(0xFF00_00FF)), (0.33, a(0x00FF_00FF)), (0.66, a(0x0000_FFFF)), (1.0, a(0xFFFF_FFFF))],
+            live,
+        }]
+    }
+
+    #[test]
+    fn grad_stroke_rect_paints_a_rotated_four_stop_perimeter_and_reuses_its_brush() {
+        let gfx = Gfx::new().unwrap();
+        let mut res = TargetResources::default();
+        let px = render_frames(&gfx, &mut res, &[&grad_stroke(0.0, 0xFF, false)]);
+        let at = |px: &[u32], x: usize, y: usize| px[y * 64 + x];
+        let (left, right) = (at(&px, 5, 32), at(&px, 58, 32));
+        assert!((left >> 16) & 0xFF > 0xC0 && left & 0xFF < 0x60, "left edge is the first stop: {left:08X}");
+        assert!(right & 0xFF > 0xC0 && (right >> 8) & 0xFF > 0xC0, "right edge is the last stop: {right:08X}");
+        assert_eq!(at(&px, 32, 32), 0, "only the perimeter is painted");
+        assert_eq!(at(&px, 4, 4) >> 24, 0, "rounded corner (never a circle)");
+        assert_eq!(at(&px, 32, 4) >> 24, 0xFF, "straight edges are opaque");
+        // Rotated 180 degrees: the stops swap sides.
+        let px = render_frames(&gfx, &mut res, &[&grad_stroke(180.0, 0xFF, false)]);
+        assert!(at(&px, 58, 32) >> 16 & 0xFF > 0xC0 && at(&px, 58, 32) & 0xFF < 0x60);
+        // 90 degrees: top is the first stop, bottom the last.
+        let px = render_frames(&gfx, &mut res, &[&grad_stroke(90.0, 0xFF, true)]);
+        assert!(at(&px, 32, 5) >> 16 & 0xFF > 0xC0, "{:08X}", at(&px, 32, 5));
+        assert!(at(&px, 32, 58) & 0xFF > 0xC0);
+        // Angle sweeps and uniform fades reuse one brush (alpha becomes brush opacity).
+        let px = render_frames(&gfx, &mut res, &[&grad_stroke(37.0, 0x80, false), &grad_stroke(211.0, 0x20, true)]);
+        assert_eq!(res.grad4_builds, 1);
+        assert!(at(&px, 32, 5) >> 24 > 0 && at(&px, 32, 5) >> 24 < 0x40, "faded");
+        // Fully transparent: nothing drawn, nothing built.
+        let px = render_frames(&gfx, &mut res, &[&grad_stroke(0.0, 0, false)]);
+        assert!(px.iter().all(|p| *p == 0));
+        assert_eq!(res.grad4_builds, 1);
+    }
+
+    /// The squircle scene with a peak-bloom luminous aura around the first card.
+    fn aura_scene(tokens: &DesignTokens, frame: crate::motion::AuraFrame, live: bool) -> Canvas<u32> {
+        let mut c = squircle_scene(tokens);
+        let card = Rect::new(216.0, 16.0, 648.0, 196.0);
+        crate::widgets::draw_luminous_aura(&mut c, card, 12.0, frame, live);
+        c
+    }
+
+    #[test]
+    fn ulw_luminous_aura_p99() {
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let peak = crate::motion::AuraFrame { intensity: 1.0, angle_deg: 40.0, bloom: 1.0 };
+        let c = aura_scene(&tokens, peak, false);
+        assert_eq!(c.cmds.iter().filter(|k| matches!(k, Cmd::GradStrokeRect { .. })).count(), 3);
+        crate::widgets::test_util::assert_no_circles(&c.cmds);
+        assert_gate("squircles + luminous aura (settled squircle)", &gfx, &tokens, &c.cmds);
+        assert_gate("squircles + luminous aura (live)", &gfx, &tokens, &aura_scene(&tokens, peak, true).cmds);
+    }
+
+    #[test]
+    fn ulw_aura_bloom_frames_p99_and_settle_to_zero_hz() {
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let window = BenchWindow::new();
+        let mut surf = LayeredSurface::default();
+        let mut aura = crate::motion::AuraBloom::default();
+        let mut present = |aura: &crate::motion::AuraBloom| {
+            let c = aura_scene(&tokens, aura.frame(), aura.is_moving());
+            let t0 = Instant::now();
+            surf.present_cmds(&gfx, window.0, 880, 640, 96, &tokens, 0, &c.cmds, None, 255).unwrap();
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        aura.trigger();
+        present(&aura);
+        let p99 = best_of_three("ULW 880x640 aura bloom frames", 4.0, || {
+            (0..300)
+                .map(|_| {
+                    if !aura.step(1.0 / 60.0) {
+                        aura.trigger();
+                    }
+                    present(&aura)
+                })
+                .collect()
+        });
+        let dlls = gpu_driver_dlls();
+        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
+        assert!(p99 <= 4.0, "aura bloom p99={p99:.3}ms exceeded 4.0ms gate");
+        // After the bloom the envelope settles: no further frames are requested (0 Hz).
+        while aura.step(1.0 / 60.0) {}
+        assert!(!aura.is_moving() && !aura.step(1.0 / 60.0));
+        let rest = aura_scene(&tokens, aura.frame(), false);
+        assert!(!rest.cmds.iter().any(|k| matches!(k, Cmd::GradStrokeRect { .. })), "rest 0 = no aura commands");
+    }
+
+    /// Settings-like list at 960x680 DIP: a fixed header and a 40-row virtual list scrolled by
+    /// `scroll` DIPs inside `SCROLL_VIEW`.
+    const SCROLL_VIEW: Rect = Rect::new(236.0, 64.0, 680.0, 600.0);
+
+    fn list_scene(tokens: &DesignTokens, scroll: f32) -> Canvas<u32> {
+        use crate::widgets::VirtualList;
+        let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
+        let p = tokens.palette;
+        c.fill(Rect::new(0.0, 0.0, 960.0, 680.0), 0.0, p.panel_bg);
+        c.text(Rect::new(236.0, 16.0, 400.0, 32.0), "Downloads", FontRole::Title, p.text, Align::Left);
+        VirtualList::new(40, 44.0).draw(&mut c, SCROLL_VIEW, scroll, |c, i, r| {
+            if i % 2 == 0 {
+                c.fill(r.inset(4.0, 2.0), 8.0, p.pill_bg);
+            }
+            c.text(Rect::new(r.x + 16.0, r.y + 4.0, 400.0, 20.0), format!("Report {i}.pdf"), FontRole::Body, p.text, Align::Left);
+            c.text(Rect::new(r.x + 16.0, r.y + 24.0, 400.0, 16.0), "2.4 MB", FontRole::Small, p.muted, Align::Left);
+        });
+        c
+    }
+
+    #[test]
+    fn retained_scroll_moves_rows_and_repaints_only_the_exposed_strip() {
+        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let bg = tokens.palette.panel_bg;
+        let mut surf = RetainedSurface::default();
+        assert_eq!(surf.scroll(RectPx::new(0, 0, 10, 10), 5), None, "no frame yet");
+        for dpi in [96u32, 144, 192] {
+            let s = dpi as f32 / 96.0;
+            let size = ((960.0 * s) as i32, (680.0 * s) as i32);
+            let view = RectPx::from_dip(SCROLL_VIEW, dpi);
+            let d = 22.0; // DIPs; an integral pixel count at every tested scale
+            let dpx = (d * s) as i32;
+            let mut surf = RetainedSurface::default();
+            surf.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, 0.0).cmds, None).unwrap();
+            // Scroll down by d: content moves up, a strip at the bottom is exposed.
+            let strip = surf.scroll(view, -dpx).unwrap();
+            assert_eq!(strip, RectPx::new(view.l, view.b - dpx, view.r, view.b));
+            let out = surf.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, d).cmds, Some(strip)).unwrap();
+            assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
+            let mut reference = RetainedSurface::default();
+            reference.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, d).cmds, None).unwrap();
+            let worst = worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference));
+            assert!(worst <= 1, "{dpi} dpi: scrolled down differs from a full render by {worst}");
+            // And back up: a strip at the top.
+            let strip = surf.scroll(view, dpx).unwrap();
+            assert_eq!(strip, RectPx::new(view.l, view.t, view.r, view.t + dpx));
+            surf.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, 0.0).cmds, Some(strip)).unwrap();
+            let mut reference = RetainedSurface::default();
+            reference.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, 0.0).cmds, None).unwrap();
+            let worst = worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference));
+            assert!(worst <= 1, "{dpi} dpi: scrolled up differs from a full render by {worst}");
+            // Edge cases.
+            assert_eq!(surf.scroll(view, 0), Some(RectPx::default()));
+            assert_eq!(surf.scroll(view, view.height() + 5), Some(view), "whole rect exposed");
+            assert_eq!(surf.scroll(RectPx::new(-50, -50, -10, -10), 4), None, "outside the surface");
+            let clamped = surf.scroll(RectPx::new(view.l, view.t, view.r, size.1 + 100), -4).unwrap();
+            assert_eq!(clamped.b, size.1, "clamped to the surface");
+        }
+        // Full-width rects take the single-memmove path.
+        let mut surf = RetainedSurface::default();
+        surf.render(&gfx, (400, 300), 96, &tokens, bg, &list_scene(&tokens, 0.0).cmds, None).unwrap();
+        let before = retained_pixels(&surf);
+        assert_eq!(surf.scroll(RectPx::new(0, 100, 400, 300), -10), Some(RectPx::new(0, 290, 400, 300)));
+        let after = retained_pixels(&surf);
+        assert_eq!(after[100 * 400..101 * 400], before[110 * 400..111 * 400]);
+        assert_eq!(after[50 * 400..51 * 400], before[50 * 400..51 * 400], "outside the rect untouched");
+        assert!(after[295 * 400..296 * 400].iter().all(|p| *p == 0), "exposed strip cleared");
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "4.0 ms gate is a release-build gate")]
+    fn retained_scroll_strip_200_p99() {
+        const DPI: u32 = 192;
+        let gfx = Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&Config::default());
+        let bg = tokens.palette.panel_bg;
+        let size = (1920, 1360);
+        let view = RectPx::from_dip(SCROLL_VIEW, DPI);
+        let scenes = [list_scene(&tokens, 0.0).cmds, list_scene(&tokens, 22.0).cmds];
+        let dst = DibBuffer::new(size.0, size.1).unwrap();
+        let mut surf = RetainedSurface::default();
+        surf.render(&gfx, size, DPI, &tokens, bg, &scenes[0], None).unwrap();
+        let rc = RECT { left: view.l, top: view.t, right: view.r, bottom: view.b };
+        let p99 = best_of_three("Retained list 1920x1360 @200% scroll 44px + strip", 4.0, || {
+            (0..300)
+                .map(|i| {
+                    let t0 = Instant::now();
+                    let dy = if i % 2 == 0 { -44 } else { 44 };
+                    let strip = surf.scroll(view, dy).unwrap();
+                    let out = surf.render(&gfx, size, DPI, &tokens, bg, &scenes[(i + 1) % 2], Some(strip)).unwrap();
+                    assert!(surf.blit(dst.mem_dc, rc));
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
+                    ms
+                })
+                .collect()
+        });
+        let dlls = gpu_driver_dlls();
+        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
+        assert!(p99 <= 4.0, "scroll strip p99={p99:.3}ms exceeded 4.0ms gate");
     }
 }

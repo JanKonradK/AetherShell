@@ -9,6 +9,7 @@ pub mod data;
 pub mod icon_picker;
 pub mod input;
 pub mod surface;
+pub mod virtualized;
 
 pub use collections::{
     Dropdown, DropdownLayout, EditableList, ListAction, ListRow, ListRowOutput, ListRowStyle, RowLayout, TabItem,
@@ -21,7 +22,8 @@ pub use controls::{
 pub use data::{clamp_scroll, max_scroll, ScrollArea, Sparkline};
 pub use icon_picker::{is_valid_custom_glyph, IconPicker, IconPreset, FLUENT_ICONS};
 pub use input::{scroll_to_caret, TextInputOutput, TextInputWidget};
-pub use surface::{Badge, Card, SectionHeader, Tone, CARD_RADIUS_DIP};
+pub use surface::{draw_luminous_aura, Badge, Card, SectionHeader, Tone, CARD_RADIUS_DIP};
+pub use virtualized::{Breadcrumb, CrumbPart, VirtualGrid, VirtualList, BREADCRUMB_CHEVRON, BREADCRUMB_OVERFLOW};
 
 use aether_types::{DesignTokens, ThemePalette};
 

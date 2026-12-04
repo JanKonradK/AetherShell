@@ -2094,3 +2094,218 @@ mod v51_tests {
         assert_eq!(t.velocity(), 0.0, "a pause starts a new gesture");
     }
 }
+
+/// Total length of an [`AuraBloom`] envelope in seconds.
+pub const AURA_SECS: f32 = 1.1;
+/// Share of [`AURA_SECS`] spent rising to the peak.
+const AURA_ATTACK: f32 = 0.24;
+/// Angle the gradient sweeps through during one bloom, in degrees.
+pub const AURA_SWEEP_DEG: f32 = 300.0;
+/// Peak of [`AuraBloom::pulse`] relative to [`AuraBloom::trigger`].
+const AURA_PULSE_PEAK: f32 = 0.6;
+
+/// One frame of an aura: what [`crate::widgets::draw_luminous_aura`] draws.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AuraFrame {
+    /// Overall rim intensity `0..=1` (0 draws nothing).
+    pub intensity: f32,
+    /// Gradient angle in degrees.
+    pub angle_deg: f32,
+    /// Outer bloom spread `0..=1` (wide soft glow while blooming, 0 at rest).
+    pub bloom: f32,
+}
+
+/// Luminous perimeter "aura" envelope (Apple Intelligence / Circle to Search style): on
+/// [`Self::trigger`] the rim rises to full intensity, sweeps its gradient angle and blooms outward,
+/// then settles over [`AURA_SECS`] to a resting intensity ([`Self::set_rest`], `0` = off).
+/// Once settled, [`Self::is_moving`] is `false` and [`Self::step`] returns `false`, so the pacer
+/// stops (0 Hz idle) while an active target keeps a static, refined rim.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuraBloom {
+    elapsed: f32,
+    peak: f32,
+    /// Intensity the envelope starts from (the previous rest or current value).
+    from: f32,
+    rest: f32,
+    base_deg: f32,
+    animate: bool,
+}
+
+impl Default for AuraBloom {
+    fn default() -> Self {
+        Self { elapsed: AURA_SECS, peak: 1.0, from: 0.0, rest: 0.0, base_deg: 0.0, animate: true }
+    }
+}
+
+impl AuraBloom {
+    /// Full bloom from the current intensity.
+    pub fn trigger(&mut self) {
+        self.start(1.0);
+    }
+
+    /// Softer re-bloom (attention without a full flourish); ignored while a stronger bloom runs.
+    pub fn pulse(&mut self) {
+        if self.is_moving() && self.peak >= AURA_PULSE_PEAK {
+            return;
+        }
+        self.start(AURA_PULSE_PEAK);
+    }
+
+    fn start(&mut self, peak: f32) {
+        let now = self.intensity();
+        self.base_deg = self.angle().rem_euclid(360.0);
+        self.from = now;
+        self.peak = peak.max(now);
+        self.elapsed = if self.animate { 0.0 } else { AURA_SECS };
+    }
+
+    /// Resting rim intensity after the bloom (`0` = fully off). Takes effect immediately when
+    /// settled (no motion is started, so idle stays at 0 Hz).
+    pub fn set_rest(&mut self, rest: f32) {
+        self.rest = if rest.is_finite() { rest.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
+    pub fn rest(&self) -> f32 {
+        self.rest
+    }
+
+    /// Off when animations are disabled: blooms jump straight to rest.
+    pub fn set_animate(&mut self, on: bool) {
+        self.animate = on;
+        if !on {
+            self.elapsed = AURA_SECS;
+        }
+    }
+
+    /// Stops any bloom at rest.
+    pub fn settle(&mut self) {
+        self.elapsed = AURA_SECS;
+    }
+
+    /// Advances by `dt`; `true` while the envelope still moves.
+    pub fn step(&mut self, dt: f32) -> bool {
+        if !self.animate || self.elapsed >= AURA_SECS {
+            self.elapsed = AURA_SECS;
+            return false;
+        }
+        let dt = if dt.is_finite() { dt.clamp(0.0, MAX_DT) } else { MAX_DT };
+        self.elapsed = (self.elapsed + dt).min(AURA_SECS);
+        self.elapsed < AURA_SECS
+    }
+
+    pub fn is_moving(&self) -> bool {
+        self.animate && self.elapsed < AURA_SECS
+    }
+
+    fn t(&self) -> f32 {
+        (self.elapsed / AURA_SECS).clamp(0.0, 1.0)
+    }
+
+    /// Current rim intensity `0..=1`.
+    pub fn intensity(&self) -> f32 {
+        let t = self.t();
+        if t >= 1.0 {
+            return self.rest;
+        }
+        if t < AURA_ATTACK {
+            return lerp(self.from, self.peak, ease_out_cubic(t / AURA_ATTACK));
+        }
+        let u = (t - AURA_ATTACK) / (1.0 - AURA_ATTACK);
+        // Smoothstep decay: no velocity jump at the peak or at rest.
+        lerp(self.peak, self.rest, u * u * (3.0 - 2.0 * u))
+    }
+
+    /// Current gradient angle in degrees (sweeps [`AURA_SWEEP_DEG`] per bloom, static at rest).
+    pub fn angle(&self) -> f32 {
+        self.base_deg + AURA_SWEEP_DEG * ease_out_cubic(self.t())
+    }
+
+    /// Outer bloom spread `0..=1`: rises with the attack and falls to 0 by the end.
+    pub fn bloom(&self) -> f32 {
+        let t = self.t();
+        if t >= 1.0 {
+            return 0.0;
+        }
+        let rise = ease_out_cubic(t / AURA_ATTACK).min(1.0);
+        let fall = 1.0 - ((t - AURA_ATTACK).max(0.0) / (1.0 - AURA_ATTACK));
+        (rise * fall * fall * self.peak).clamp(0.0, 1.0)
+    }
+
+    pub fn frame(&self) -> AuraFrame {
+        AuraFrame { intensity: self.intensity(), angle_deg: self.angle(), bloom: self.bloom() }
+    }
+}
+
+#[cfg(test)]
+mod aura_tests {
+    use super::*;
+
+    fn run(a: &mut AuraBloom) -> usize {
+        let mut frames = 0;
+        while a.step(1.0 / 60.0) {
+            frames += 1;
+            assert!(frames < 200, "never settles");
+        }
+        frames
+    }
+
+    #[test]
+    fn bloom_rises_sweeps_and_settles_to_zero_hz() {
+        let mut a = AuraBloom::default();
+        assert!(!a.is_moving() && !a.step(0.016));
+        assert_eq!((a.frame().intensity, a.frame().bloom), (0.0, 0.0));
+        let a0 = a.angle().rem_euclid(360.0);
+        a.trigger();
+        assert!(a.is_moving());
+        let mut peak = 0.0f32;
+        let mut last_angle = a.angle();
+        let mut frames = 0;
+        while a.step(1.0 / 60.0) {
+            frames += 1;
+            peak = peak.max(a.intensity());
+            assert!(a.angle() >= last_angle - 1e-4, "monotonic sweep");
+            last_angle = a.angle();
+            assert!((0.0..=1.0).contains(&a.bloom()));
+        }
+        assert!((60..=70).contains(&frames), "~1.1 s at 60 Hz: {frames}");
+        assert!(peak > 0.98);
+        // Settled: no motion, nothing to animate, rest intensity (0 = off), static angle.
+        assert!(!a.is_moving());
+        assert!(!a.step(1.0 / 60.0) && !a.step(1.0));
+        assert_eq!(a.intensity(), 0.0);
+        assert_eq!(a.bloom(), 0.0);
+        assert!((a.angle() - (a0 + AURA_SWEEP_DEG)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rest_rim_pulse_and_disabled_motion() {
+        let mut a = AuraBloom::default();
+        a.set_rest(0.35);
+        assert_eq!(a.intensity(), 0.35, "rest applies at once without motion");
+        assert!(!a.is_moving());
+        a.trigger();
+        run(&mut a);
+        assert!(!a.is_moving() && (a.intensity() - 0.35).abs() < 1e-6);
+        // A pulse peaks lower than a trigger and also settles.
+        a.pulse();
+        let mut peak = 0.0f32;
+        while a.step(1.0 / 60.0) {
+            peak = peak.max(a.intensity());
+        }
+        assert!(peak > 0.55 && peak < 0.65, "{peak}");
+        // A pulse never interrupts a running full bloom.
+        a.trigger();
+        a.step(0.1);
+        let before = a.frame();
+        a.pulse();
+        assert_eq!(a.frame(), before);
+        // Animations off: blooms jump straight to rest.
+        a.set_animate(false);
+        assert!(!a.is_moving());
+        a.trigger();
+        assert!(!a.is_moving() && !a.step(0.016));
+        assert_eq!(a.intensity(), 0.35);
+        a.set_rest(f32::NAN);
+        assert_eq!(a.intensity(), 0.0);
+    }
+}

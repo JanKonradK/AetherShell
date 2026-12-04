@@ -1,7 +1,8 @@
-//! Elevated card panels and compact tinted badges.
+//! Elevated card panels, compact tinted badges and the luminous aura perimeter glow.
 
 use aether_types::{DesignTokens, ThemePalette};
 
+use crate::motion::AuraFrame;
 use crate::scene::{mix, Align, Canvas, FontRole, Rect};
 
 use super::{alpha, centered_text, scaled};
@@ -187,6 +188,58 @@ impl<'a> SectionHeader<'a> {
     }
 }
 
+/// Spectral identity of the luminous aura (cyan, indigo, violet, rose). Never drawn as-is: every
+/// stop is mixed with the theme's `accent` / `accent2` tokens so the glow harmonizes per theme.
+const AURA_HUES: [u32; 4] = [0x22D3_EEFF, 0x6366_F1FF, 0xA855_F7FF, 0xF43F_5EFF];
+/// Stop positions along the aura gradient.
+const AURA_POS: [f32; 4] = [0.0, 0.36, 0.68, 1.0];
+
+/// The 4 aura stops for the current theme: hue `i` mixed `accent_mix` towards the accent tokens,
+/// `soft` towards `panel_bg`, every stop at alpha `a` (uniform alpha keeps one cached brush).
+fn aura_stops(tokens: &DesignTokens, accent_mix: f32, soft: f32, a: u8) -> [(f32, u32); 4] {
+    let p = tokens.palette;
+    let accents = [p.accent, tokens.accent2, tokens.accent2, p.accent];
+    std::array::from_fn(|i| {
+        let hue = mix(mix(AURA_HUES[i], accents[i], accent_mix), p.panel_bg, soft);
+        (AURA_POS[i], ThemePalette::with_alpha(hue, a))
+    })
+}
+
+/// Luminous squircle perimeter glow around `rect` (Apple Intelligence / Circle to Search style),
+/// driven by [`crate::motion::AuraBloom::frame`]. Three concentric [`Canvas::grad_stroke`] layers,
+/// all with clamped radii (zero circles) and zero heap allocations:
+/// 1. a soft outer bloom whose spread follows `aura.bloom`,
+/// 2. a medium glow just outside the edge,
+/// 3. a crisp prismatic inner rim on the edge itself.
+///
+/// `live` draws clamped rounded rectangles while the rect animates (no squircle path churn).
+/// Draws nothing at zero intensity, so a settled-off aura costs nothing.
+pub fn draw_luminous_aura<A>(c: &mut Canvas<A>, rect: Rect, radius: f32, aura: AuraFrame, live: bool) {
+    let k = if aura.intensity.is_finite() { aura.intensity.clamp(0.0, 1.0) } else { 0.0 };
+    if k <= 0.0 || rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let bloom = if aura.bloom.is_finite() { aura.bloom.clamp(0.0, 1.0) } else { 0.0 };
+    let angle = if aura.angle_deg.is_finite() { aura.angle_deg } else { 0.0 };
+    let tokens = &c.tokens;
+    let s = |v: f32| scaled(tokens, v);
+    let a8 = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    // 1. Soft outer bloom (only while blooming or for a bright rest rim).
+    let spread = s(2.0 + 8.0 * bloom);
+    let bloom_a = a8(k * (0.08 + 0.22 * bloom));
+    let outer = (bloom_a >= 2).then(|| (rect.inset(-spread, -spread), radius + spread, spread, aura_stops(tokens, 0.35, 0.3, bloom_a)));
+    // 2. Medium glow hugging the edge.
+    let g = s(3.0);
+    let glow = (rect.inset(-g, -g), radius + g, g, aura_stops(tokens, 0.25, 0.1, a8(k * 0.42)));
+    // 3. Crisp prismatic inner rim.
+    let rim = (rect, radius, s(1.5), aura_stops(tokens, 0.12, 0.0, a8(k * 0.95)));
+    if let Some((r, rad, w, stops)) = outer {
+        c.grad_stroke(r, rad, w, angle - 24.0, stops, live);
+    }
+    c.grad_stroke(glow.0, glow.1, glow.2, angle + 18.0, glow.3, live);
+    c.grad_stroke(rim.0, rim.1, rim.2, angle, rim.3, live);
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_util::*;
@@ -251,5 +304,55 @@ mod tests {
         assert_eq!(Tone::Crit.color(&c.pal), c.pal.crit);
         assert_eq!(Tone::Custom(0x1122_33FF).color(&c.pal), 0x1122_33FF);
         assert_no_circles(&c.cmds);
+    }
+    #[test]
+    fn luminous_aura_is_three_clamped_gradient_layers_without_allocations() {
+        let mut c = canvas::<u32>(None);
+        let rect = Rect::new(40.0, 40.0, 400.0, 260.0);
+        let frame = AuraFrame { intensity: 1.0, angle_deg: 30.0, bloom: 1.0 };
+        c.cmds.reserve(16);
+        let cap = c.cmds.capacity();
+        draw_luminous_aura(&mut c, rect, 22.0, frame, false);
+        assert_eq!(c.cmds.capacity(), cap, "no reallocation: the layers are plain-data commands");
+        assert_eq!(c.cmds.len(), 3);
+        assert_no_circles(&c.cmds);
+        let angles: Vec<f32> = c.cmds.iter().map(|k| match k {
+            Cmd::GradStrokeRect { angle_deg, stops, live, rect: r, .. } => {
+                assert!(!live);
+                let a0 = stops[0].1 & 0xFF;
+                assert!(stops.iter().all(|(_, col)| col & 0xFF == a0), "uniform alpha per layer");
+                assert!(stops.windows(2).all(|w| w[0].0 < w[1].0));
+                assert!(r.w >= rect.w && r.h >= rect.h, "layers sit on or outside the edge");
+                *angle_deg
+            }
+            other => panic!("unexpected {other:?}"),
+        }).collect();
+        assert_eq!(angles, vec![6.0, 48.0, 30.0]);
+        // Rest rim without bloom: no outer layer when it would be invisible; live while animating.
+        let mut c = canvas::<u32>(None);
+        draw_luminous_aura(&mut c, rect, 22.0, AuraFrame { intensity: 0.02, angle_deg: 0.0, bloom: 0.0 }, true);
+        assert_eq!(c.cmds.len(), 2);
+        assert!(c.cmds.iter().all(|k| matches!(k, Cmd::GradStrokeRect { live: true, .. })));
+        // Off, invalid or empty: nothing at all.
+        let mut c = canvas::<u32>(None);
+        draw_luminous_aura(&mut c, rect, 22.0, AuraFrame::default(), false);
+        draw_luminous_aura(&mut c, rect, 22.0, AuraFrame { intensity: f32::NAN, ..frame }, false);
+        draw_luminous_aura(&mut c, Rect::new(0.0, 0.0, 0.0, 10.0), 22.0, frame, false);
+        assert!(c.cmds.is_empty());
+        // Tiny targets still clamp every layer radius (zero circles).
+        let mut c = canvas::<u32>(None);
+        draw_luminous_aura(&mut c, Rect::new(0.0, 0.0, 12.0, 12.0), 99.0, frame, false);
+        assert_no_circles(&c.cmds);
+    }
+
+    #[test]
+    fn aura_stops_follow_the_theme_accent() {
+        use aether_types::{Config, ThemeName};
+        let stops = |theme: ThemeName| {
+            let cfg = Config { theme, ..Config::default() };
+            aura_stops(&DesignTokens::from_config(&cfg), 0.25, 0.0, 0xFF)
+        };
+        assert_ne!(stops(ThemeName::Nord), stops(ThemeName::Catppuccin), "theme-harmonized");
+        assert!(stops(ThemeName::Nord).iter().all(|(_, c)| c & 0xFF == 0xFF));
     }
 }

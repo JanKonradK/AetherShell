@@ -17,11 +17,13 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::scene::{Align, Cmd, FontRole, Rect};
+use crate::scene::{Align, BitmapData, Cmd, FontRole, Rect};
 
 const MAX_FORMATS: usize = 64;
 const MAX_GRADIENTS: usize = 128;
 const MAX_BITMAPS: usize = 192;
+/// Live (`Cmd::BitmapLive`) slots kept per target before unreferenced ones are dropped.
+const MAX_LIVE_SLOTS: usize = 32;
 
 /// Below this radius a squircle deviates from a rounded rectangle by less than 0.08 px.
 pub const SQUIRCLE_MIN_R: f32 = 8.0;
@@ -312,6 +314,17 @@ impl Gfx {
     }
 }
 
+/// A persistent [`Cmd::BitmapLive`] slot: one bitmap re-uploaded in place when `gen` changes.
+struct LiveBitmap {
+    bmp: ID2D1Bitmap,
+    gen: u64,
+    width: u32,
+    height: u32,
+}
+
+/// Cache key of a 4-stop gradient: stop positions (`f32` bits) then alpha-normalized colors.
+type Grad4Key = [u32; 8];
+
 /// Per-render-target cached GPU-free D2D resources (bitmaps and gradient brushes).
 #[derive(Default)]
 pub struct TargetResources {
@@ -319,6 +332,17 @@ pub struct TargetResources {
     pub bitmaps: HashMap<u64, ID2D1Bitmap>,
     bitmap_brushes: HashMap<u64, ID2D1BitmapBrush>,
     pub gradients: HashMap<Vec<u32>, ID2D1LinearGradientBrush>,
+    /// `Cmd::BitmapLive` slots, keyed by `slot`.
+    live: HashMap<u64, LiveBitmap>,
+    /// `Cmd::GradStrokeRect` brushes; uniform alpha is applied as brush opacity, so fades and
+    /// angle sweeps reuse one brush.
+    grad4: HashMap<Grad4Key, ID2D1LinearGradientBrush>,
+    #[cfg(test)]
+    pub(crate) live_creates: usize,
+    #[cfg(test)]
+    pub(crate) live_uploads: usize,
+    #[cfg(test)]
+    pub(crate) grad4_builds: usize,
 }
 
 impl TargetResources {
@@ -327,6 +351,77 @@ impl TargetResources {
         self.bitmaps.clear();
         self.bitmap_brushes.clear();
         self.gradients.clear();
+        self.live.clear();
+        self.grad4.clear();
+    }
+
+    /// Cached 4-stop brush for `stops` (colors `0xRRGGBBAA`) along `a -> b`, with the stops' common
+    /// alpha applied as brush opacity. `None` when every stop is transparent.
+    unsafe fn gradient4(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        stops: &[(f32, u32); 4],
+        a: (f32, f32),
+        b: (f32, f32),
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let (key, opacity) = grad4_key(stops)?;
+        if !self.grad4.contains_key(&key) {
+            if self.grad4.len() >= MAX_GRADIENTS {
+                self.grad4.clear();
+            }
+            let list: [D2D1_GRADIENT_STOP; 4] = std::array::from_fn(|i| D2D1_GRADIENT_STOP {
+                position: f32::from_bits(key[i]),
+                color: color(key[4 + i]),
+            });
+            let col = rt.CreateGradientStopCollection(&list, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: vec2(a), endPoint: vec2(b) };
+            let brush = rt.CreateLinearGradientBrush(&props, None, &col).ok()?;
+            #[cfg(test)]
+            {
+                self.grad4_builds += 1;
+            }
+            self.grad4.insert(key, brush);
+        }
+        let brush = self.grad4.get(&key)?;
+        brush.SetStartPoint(vec2(a));
+        brush.SetEndPoint(vec2(b));
+        brush.SetOpacity(opacity);
+        Some(brush.clone())
+    }
+
+    /// Creates or re-uploads the live slot of a [`Cmd::BitmapLive`]: a new bitmap only on first use
+    /// or a size change, `CopyFromMemory` only when `gen` changed, nothing otherwise.
+    unsafe fn sync_live(&mut self, rt: &ID2D1RenderTarget, slot: u64, gen: u64, bitmap: &BitmapData) {
+        let (w, h) = (bitmap.width, bitmap.height);
+        if w == 0 || h == 0 || bitmap.bgra.len() < w as usize * h as usize * 4 {
+            return;
+        }
+        if let Some(lb) = self.live.get_mut(&slot) {
+            if lb.width == w && lb.height == h {
+                if lb.gen != gen {
+                    if lb.bmp.CopyFromMemory(None, bitmap.bgra.as_ptr().cast(), w * 4).is_ok() {
+                        lb.gen = gen;
+                    }
+                    #[cfg(test)]
+                    {
+                        self.live_uploads += 1;
+                    }
+                }
+                return;
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        if let Ok(bmp) = rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(bitmap.bgra.as_ptr().cast()), w * 4, &props) {
+            #[cfg(test)]
+            {
+                self.live_creates += 1;
+            }
+            self.live.insert(slot, LiveBitmap { bmp, gen, width: w, height: h });
+        }
     }
 
     unsafe fn ensure_brush(&mut self, rt: &ID2D1RenderTarget) -> Result<ID2D1SolidColorBrush> {
@@ -394,24 +489,34 @@ impl TargetResources {
     }
 
     unsafe fn sync_bitmaps(&mut self, rt: &ID2D1RenderTarget, cmds: &[Cmd]) {
-        let wanted: HashSet<u64> = cmds
-            .iter()
-            .filter_map(|c| match c {
-                Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } => Some(bitmap.key),
-                Cmd::BitmapLive { bitmap, .. } => Some(bitmap.key),
-                _ => None,
-            })
-            .collect();
         if self.bitmaps.len() > MAX_BITMAPS {
+            let wanted: HashSet<u64> = cmds
+                .iter()
+                .filter_map(|c| match c {
+                    Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } => Some(bitmap.key),
+                    _ => None,
+                })
+                .collect();
             self.bitmaps.retain(|k, _| wanted.contains(k));
             self.bitmap_brushes.retain(|k, _| wanted.contains(k));
         }
+        if self.live.len() > MAX_LIVE_SLOTS {
+            let wanted: HashSet<u64> = cmds
+                .iter()
+                .filter_map(|c| match c {
+                    Cmd::BitmapLive { slot, .. } => Some(*slot),
+                    _ => None,
+                })
+                .collect();
+            self.live.retain(|k, _| wanted.contains(k));
+        }
         for c in cmds {
-            // M1-W0: `BitmapLive` is uploaded like `Bitmap` (by key); W1A gives it a persistent
-            // per-slot bitmap updated with `CopyFromMemory` when `gen` changes.
             let bitmap = match c {
                 Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } => Some(bitmap),
-                Cmd::BitmapLive { bitmap, .. } => Some(&**bitmap),
+                Cmd::BitmapLive { slot, gen, bitmap, .. } => {
+                    self.sync_live(rt, *slot, *gen, bitmap);
+                    None
+                }
                 _ => None,
             };
             if let Some(bitmap) = bitmap {
@@ -531,11 +636,14 @@ pub fn render_cmds(
                         fill_local(gfx, rt, rect, *radius, smoothing, &gb.into());
                     }
                 }
-                Cmd::GradStrokeRect { rect, radius, width, stops, live, .. } if *width > 0.0 => {
-                    // W1A renders the full 4-stop rotated gradient; keep W0.1 compilable cleanly.
-                    brush.SetColor(&color(stops[0].1));
+                Cmd::GradStrokeRect { rect, radius, width, angle_deg, stops, live } if *width > 0.0 => {
+                    // Settled: exact G2 squircle outline (cached); live: clamped rounded rectangle.
                     let sm = if *live { 0.0 } else { smoothing };
-                    stroke_shape(gfx, rt, rect, *radius, sm, *width, &brush);
+                    let (wd, line, r) = stroke_layout(rect, *radius, *width, dpi);
+                    let (a, b) = grad_axis(line.w, line.h, *angle_deg);
+                    if let Some(gb) = res.gradient4(rt, stops, a, b) {
+                        stroke_line_local(gfx, rt, &line, r, sm, wd, &gb.into());
+                    }
                 }
                 Cmd::GradStrokeRect { .. } => {}
                 Cmd::Line { a, b, color: col, width } => {
@@ -605,11 +713,17 @@ pub fn render_cmds(
                         fill_local(gfx, rt, rect, *radius, smoothing, &bb.into());
                     }
                 }
-                Cmd::BitmapLive { rect, src, bitmap, .. } => {
-                    if let Some(bmp) = res.bitmaps.get(&bitmap.key) {
-                        let src = src.as_ref().map(rectf);
+                Cmd::BitmapLive { rect, src, slot, .. } => {
+                    if let Some(lb) = res.live.get(slot) {
+                        let src = match src {
+                            Some(s) => match live_src(s, lb.width, lb.height) {
+                                Some(s) => Some(rectf(&s)),
+                                None => continue,
+                            },
+                            None => None,
+                        };
                         rt.DrawBitmap(
-                            bmp,
+                            &lb.bmp,
                             Some(&rectf(rect)),
                             1.0,
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -800,6 +914,68 @@ unsafe fn stroke_shape(
     } else {
         rt.DrawRoundedRectangle(&rounded(&line, r), brush, wd, None);
     }
+}
+
+/// Strokes the centre line `line` (from [`stroke_layout`]) with a brush defined in `line`'s local
+/// space (origin at its top-left), concentric with the fill like [`stroke_shape`].
+unsafe fn stroke_line_local(
+    gfx: &Gfx,
+    rt: &ID2D1RenderTarget,
+    line: &Rect,
+    r: f32,
+    smoothing: f32,
+    wd: f32,
+    brush: &ID2D1Brush,
+) {
+    let local = Rect::new(0.0, 0.0, line.w, line.h);
+    with_origin(rt, line.x, line.y, || {
+        if r <= 0.0 {
+            rt.DrawRectangle(&rectf(&local), brush, wd, None);
+        } else if let Some(g) = gfx.squircle_outline(line.w, line.h, r, smoothing, wd) {
+            rt.FillGeometry(&g, brush, None);
+        } else if let Some(g) = gfx.squircle(line.w, line.h, r, smoothing) {
+            rt.DrawGeometry(&g, brush, wd, None);
+        } else {
+            rt.DrawRoundedRectangle(&rounded(&local, r), brush, wd, None);
+        }
+    });
+}
+
+/// Gradient axis `(start, end)` of a `w x h` box rotated by `angle_deg` (0 = left to right,
+/// 90 = top to bottom) about its centre, long enough that the first and last stops land on the
+/// box's extreme corners.
+pub(crate) fn grad_axis(w: f32, h: f32, angle_deg: f32) -> ((f32, f32), (f32, f32)) {
+    let t = if angle_deg.is_finite() { angle_deg.to_radians() } else { 0.0 };
+    let (sin, cos) = t.sin_cos();
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let half = (cx * cos.abs() + cy * sin.abs()).max(0.5);
+    ((cx - cos * half, cy - sin * half), (cx + cos * half, cy + sin * half))
+}
+
+/// [`Grad4Key`] and brush opacity of 4 stops: positions clamped to `[0, 1]` (non-finite ones
+/// spread evenly), colors with alpha re-scaled so the strongest stop is opaque. `None` when
+/// every stop is transparent.
+fn grad4_key(stops: &[(f32, u32); 4]) -> Option<(Grad4Key, f32)> {
+    let max_a = stops.iter().map(|(_, c)| c & 0xFF).max().unwrap_or(0);
+    if max_a == 0 {
+        return None;
+    }
+    let mut key = [0u32; 8];
+    for (i, (pos, col)) in stops.iter().enumerate() {
+        let p = if pos.is_finite() { pos.clamp(0.0, 1.0) } else { i as f32 / 3.0 };
+        key[i] = p.to_bits();
+        let a = ((col & 0xFF) * 255 + max_a / 2) / max_a;
+        key[4 + i] = (col & 0xFFFF_FF00) | a.min(255);
+    }
+    Some((key, max_a as f32 / 255.0))
+}
+
+/// `src` (bitmap pixels) clamped to a `w x h` bitmap; `None` when nothing is left.
+fn live_src(src: &Rect, w: u32, h: u32) -> Option<Rect> {
+    if !(src.x.is_finite() && src.y.is_finite() && src.w.is_finite() && src.h.is_finite()) {
+        return None;
+    }
+    src.intersect(&Rect::new(0.0, 0.0, w as f32, h as f32))
 }
 
 /// Device-pixel snapped stroke width, its centre-line rect and concentric radius.
