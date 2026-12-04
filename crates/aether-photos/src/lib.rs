@@ -8,7 +8,11 @@ use aether_oleio as _;
 use aether_system as _;
 use aether_types as _;
 use aether_ui as _;
+use chrono as _;
+use dirs as _;
 use parking_lot as _;
+use serde as _;
+use serde_json as _;
 use windows as _;
 use windows_core as _;
 

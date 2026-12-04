@@ -5,9 +5,13 @@
 //! `windowscodecs.dll` into `aether-shell.exe`; see the PE-import gate and the CI grep).
 
 // M2-W1 consumes these (manifests are frozen after W0).
+use aether_types as _;
 use aether_ui as _;
+use dirs as _;
 use image as _;
 use parking_lot as _;
+use serde as _;
+use serde_json as _;
 use windows as _;
 use windows_core as _;
 
