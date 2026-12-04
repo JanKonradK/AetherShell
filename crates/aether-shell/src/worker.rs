@@ -1569,6 +1569,21 @@ fn execute_host_launcher_action(s: &Arc<Shared>, action: &LauncherAction) -> Opt
         LauncherAction::LaunchGame(uri) => {
             Some(sys::open_file(uri).map(|_| "Game launched".into()))
         }
+        // v6.0-M2: with `apps.files_internal`, folders and "Open file location" go to Aether Files
+        // and image files to Aether Photos; a role that fails to start falls back to the engine.
+        LauncherAction::OpenPath(path) | LauncherAction::RevealPath(path) if s.config.lock().apps.files_internal => {
+            let p = std::path::Path::new(path);
+            let route = match action {
+                LauncherAction::RevealPath(_) => crate::app::folder_route(true, p),
+                _ => crate::app::path_route(true, p),
+            };
+            match route {
+                crate::app::OpenRoute::Role(role, args) => {
+                    crate::app::launch_role(role, &args).ok().map(|_| Ok(format!("Opened {path}")))
+                }
+                crate::app::OpenRoute::External => None,
+            }
+        }
         LauncherAction::CopyMediaFile(path) => Some(
             crate::ole_drag::copy_files_to_clipboard(None, std::slice::from_ref(path))
                 .map(|_| "Copied file".into()),

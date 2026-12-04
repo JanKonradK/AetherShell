@@ -1254,8 +1254,9 @@ mod tests {
             "desktop.replace_osd",
             "desktop.win_n_button",
         ];
+        let aether = ["apps.files_win_e", "apps.files_internal"];
         let opt = ["dock.enabled", "hot_corners.enabled"];
-        assert_eq!(rows(&mut st, &cfg), [&rest[..], &opt[..]].concat());
+        assert_eq!(rows(&mut st, &cfg), [&rest[..], &aether[..], &opt[..]].concat());
 
         cfg.desktop.replace_osd = true;
         assert!(rows(&mut st, &cfg).contains(&"desktop.pass_media_keys"), "media keys only with the indicator");
@@ -1688,6 +1689,10 @@ mod tests {
         assert!(e.wm && !e.win_key && !e.shell_guard);
         assert!(after(Act::Toggle(idx("wm.tiling_chords"))).win_key);
         assert!(after(Act::Toggle(idx("apps.settings_win_i"))).win_key);
+        // v6.0-M2: Win+E routing re-syncs the hook; folder routing is read at open time.
+        assert!(after(Act::Toggle(idx("apps.files_win_e"))).win_key);
+        let e = after(Act::Toggle(idx("apps.files_internal")));
+        assert!(!e.win_key && !e.shell_guard);
         assert!(after(Act::Toggle(idx("shell.freeze_search"))).shell_guard);
         assert!(after(Act::Toggle(idx("replace_win_key"))).shell_guard);
         assert!(Effects::ALL.wm && Effects::ALL.shell_guard);

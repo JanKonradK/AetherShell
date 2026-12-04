@@ -1904,9 +1904,17 @@ fn apply_dark(hwnd: HWND, tokens: &DesignTokens) {
     aether_ui::dwm::set_dark(hwnd, dark);
 }
 
+/// Where a launch or forwarded request opens: the Recycle Bin flag wins over any path.
+fn request_location(req: &Request) -> (Location, Option<PathBuf>) {
+    if req.recycle_bin {
+        return (Location::RecycleBin, None);
+    }
+    resolve_launch(req.path.as_deref(), req.select.as_deref())
+}
+
 /// Handles a forwarded or initial launch request: a new window at the requested place.
 fn open_request(req: &Request) -> After {
-    let (loc, select) = resolve_launch(req.path.as_deref(), req.select.as_deref());
+    let (loc, select) = request_location(req);
     let mut tab = Tab::new(loc);
     tab.select_after_load = select;
     After::NewWindow { tabs: vec![tab], active: 0, rect: None, maximized: false, preview: false }
@@ -2483,7 +2491,11 @@ pub fn run(req: Request) -> i32 {
     if !com.is_usable() {
         return 3;
     }
-    let _job = role_host::apply_job_memory_cap(AppRole::Files.mem_cap_mb()).ok();
+    // A failed cap is not fatal. The job kills its processes when its handle closes
+    // (`KILL_ON_JOB_CLOSE`), so the handle must live until the process exits.
+    if let Ok(job) = role_host::apply_job_memory_cap(AppRole::Files.mem_cap_mb()) {
+        std::mem::forget(job);
+    }
     // SAFETY: OLE for drag and drop and the clipboard on this STA (balanced below).
     let ole = unsafe { OleInitialize(None) }.is_ok();
     let code = run_loop(req);
@@ -2532,7 +2544,7 @@ fn run_loop(req: Request) -> i32 {
     };
     sh.rebuild_sidebar();
     sh.refresh_drives();
-    let restore: Vec<WindowSession> = if req.path.is_none() && req.select.is_none() { sh.session.windows.clone() } else { Vec::new() };
+    let restore: Vec<WindowSession> = if req.path.is_none() && req.select.is_none() && !req.recycle_bin { sh.session.windows.clone() } else { Vec::new() };
     APP.with(|a| *a.borrow_mut() = Some(App { sh, windows: Vec::new() }));
 
     let mut opened = 0;
@@ -2587,5 +2599,18 @@ mod tests {
         assert_eq!(expand_env("%NOPE_NOT_SET_42%"), "%NOPE_NOT_SET_42%");
         assert_eq!(expand_env("50% off"), "50% off");
         assert_eq!(expand_env("plain"), "plain");
+    }
+
+    #[test]
+    fn recycle_bin_request_opens_bin_on_launch_and_forward() {
+        let fresh = Request::from_args(&["exe".into(), "--files".into(), "--recycle-bin".into()]);
+        assert_eq!(request_location(&fresh), (Location::RecycleBin, None));
+        let fwd = Request::from_payload(&fresh.to_payload()).expect("payload");
+        assert_eq!(request_location(&fwd), (Location::RecycleBin, None));
+        let uri = Request::from_args(&["exe".into(), "--files".into(), "shell:RecycleBinFolder".into()]);
+        assert_eq!(request_location(&uri).0, Location::RecycleBin);
+        let dir = std::env::temp_dir();
+        let plain = Request { path: Some(dir.clone()), ..Request::default() };
+        assert_eq!(request_location(&plain).0, Location::Folder(dir));
     }
 }

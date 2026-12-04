@@ -1,14 +1,18 @@
 //! System ▸ About & defaults: Windows version and hardware, the Full Shell health checklist, the
 //! read-only Windows-key policy viewer (`aether_system::policy`, never edited) and default apps.
 //!
-//! M1 registers nothing: Windows owns the `UserChoice` hash, so the page only opens Windows' own
-//! Default apps page (`assoc` registration arrives with Aether Photos / Video).
+//! v6.0-M2: "Register Aether Photos" writes only AetherShell's own HKCU ProgID / Capabilities
+//! entries (`aether_system::assoc`) so Windows can *offer* Aether Photos; Windows owns the
+//! `UserChoice` hash, so picking the default stays on Windows' Default apps page. Aether Video
+//! registration arrives with M3.
 
+use aether_system::assoc::{self, AssocStatus};
 use aether_system::display::{HardwareSummary, OsVersion};
-use aether_types::WinKeysPolicy;
+use aether_types::{AppRole, WinKeysPolicy};
 use aether_ui::widgets::ButtonStyle;
 
-use super::{bytes, card, note, Link, Row, SysAct, Trail};
+use super::jobs::Job;
+use super::{bytes, card, note, Link, Row, SysAct, SysState, Trail};
 use crate::settings_ui::sections::{full_shell_health, health_lines, policy_applies};
 use crate::settings_ui::{Act, Ui};
 
@@ -17,6 +21,8 @@ pub struct Data {
     pub os: OsVersion,
     pub hw: HardwareSummary,
     pub policy: WinKeysPolicy,
+    /// Aether Photos' HKCU default-app registration.
+    pub photos: AssocStatus,
 }
 
 pub fn probe() -> Data {
@@ -24,6 +30,32 @@ pub fn probe() -> Data {
         os: aether_system::display::os_version(),
         hw: aether_system::display::hardware_summary(),
         policy: aether_system::policy::win_keys_policy(),
+        photos: assoc::status(AppRole::Photos),
+    }
+}
+
+/// The "Register Aether Photos" toggle flips the probed registration (nothing before the probe).
+pub fn photos_job(sys: &SysState) -> Option<Job> {
+    sys.about.as_ref().map(|d| Job::PhotosAssoc(!d.photos.registered))
+}
+
+/// Registers (or removes) Aether Photos for [`crate::app::PHOTOS_EXTENSIONS`]. Never touches
+/// `UserChoice`.
+pub fn set_photos_registered(on: bool) -> Result<String, String> {
+    if on {
+        assoc::register(AppRole::Photos, &crate::app::PHOTOS_EXTENSIONS)
+            .map(|_| "Aether Photos can now be picked in Default apps".into())
+    } else {
+        assoc::unregister(AppRole::Photos).map(|_| "Aether Photos is no longer offered for images".into())
+    }
+}
+
+/// Detail line of the Photos row.
+pub fn photos_detail(s: &AssocStatus) -> String {
+    match (s.registered, s.extensions.len()) {
+        (true, 1) => "Offered for 1 image type; choose it in Default apps".into(),
+        (true, n) => format!("Offered for {n} image types; choose it in Default apps"),
+        (false, _) => "Lets Windows offer Aether Photos for images".into(),
     }
 }
 
@@ -94,13 +126,20 @@ pub(super) fn draw(ui: &mut Ui<'_>) {
     card(ui, "Windows key policy", &rows);
 
     let link = Act::Sys(SysAct::Link(Link::DefaultApps));
-    card(
-        ui,
-        "Defaults",
-        &[Row::new("Default apps", Trail::Button("Open Windows default apps \u{203A}", ButtonStyle::Secondary, link))
+    let mut rows = Vec::with_capacity(2);
+    if let Some(d) = st.sys.about.as_deref() {
+        rows.push(
+            Row::new("Register Aether Photos", Trail::Toggle(d.photos.registered, Act::Sys(SysAct::PhotosDefault)))
+                .detail(photos_detail(&d.photos))
+                .spec("system.about.photos"),
+        );
+    }
+    rows.push(
+        Row::new("Default apps", Trail::Button("Open Windows default apps \u{203A}", ButtonStyle::Secondary, link))
             .detail("Windows decides which app opens each file type")
-            .spec("system.about.defaults")],
+            .spec("system.about.defaults"),
     );
+    card(ui, "Defaults", &rows);
 }
 
 #[cfg(test)]
@@ -115,5 +154,20 @@ mod tests {
         assert_eq!(rows[1].1, "Set");
         assert_eq!(rows[2].1, "Win+R, Win+E");
         assert_eq!(policy_rows(&WinKeysPolicy::default())[2].1, "None");
+    }
+
+    #[test]
+    fn photos_toggle_flips_the_probed_registration() {
+        let mut sys = SysState::default();
+        assert!(photos_job(&sys).is_none(), "nothing before the probe");
+        sys.about = Some(Box::default());
+        assert!(matches!(photos_job(&sys), Some(Job::PhotosAssoc(true))));
+        sys.about.as_mut().unwrap().photos = AssocStatus { registered: true, extensions: vec![".png".into(), ".jpg".into()] };
+        assert!(matches!(photos_job(&sys), Some(Job::PhotosAssoc(false))));
+        assert_eq!(photos_detail(&sys.about.as_ref().unwrap().photos), "Offered for 2 image types; choose it in Default apps");
+        assert_eq!(photos_detail(&AssocStatus::default()), "Lets Windows offer Aether Photos for images");
+        // The registered set is the supported image list; never a video type (M3).
+        assert_eq!(crate::app::PHOTOS_EXTENSIONS.len(), 12);
+        assert!(!crate::app::PHOTOS_EXTENSIONS.iter().any(|e| [".mp4", ".mkv", ".mov"].contains(e)));
     }
 }

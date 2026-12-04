@@ -651,12 +651,12 @@ fn activate(hit: PopHit) {
         }
         (PopHit::Item(_), _) => {
             if let Some(p) = item.map(|i| i.path) {
-                window::shell_open(p, None);
+                window::open_item(p);
             }
         }
         (PopHit::Folder, _) => {
             if let Some(d) = folder {
-                window::shell_open(d, None);
+                crate::app::open_folder_or_files(std::path::Path::new(&d));
             }
         }
         (PopHit::Hub, _) => crate::hub_window::show(HubTab::Captures),
@@ -712,7 +712,7 @@ unsafe extern "system" fn pop_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let item = with_dock(|s| s.pop.open.zip(s.pop.items.get(i).cloned())).flatten();
                 match item {
                     Some((PopKind::Stack(kind), it)) => {
-                        let fm = app::config().preferred_file_manager.clone();
+                        let fm = app::folder_opener_name(&app::config());
                         window::open_menu(menu::stack_item_menu(kind, &it.path, &fm));
                     }
                     Some((PopKind::Windows(_), it)) => window::activate_window(it.hwnd),

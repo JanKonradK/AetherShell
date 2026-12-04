@@ -155,9 +155,18 @@ pub fn try_run_role(args: &[String]) -> Option<i32> {
 /// mutex (T9): they run at medium IL for OLE drag and drop and never hold the shell mutex.
 /// `--video` is not mapped until M3.
 pub fn try_run_app_role(args: &[String]) -> Option<i32> {
+    match app_role_of(args)? {
+        aether_types::AppRole::Files => Some(aether_explorer::run_role(args)),
+        aether_types::AppRole::Photos => Some(aether_photos::run_role(args)),
+        aether_types::AppRole::Video => None,
+    }
+}
+
+/// The app role `args` asks for: only as the first argument; Aether Video waits for M3.
+fn app_role_of(args: &[String]) -> Option<aether_types::AppRole> {
     match args.get(1).map(String::as_str)? {
-        "--files" => Some(aether_explorer::run_role(args)),
-        "--photos" => Some(aether_photos::run_role(args)),
+        "--files" => Some(aether_types::AppRole::Files),
+        "--photos" => Some(aether_types::AppRole::Photos),
         _ => None,
     }
 }
@@ -294,18 +303,22 @@ mod tests {
     #[test]
     fn app_roles_dispatch_only_on_the_first_argument() {
         let args = |v: &[&str]| v.iter().map(|x| s(x)).collect::<Vec<_>>();
+        use aether_types::AppRole;
+        // `--files` starts a real Aether Files host (window + message loop), so dispatch is
+        // checked through the pure mapping; `--photos` with a bad path exits 2 before any UI.
         assert_eq!(try_run_app_role(&args(&["exe"])), None);
-        assert_eq!(try_run_app_role(&args(&["exe", "--files"])), Some(2), "M2-W0 stub");
-        assert_eq!(try_run_app_role(&args(&["exe", "--photos", r"C: b.png"])), Some(2), "M2-W0 stub");
+        assert_eq!(app_role_of(&args(&["exe", "--files"])), Some(AppRole::Files));
+        assert_eq!(app_role_of(&args(&["exe", "--files", "--recycle-bin"])), Some(AppRole::Files));
+        assert_eq!(try_run_app_role(&args(&["exe", "--photos", r"C:\aether-missing\a b.png"])), Some(2), "missing file");
         assert_eq!(try_run_app_role(&args(&["exe", "--video", "a.mp4"])), None, "M3");
         assert_eq!(try_run_app_role(&args(&["exe", "--no-deelevate", "--files"])), None);
         assert_eq!(try_run_app_role(&args(&["exe", "--lens"])), None);
         // App roles are not auxiliary roles: the pre-mutex aux dispatcher leaves them alone.
         assert_eq!(try_run_role(&args(&["exe", "--files"])), None);
         assert_eq!(try_run_role(&args(&["exe", "--photos"])), None);
-        for role in aether_types::AppRole::ALL {
-            let mapped = try_run_app_role(&args(&["exe", role.flag()])).is_some();
-            assert_eq!(mapped, role != aether_types::AppRole::Video, "{role:?}");
+        for role in AppRole::ALL {
+            let mapped = app_role_of(&args(&["exe", role.flag()]));
+            assert_eq!(mapped, (role != AppRole::Video).then_some(role), "{role:?}");
         }
     }
 

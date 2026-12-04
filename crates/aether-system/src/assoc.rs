@@ -4,8 +4,9 @@
 //!
 //! Parameterised by root key + base path so tests write below `HKCU\Software\AetherShellTest`.
 //! `UserChoice` is never written (its hash cannot be set legitimately; every write path is
-//! checked); the page deep-links `ms-settings:defaultapps?registeredAppUser=AetherShell`. Not
-//! called by any UI in M1; `Uninstall-AetherShell.ps1` removes exactly these keys.
+//! checked); the page deep-links `ms-settings:defaultapps?registeredAppUser=AetherShell`. Photos is
+//! registered from System ▸ About & defaults (v6.0-M2); Video waits for M3.
+//! `Uninstall-AetherShell.ps1` removes exactly these keys.
 
 use std::path::Path;
 

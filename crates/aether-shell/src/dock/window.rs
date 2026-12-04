@@ -1882,14 +1882,15 @@ fn run_action(action: DockMenuAction) {
                 click_tile(k);
             }
         }
-        DockMenuAction::OpenFolder(dir) | DockMenuAction::OpenPath(dir) => shell_open(dir, None),
+        DockMenuAction::OpenFolder(dir) => app::open_folder_or_files(std::path::Path::new(&dir)),
+        DockMenuAction::OpenPath(path) => open_item(path),
         DockMenuAction::OpenHub => crate::hub_window::show(HubTab::Captures),
         DockMenuAction::ClearUnseen(kind) => {
             with_dock(|s| s.stacks[kind.index()].unseen = 0);
             repaint();
         }
         DockMenuAction::CopyPath(kind, path) => stacks::copy_path(kind, path),
-        DockMenuAction::OpenTrash => shell_open("shell:RecycleBinFolder".into(), None),
+        DockMenuAction::OpenTrash => app::open_recycle_bin(),
         DockMenuAction::EmptyTrashAsk(n) => open_menu(menu::empty_trash_confirm(n)),
         DockMenuAction::EmptyTrash => {
             app::shared().run(|| aether_system::recycle::empty_recycle_bin().map(|_| "Recycle Bin emptied".into()));
@@ -1938,8 +1939,22 @@ pub(super) fn shell_open(target: String, args: Option<String>) {
     });
 }
 
+/// A stack item: images in Aether Photos (`apps.files_internal`), anything else with its
+/// Windows handler.
+pub(super) fn open_item(path: String) {
+    if app::is_photo_path(std::path::Path::new(&path)) {
+        app::open_image_or_photos(std::path::Path::new(&path), false);
+    } else {
+        shell_open(path, None);
+    }
+}
+
 fn reveal(path: String) {
-    let fm = app::config().preferred_file_manager.clone();
+    let cfg = app::config();
+    if cfg.apps.files_internal {
+        return app::open_folder_or_files(std::path::Path::new(&path));
+    }
+    let fm = cfg.preferred_file_manager.clone();
     app::shared().run_shell(move || aether_system::screenshots::reveal_in_file_manager(&fm, &path).map(|_| String::new()));
 }
 
@@ -1979,7 +1994,7 @@ pub(super) fn click_tile(key: TileKey) {
             stacks::close(true);
             crate::launcher_window::toggle_mode(LauncherMode::Apps);
         }
-        TileKey::Trash => shell_open("shell:RecycleBinFolder".into(), None),
+        TileKey::Trash => app::open_recycle_bin(),
         TileKey::More => {
             if let Some(m) = menu_for(Some(TileKey::More), false) {
                 open_menu(m);

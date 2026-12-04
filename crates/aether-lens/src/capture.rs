@@ -213,16 +213,58 @@ pub fn save_crop_jpg(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Result<PathBuf,
 }
 
 pub fn save_crop_png_temp(bgra: &[u8], w: u32, h: u32) -> Result<PathBuf, String> {
+    save_crop_png(bgra, w, h, &std::env::temp_dir())
+}
+
+/// Saves the crop as a lossless `AetherLens_<stamp>.png` in `dir` (created when missing).
+pub fn save_crop_png(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Result<PathBuf, String> {
     if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return Err("Empty crop".into());
     }
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
-    let path = std::env::temp_dir().join(format!("AetherLens_{stamp}.png"));
+    let mut path = dir.join(format!("AetherLens_{stamp}.png"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("AetherLens_{stamp} ({n}).png"));
+        n += 1;
+    }
     let rgba = bgra_to_rgba(bgra);
     let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "Invalid PNG buffer".to_string())?;
     img.save_with_format(&path, ImageFormat::Png)
         .map_err(|e| format!("Save PNG: {e}"))?;
     Ok(path)
+}
+
+/// Where Lens saves captures: `screenshots_dir` when set, else `FOLDERID_Screenshots`, else
+/// `Pictures\Screenshots` (the same order AetherShell's capture list scans).
+pub fn resolve_capture_dir(configured: &str) -> PathBuf {
+    let configured = configured.trim().trim_matches('"');
+    if !configured.is_empty() {
+        return PathBuf::from(configured);
+    }
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Screenshots)
+        .or_else(|| known_folder(&windows::Win32::UI::Shell::FOLDERID_Pictures).map(|p| p.join("Screenshots")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Pictures").join("Screenshots")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    // SAFETY: the returned buffer is ours to free with CoTaskMemFree.
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.is_empty()).map(PathBuf::from)
+    }
+}
+
+/// Arguments that open `saved` in the Aether Photos editor: `--photos <path> --edit`, each a
+/// separate OS argument (never one shell-concatenated string).
+pub fn photos_edit_args(saved: &Path) -> [std::ffi::OsString; 3] {
+    ["--photos".into(), saved.as_os_str().to_os_string(), "--edit".into()]
 }
 
 pub fn url_encode(s: &str) -> String {
@@ -261,5 +303,29 @@ mod tests {
         assert_eq!(encode_hex(0x1E, 0xAF, 0x05), "#1EAF05");
         assert_eq!(bgra_to_rgba(&[10, 20, 30, 0]), vec![30, 20, 10, 255]);
         assert_eq!(as_bgra_bytes(&[0xFF11_2233, 0xFF44_5566]), &[0x33, 0x22, 0x11, 0xFF, 0x66, 0x55, 0x44, 0xFF]);
+    }
+
+    #[test]
+    fn png_save_is_lossless_and_edit_args_stay_separate() {
+        let dir = std::env::temp_dir().join(format!("aether-lens-png-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bgra = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        let a = save_crop_png(&bgra, 2, 1, &dir).unwrap();
+        let b = save_crop_png(&bgra, 2, 1, &dir).unwrap();
+        assert_ne!(a, b, "never overwrites a capture");
+        assert_eq!(a.extension().and_then(|e| e.to_str()), Some("png"));
+        let img = image::open(&a).unwrap().to_rgba8();
+        assert_eq!((img.width(), img.height()), (2, 1));
+        assert_eq!(img.get_pixel(1, 0).0, [60, 50, 40, 255]);
+        assert!(save_crop_png(&[], 0, 0, &dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+
+        let p = Path::new(r#"C:\My Shots\a "b" & c.png"#);
+        let args = photos_edit_args(p);
+        assert_eq!(args[0], "--photos");
+        assert_eq!(args[1], p.as_os_str());
+        assert_eq!(args[2], "--edit");
+        assert_eq!(resolve_capture_dir(r" D:\Shots "), PathBuf::from(r"D:\Shots"));
+        assert!(resolve_capture_dir("").is_absolute());
     }
 }

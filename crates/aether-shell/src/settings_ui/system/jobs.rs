@@ -63,6 +63,8 @@ pub enum Job {
     Timeout(Timeout, u32),
     /// `%TEMP%` files older than 7 days and the Recycle Bin.
     Clean,
+    /// Register (`true`) or remove Aether Photos as a default-app candidate.
+    PhotosAssoc(bool),
 }
 
 impl Job {
@@ -83,6 +85,7 @@ impl Job {
             Job::Fit(_) | Job::Browse(_) => Page::Personalization,
             Job::Startup(..) | Job::Uninstall(_) => Page::Apps,
             Job::Plan(_) | Job::Mode(_) | Job::Timeout(..) | Job::Clean => Page::Power,
+            Job::PhotosAssoc(_) => Page::About,
         }
     }
 }
@@ -250,6 +253,7 @@ pub fn run(job: Job, vpn: &VpnConfig) -> JobOut {
         Job::Mode(m) => aether_system::power::set_power_mode(m).err().map(|e| (e, false)),
         Job::Timeout(t, secs) => power::write_timeout(t, secs).err().map(|e| (e, false)),
         Job::Clean => done(power::clean()),
+        Job::PhotosAssoc(on) => done(about::set_photos_registered(on)),
     };
     JobOut { page, status, snapshot, scan_done: false }
 }
@@ -262,6 +266,7 @@ mod tests {
     fn every_job_reports_to_its_page() {
         assert_eq!(Job::WifiScan.page(), Page::Network);
         assert_eq!(Job::Clean.page(), Page::Power);
+        assert_eq!(Job::PhotosAssoc(true).page(), Page::About);
         assert_eq!(Job::Uninstall(String::new()).page(), Page::Apps);
         assert_eq!(Job::DisplayRestore(Box::default()).page(), Page::Display);
         assert_eq!(Job::Fit(WallpaperFit::Fill).page(), Page::Personalization);

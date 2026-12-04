@@ -1234,7 +1234,7 @@ fn act(action: HubAction) {
                 aether_files::start_everything(&exe).map(|_| "Everything is running".into())
             });
         }
-        HubAction::OpenFolder(path) => app::open_in_manager(None, path, false),
+        HubAction::OpenFolder(path) => app::open_folder_or_files(std::path::Path::new(&path)),
         HubAction::BrowseFolder(path) => {
             with_app(|a| {
                 a.hub.selected_paths.clear();
@@ -1290,12 +1290,12 @@ fn act(action: HubAction) {
             let cap = live.map(|l| l.round() as u32).or(app::config().gaming.default_fps_cap).unwrap_or(0);
             elevated(move || worker::request_use_global_cap(exe, cap));
         }
-        HubAction::OpenPath(path) => app::open_target(path),
+        HubAction::OpenPath(path) => open_path(path),
         HubAction::Lens => {
             hide();
             app::launch_lens("--lens");
         }
-        HubAction::Reveal(path) => app::open_in_manager(None, path, true),
+        HubAction::Reveal(path) => app::open_folder_or_files(std::path::Path::new(&path)),
         HubAction::Filter(f) => {
             with_app(|a| {
                 a.hub.files_filter = f;
@@ -1533,12 +1533,27 @@ fn kill(pid: u32, name: String) {
     }
 }
 
+/// Hub "open": folders in Aether Files and images in Aether Photos (`apps.files_internal`),
+/// anything else (and `shell:` targets) with its Windows handler.
+fn open_path(path: String) {
+    let p = std::path::Path::new(&path);
+    match app::path_route(app::config().apps.files_internal, p) {
+        app::OpenRoute::External => app::open_target(path),
+        _ if p.is_dir() => app::open_folder_or_files(p),
+        _ => app::open_image_or_photos(p, false),
+    }
+}
+
 pub(crate) fn shot(op: ShotOp, path: String) {
     let shared = app::shared();
     match op {
         ShotOp::Copy => shared.run(move || sys::copy_image_to_clipboard(&path).map(|_| "Image copied".into())),
         ShotOp::Path => shared.run(move || sys::copy_path_to_clipboard(&path).map(|_| "Path copied".into())),
+        // v6.0-M2: images go to Aether Photos and folders to Aether Files when
+        // `apps.files_internal`; recordings keep their Windows player until Aether Video (M3).
+        ShotOp::Open if app::is_photo_path(std::path::Path::new(&path)) => app::open_image_or_photos(std::path::Path::new(&path), false),
         ShotOp::Open => shared.run_shell(move || sys::open_file(&path).map(|_| "Opened".into())),
+        ShotOp::Reveal if app::config().apps.files_internal => app::open_folder_or_files(std::path::Path::new(&path)),
         ShotOp::Reveal => shared.run_shell(move || sys::reveal_in_file_pilot(&path).map(|_| "Revealed".into())),
         ShotOp::LocalSend => {
             let exe = app::config().localsend_exe.clone();

@@ -1552,7 +1552,7 @@ fn app_menu(title: &str, path: &str, cfg: &Config) -> MenuModel {
         } else {
             m.push("Add to Dock", None, "\u{E737}", false, MenuCmd::DockAdd(path.into()));
         }
-        let manager = aether_files::file_manager_display_name(&cfg.preferred_file_manager);
+        let manager = app::folder_opener_name(cfg);
         let label = if manager == "File Explorer" { "Open file location".to_string() } else { format!("Open in {manager}") };
         m.run(label, None, title, LauncherAction::RevealPath(path.into()));
     }
@@ -3068,6 +3068,11 @@ pub fn run_shell_action(action: LauncherAction) {
             app::shared().run_shell(move || {
                 aether_files::open_terminal(&term, cwd.as_deref(), admin).map(|_| "Terminal opened".into())
             });
+        }
+        // v6.0-M2: folder results open in Aether Files when `apps.files_internal` (an explicit
+        // manager still wins).
+        LauncherAction::OpenFileManager { manager: None, path } if app::config().apps.files_internal => {
+            app::open_folder_or_files(std::path::Path::new(&path));
         }
         LauncherAction::OpenFileManager { manager, path } => app::open_in_manager(manager, path, false),
         LauncherAction::ToggleWinKey => {

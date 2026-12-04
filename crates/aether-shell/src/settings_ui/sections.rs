@@ -254,6 +254,8 @@ pub(super) fn desktop(ui: &mut Ui<'_>) {
             Spec("shell.freeze_widgets"),
         ],
     );
+    // v6.0-M2: Win+E and AetherShell's own folder / image opens (both off by default).
+    ui.card("Aether apps", &[Spec("apps.files_win_e"), Spec("apps.files_internal")]);
     // Edge reveal: 120 ms dwell at the screen edge; the Dock hides 500 ms after the pointer leaves.
     ui.card(
         "App Dock",

@@ -439,9 +439,9 @@ pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
         // Gamer only rearranges bar modules (Settings UI); it never touches the OS taskbar or hooks.
         PresetId::Gamer => OsSurfaceState { bar_monitor: single_monitor, ..before.clone() },
         // Hide Windows: taskbar, Start, Search, chords, OSD and desktop icons, one bar per monitor.
-        // v6.0: plus the hard lock, frozen Start/Search/Widgets hosts and Win+I. `files_win_e` and
-        // `files_internal` stay as they are until Aether Files ships (M2-W2); the window styler
-        // (`wm_*`) is cosmetic and separately opt-in.
+        // v6.0: plus the hard lock, frozen Start/Search/Widgets hosts and Win+I; v6.0-M2: Win+E and
+        // AetherShell's own folder / image opens go to Aether Files and Aether Photos. The window
+        // styler (`wm_*`) is cosmetic and separately opt-in.
         PresetId::FullShell => OsSurfaceState {
             taskbar_mode: TaskbarMode::Replace,
             dock_enabled: true,
@@ -456,6 +456,8 @@ pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
             freeze_search: true,
             freeze_widgets: true,
             settings_win_i: true,
+            files_win_e: true,
+            files_internal: true,
             ..before.clone()
         },
     };
@@ -1489,7 +1491,7 @@ mod tests {
         assert!(a.clipboard_disk_cache && a.hot_corners_enabled, "privacy and corners unchanged");
         assert!(!a.win_n_button);
         assert!(a.hard_lock && a.freeze_start && a.freeze_search && a.freeze_widgets && a.settings_win_i);
-        assert!(!a.files_win_e && !a.files_internal, "Aether Files routing waits for M2-W2");
+        assert!(a.files_win_e && a.files_internal, "v6.0-M2: Full Shell routes Win+E and folder opens to Aether Files");
         assert!(!a.wm_enabled && !a.wm_tiling_chords, "the styler is separately opt-in");
         assert_eq!(
             full.changes,
@@ -1499,6 +1501,7 @@ mod tests {
                 OsChange::ShellChords(true),
                 OsChange::ReplaceOsd(true),
                 OsChange::SettingsWinI(true),
+                OsChange::FilesWinE(true),
                 OsChange::Dock(true),
                 OsChange::HideDesktopIcons(true),
                 OsChange::BarAllMonitors(true),
@@ -1507,6 +1510,7 @@ mod tests {
                 OsChange::FreezeStart(true),
                 OsChange::FreezeSearch(true),
                 OsChange::FreezeWidgets(true),
+                OsChange::FilesInternal(true),
             ]
         );
         // Apply + Keep: the pending plan is gone, but the old monitor is remembered in config (T4).

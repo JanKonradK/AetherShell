@@ -130,9 +130,6 @@ pub const WIN_ALT_CHORDS: [(u16, ShellChord); 6] = [
     (b'F' as u16, ShellChord::TileMax),
 ];
 
-/// Aether Files ships in M2: until then Win+E always stays Windows', whatever `apps.files_win_e` says.
-const FILES_APP_READY: bool = false;
-
 fn win_alt_chord(vk: u16) -> Option<ShellChord> {
     WIN_ALT_CHORDS.iter().find(|(k, _)| *k == vk).map(|(_, c)| *c)
 }
@@ -247,7 +244,7 @@ impl RouterOpts {
             shell_chords: cfg.desktop.shell_chords,
             replace_osd: cfg.desktop.replace_osd,
             pass_media_keys: cfg.desktop.pass_media_keys,
-            files_e: cfg.apps.files_win_e && FILES_APP_READY,
+            files_e: cfg.apps.files_win_e,
             settings_i: cfg.apps.settings_win_i,
             tiling: cfg.wm.tiling_chords,
         }
@@ -1383,13 +1380,20 @@ mod tests {
         for vk in [b'G' as u16, b'R' as u16, b'A' as u16] {
             assert!(chord(tiling, vk, Mods::ALT).iter().all(|s| s.route == Route::Pass));
         }
-        // M1: `apps.files_win_e` never routes until Aether Files ships.
+        // v6.0-M2: `apps.files_win_e` routes Win+E; the default leaves it to Windows.
         let mut cfg = Config::default();
-        cfg.apps.files_win_e = true;
+        let o = RouterOpts::from_config(&cfg, false);
+        assert!(!o.files_e && !o.uses_win());
+        assert!(chord(o, b'E' as u16, Mods::NONE).iter().all(|s| s.route == Route::Pass), "Win+E stays Windows' by default");
         cfg.apps.settings_win_i = true;
         cfg.wm.tiling_chords = true;
         let o = RouterOpts::from_config(&cfg, false);
         assert!(!o.files_e && o.settings_i && o.tiling && o.uses_win());
+        assert!(chord(o, b'E' as u16, Mods::NONE).iter().all(|s| s.route == Route::Pass), "files_win_e = false passes Win+E");
+        cfg.apps.files_win_e = true;
+        let o = RouterOpts::from_config(&cfg, false);
+        assert!(o.files_e && o.settings_i && o.tiling && o.uses_win());
+        assert_eq!(chord(o, b'E' as u16, Mods::NONE)[1].route, Route::Fire(ShellChord::Files));
         assert_eq!(RouterOpts::from_config(&cfg, true), RouterOpts::OFF);
     }
 

@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindow,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetTimer, SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
@@ -159,16 +159,19 @@ enum DockAction {
     CopyImage,
     Pin,
     SaveJpg,
+    /// Save a lossless PNG and open it in the Aether Photos editor.
+    Edit,
     LocalSend,
     ColorHex,
 }
 
-const DOCK_ITEMS: [(DockAction, &str); 7] = [
+const DOCK_ITEMS: [(DockAction, &str); 8] = [
     (DockAction::ImageSearch, "Search"),
     (DockAction::CopyText, "Text"),
     (DockAction::CopyImage, "Copy"),
     (DockAction::Pin, "Pin"),
     (DockAction::SaveJpg, "Save"),
+    (DockAction::Edit, "Edit"),
     (DockAction::LocalSend, "Send"),
     (DockAction::ColorHex, "Colour"),
 ];
@@ -690,6 +693,18 @@ fn cancel(hwnd: HWND) {
     close(hwnd, true);
 }
 
+/// Starts `aether-shell.exe --photos <saved> --edit` (separate OS arguments) and hands it the
+/// foreground.
+fn open_in_photos_editor(saved: &std::path::Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let child = std::process::Command::new(exe).args(capture::photos_edit_args(saved)).spawn().map_err(|e| e.to_string())?;
+    // SAFETY: plain call naming the process we just started.
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
+    Ok(())
+}
+
 fn open_url(url: &str) {
     let wurl = HSTRING::from(url);
     // SAFETY: NUL-terminated wide strings outlive the call.
@@ -760,13 +775,23 @@ fn run_dock_action(hwnd: HWND, action: DockAction) {
         }
         DockAction::SaveJpg => {
             let cfg = aether_config::load_readonly().config;
-            match capture::save_crop_jpg(&crop, cw, ch, std::path::Path::new(&cfg.screenshots_dir)) {
+            match capture::save_crop_jpg(&crop, cw, ch, &capture::resolve_capture_dir(&cfg.screenshots_dir)) {
                 Ok(path) => {
                     let _ = capture::copy_text_clipboard(&path.display().to_string());
                     After::Close { restore: true }
                 }
                 Err(_) => {
                     toast = Some("Couldn't save the image".to_string());
+                    After::Toast
+                }
+            }
+        }
+        DockAction::Edit => {
+            let cfg = aether_config::load_readonly().config;
+            match capture::save_crop_png(&crop, cw, ch, &capture::resolve_capture_dir(&cfg.screenshots_dir)).and_then(|p| open_in_photos_editor(&p)) {
+                Ok(()) => After::Close { restore: false },
+                Err(_) => {
+                    toast = Some("Couldn't open the editor".to_string());
                     After::Toast
                 }
             }
@@ -1029,6 +1054,7 @@ unsafe extern "system" fn lens_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 Some('s') => Some(DockAction::SearchText),
                 Some('p') => Some(DockAction::Pin),
                 Some('j') => Some(DockAction::SaveJpg),
+                Some('e') => Some(DockAction::Edit),
                 Some('l') => Some(DockAction::LocalSend),
                 Some('#') => Some(DockAction::ColorHex),
                 _ => None,
@@ -1067,6 +1093,20 @@ mod tests {
         let px = (0..w * h).map(|i| 0xFF00_0000 | ((i as u32).wrapping_mul(2_654_435_761) & 0x00FF_FFFF)).collect();
         let screen = CapturedScreen { origin_x: 0, origin_y: 0, width: w, height: h, dpi: 96, px };
         LensState::new(screen, &Config::default()).unwrap()
+    }
+
+    #[test]
+    fn dock_offers_edit_next_to_save() {
+        let labels: Vec<&str> = DOCK_ITEMS.iter().map(|(_, l)| *l).collect();
+        assert_eq!(labels, ["Search", "Text", "Copy", "Pin", "Save", "Edit", "Send", "Colour"]);
+        let mut st = synthetic(1600, 900);
+        st.sel = Some(SelRect { x: 400, y: 200, w: 600, h: 300 });
+        st.layout_dock();
+        let dock = st.dock.expect("dock");
+        assert!(dock.x >= 0 && dock.right() <= 1600, "{dock:?}");
+        let edit = st.dock_hits.iter().find(|(_, a, _)| *a == DockAction::Edit).expect("edit hit");
+        assert_eq!(edit.2, "Edit");
+        assert!(edit.0.x >= dock.x && edit.0.right() <= dock.right());
     }
 
     #[test]

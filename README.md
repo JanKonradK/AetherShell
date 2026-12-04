@@ -21,17 +21,19 @@ No Electron, no WebView2, no GPU driver DLLs loaded into the UI process, and < 1
 - **Dock**: Supports **Bottom**, **Left**, and **Right** edges with fixed-capacity ULW canvas + baked 9-slice shadow, merged pinned + active window tracking, identity-keyed slot springs, in-canvas gliding label pill, dark-icon backing plates, running indicators + `HSHELL_FLASH` attention highlights, prismatic squircle **luminous aura** on launching/active tiles (settling to `0 Hz` when idle), Apps trigger, Downloads and Screenshots stacks (Screenshots auto-hides when empty), native Recycle Bin tile, pointer-capture drag-to-reorder / drag-off-to-unpin, external `IDropTarget` drops (pin `.exe`/`.lnk`, open-with, recycle on Trash), multi-window picker + scroll cycling, subtle scale-only hover magnification (icons only, ≤ 1.15, no neighbour spread), `Win+1..9` for the n-th app (Full Shell), auto-hide edge reveal with fullscreen game concealment, and full keyboard navigation.
 - **Streamlined Hub & Expanded Native Settings**: 6-tab ULW Hub (**Media**, **Files**, **Gaming**, **OBS**, **Schedule**, **AI**, plus **Metrics** from Control Center) and two-group Settings (`Win+I` opt-in): **System** (**Display** with live mode/refresh switching & 15 s Keep/Revert guard, **Sound**, **Network & Bluetooth**, **Personalization** with `IDesktopWallpaper` picker & Window Styler controls, **Apps & startup**, **Power & storage**, **About & defaults**) alongside **AetherShell** pages (**Quick setup**, **Desktop**, **Top bar**, **Center**, **Appearance**, **Dock**, **Startup**, **Config**), unified search, live mini Top Bar preview, and 8 themes.
 - **Zero-Injection OS Window Styler & Tiler (`aether-wm`)**: Opt-in DWM focus border highlight, caption tint, dark titlebars, corner style (`Round`, `RoundSmall`, `Square`), `Win+Alt` window tiling chords with DPI-scaled gaps, and automatic pause while a fullscreen game has focus — all reversible on exit or `--restore-windows` with zero DLL injection.
-- **Screen Lens**: Region capture with OCR, color picker, pin-to-screen, and instant visual search running in-process inside `aether-shell.exe`.
+- **Screen Lens**: Region capture with OCR, color picker, pin-to-screen, instant visual search, and **Edit** (saves a lossless PNG to your Screenshots folder and opens it in the Aether Photos editor) running in-process inside `aether-shell.exe`.
+- **Aether Files** (`aether-shell.exe --files [path]`, `Win+E` with `apps.files_win_e`): a native multi-tab, multi-window explorer in one host process — sidebar, breadcrumb path bar, list / grid views over a virtualized 10k-item list, recursive search through Everything (with a bounded `walkdir` fallback), copy / move / rename / delete through `IFileOperation` with `Ctrl+Z` undo, OLE drag and drop, preview pane, Recycle Bin view (`--recycle-bin`), and session restore.
+- **Aether Photos** (`aether-shell.exe --photos <image> [--edit]`): a viewer with 10%–1600% zoom and pan over a mip pyramid, folder navigation with filmstrip, and an EXIF info panel, plus a non-destructive editor (**Crop**, **Adjust**, **Markup**, **Resize**). Exports are PNG, JPEG or lossless WebP, and always strip EXIF / GPS / XMP / ICC metadata.
 
 ## Companion (default) vs. Full Shell
 
 On a fresh install AetherShell is a **Companion**: **every OS-level replacement is OFF**.
 
-- `replace_win_key`, `replace_win_s`, `taskbar_mode`, `dock.enabled`, `hot_corners.enabled`, `win_n_button`, `clipboard_disk_cache`, `shell.*` (`hard_lock`, `freeze_*`), `wm.*`, and `apps.*` all default to disabled / untouched.
+- `replace_win_key`, `replace_win_s`, `taskbar_mode`, `dock.enabled`, `hot_corners.enabled`, `win_n_button`, `clipboard_disk_cache`, `shell.*` (`hard_lock`, `freeze_*`), `wm.*`, and `apps.*` (`settings_win_i`, `files_win_e`, `files_internal`) all default to disabled / untouched: `Win+E` stays File Explorer and folders open where they always did.
 - AetherShell runs strictly at **Medium integrity** (`TokenIsElevated = 0`) and never kills `explorer.exe`, terminates shell hosts, injects into processes, or modifies `Winlogon\Shell`.
 - The launcher footer shows a muted **Desktop: Companion ›** link that opens Quick setup.
 
-When you want AetherShell to be your desktop, open **Settings → Quick setup** and press **Hide Windows** on the **Full Shell** card (or run `aether-shell.exe --preset full-shell`). Full Shell hides the taskbar, desktop icons and Windows pop-ups, locks Explorer's tray (`hard_lock`) and pauses Start / Search / Widgets hosts (`NtSuspendProcess` + working-set trim guarded by a 2 s hang watchdog), turns on the Dock, shell chords (`Win+A/N/V/W/X/D/1..9`, `Win+Shift+S`, `Win+I`), the Win-key mask (even on long holds or untagged remapper presses) and the unified OSD, and puts a bar on every monitor:
+When you want AetherShell to be your desktop, open **Settings → Quick setup** and press **Hide Windows** on the **Full Shell** card (or run `aether-shell.exe --preset full-shell`). Full Shell hides the taskbar, desktop icons and Windows pop-ups, locks Explorer's tray (`hard_lock`) and pauses Start / Search / Widgets hosts (`NtSuspendProcess` + working-set trim guarded by a 2 s hang watchdog), turns on the Dock, shell chords (`Win+A/N/V/W/X/D/1..9`, `Win+Shift+S`, `Win+I`), the Win-key mask (even on long holds or untagged remapper presses) and the unified OSD, routes `Win+E` to Aether Files (`apps.files_win_e`) and AetherShell's own folder, Recycle Bin and image opens (Hub, Quick Captures, Dock, Spotlight) to Aether Files / Aether Photos (`apps.files_internal`), and puts a bar on every monitor:
 
 1. Every exact change is listed before it applies.
 2. Your real taskbar state, lock state, frozen hosts and icon visibility are journaled to `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` **before** anything changes; an out-of-process `--guard` watchdog (plus `WM_QUERYENDSESSION`) resumes frozen hosts, unlocks and restores them on exit, shutdown or crash. The file name is unchanged since v5.0 (new fields are additive), so older builds still restore it.
@@ -100,6 +102,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Uninstall-AetherShell.ps1
 | `Win` *(opt-in)* | Toggle App Menu (`replace_win_key`) |
 | `Win+S` *(opt-in)* | Open Spotlight search (`replace_win_s`) |
 | `Win+I` *(opt-in)* | Open native System Settings (`apps.settings_win_i`, enabled by Full Shell) |
+| `Win+E` *(opt-in)* | Open Aether Files (`apps.files_win_e`, enabled by Full Shell) |
 | `Alt+Shift+V` | Open launcher in clipboard history mode |
 | `Win+Alt+Left` / `Right` | Snap active window to left / right half (also via `wm.tiling_chords` with configurable DPI gaps) |
 | `Win+Alt+Up` / `Down` / `C` / `F` | Tile top / bottom half, center, or maximize active window (opt-in `wm.tiling_chords`; `Up`/`Down` fall back to maximize/center when off) |
@@ -139,6 +142,10 @@ Settings are stored in `%APPDATA%\AetherShell\config.v3.toml` using atomic, comm
   - `aether-shell.exe --restore-windows` (alias `--restore-taskbar`) puts the taskbar, Start, Search and desktop icons back.
   - `aether-shell.exe --probe-tray` prints the tray's UI Automation structure (control types, class names, automation ids and rects only; never names or tooltips) for diagnosing Background apps.
   - `aether-shell.exe --reset-appearance` resets theme and layout.
+  - `aether-shell.exe --files [path] [--select <file>] [--recycle-bin]` opens Aether Files (a running window host takes the request).
+  - `aether-shell.exe --photos <image> [--edit]` opens Aether Photos (the editor with `--edit`).
+
+**Default apps:** **Settings → System → About & defaults → Register Aether Photos** lets Windows *offer* Aether Photos for `.png .jpg .jpeg .webp .bmp .gif .tif .tiff .ico .heic .avif .jxr`. It writes only AetherShell's own HKCU entries (removed again by turning it off or by `Uninstall-AetherShell.ps1`) and never touches Windows' `UserChoice`; pick Aether Photos yourself on Windows' Default apps page (**Open Windows default apps ›**).
 
 ## Privacy & Optional Network Calls
 
@@ -192,22 +199,26 @@ Windows Defender, Windows Update, Game Mode, and Xbox services are never touched
 | `aether-schedule` | Shift & event schedule manager (manual + ICS) |
 | `aether-connectivity` | WlanAPI Wi-Fi, WinRT Radios, VPN, Bluetooth/USB devices, and LocalSend peers |
 | `aether-files` | Everything IPC search, file-manager/terminal launchers, recents, and favorites |
+| `aether-explorer` | Aether Files (`--files`): multi-tab explorer, Everything / `walkdir` search, `IFileOperation` with undo, preview |
+| `aether-imaging` | UI-free imaging: WIC decode, EXIF, mip pyramid, non-destructive edit stack, metadata-free encoders |
+| `aether-photos` | Aether Photos (`--photos`): viewer (zoom, filmstrip, EXIF) and editor (crop, adjust, markup, resize) |
 | `aether-wm` | Zero-injection DWM window styler, `Win+Alt` tiler, and per-window actions |
 | `aether-oleio` | Shared OLE file drag-out (`DoDragDrop`) and drop target (`IDropTarget`) |
 | `aether-elevated` | Optional elevated RTSS-only named-pipe helper (`aether-elevated.exe`) |
 
 ## Not yet
 
-Honest limits of v6.0-M1, so nothing here surprises you:
+Honest limits of v6.0-M2, so nothing here surprises you:
 
-- **Native Files, Photos, Video apps**: Out-of-process `Aether Files`, `Aether Photos`, and `Aether Video` arrive in v6.0-M2 and v6.0-M3.
+- **Aether Video**: arrives in v6.0-M3. Until then recordings and other videos open in your Windows player, and only Aether Photos can be registered as a default-app candidate.
+- **Default apps**: Windows owns the `UserChoice` hash, so AetherShell can only *offer* Aether Photos; you pick it on Windows' Default apps page.
 - **Native notifications**: Windows notifications are not mirrored into Today. `UserNotificationListener` requires package identity (a signed sparse MSIX), which AetherShell does not ship yet; `Win+N` / clock right-click open the Windows notification center.
 - **Night Light**: only a link to Windows Settings. Its state lives in an undocumented CloudStore blob, and gamma-ramp "warmth" is not implemented.
 - **Bluetooth pairing of new devices**: connecting known devices works; pairing a new one opens Windows' *Add device*.
 - **Per-app audio output routing** (`IAudioPolicyConfig`) is not offered; per-app volume and mute are.
 - **Virtual desktops**: no desktop pill or switcher.
 - **Elevated windows (UIPI)**: while an administrator window is in front, Windows hides its keys from AetherShell's medium-integrity hook, so chords pause (the bar says so once). No `uiAccess` or elevated hook is used.
-- **No Explorer replacement or injection**: Explorer keeps running underneath; AetherShell hides its surfaces and pauses opt-in companion hosts cleanly, never terminates them or injects into Explorer.
+- **No Explorer replacement or injection**: Explorer keeps running underneath; Aether Files is a separate app that `Win+E` can open (opt-in), and AetherShell hides Explorer's surfaces and pauses opt-in companion hosts cleanly, never terminates them or injects into Explorer.
 - 802.1X enterprise Wi-Fi setup and native tray right-click menus without a brief tray peek are not available.
 
 ## Contributing & License

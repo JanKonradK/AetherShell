@@ -673,7 +673,7 @@ pub fn media_menu(v: &HubView, paths: &[String]) -> Vec<MenuRow> {
 
 /// "Reveal in <file manager>" for the configured manager, never a raw exe name.
 pub fn reveal_label(cfg: &Config) -> String {
-    format!("Reveal in {}", aether_files::launchers::file_manager_display_name(&cfg.preferred_file_manager))
+    format!("Reveal in {}", crate::app::folder_opener_name(cfg))
 }
 
 /// Right-click menu for a clipboard history row.

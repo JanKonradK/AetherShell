@@ -257,6 +257,11 @@ pub static SPECS: &[SettingSpec] = &[
         elevated_note: ELEVATED,
         ..spec("apps.settings_win_i", "desktop", "Win+I opens these Settings", "Instead of Windows Settings", &["win+i", "keyboard", "system", "opt-in"], TOGGLE)
     },
+    SettingSpec {
+        elevated_note: ELEVATED,
+        ..spec("apps.files_win_e", "desktop", "Win+E opens Aether Files", "Instead of File Explorer", &["win+e", "explorer", "files", "folders", "keyboard", "opt-in"], TOGGLE)
+    },
+    spec("apps.files_internal", "desktop", "Open in Aether Files and Photos", "Folders, the Recycle Bin and images you open from AetherShell", &["explorer", "files", "photos", "images", "folders", "recycle bin", "opt-in"], TOGGLE),
     spec("desktop.hide_desktop_icons", "desktop", "Hide desktop icons", "", &["icons", "desktop", "clean", "opt-in"], TOGGLE),
     SettingSpec {
         elevated_note: ELEVATED,
@@ -315,6 +320,7 @@ pub static SPECS: &[SettingSpec] = &[
     spec("system.about.device", "system_about", "This PC", "", &["version", "build", "cpu", "ram", "memory", "hardware", "windows", "about"], action(OPEN)),
     spec("system.about.health", "system_about", "Full Shell health", "", &["check", "status", "diagnostics"], action(OPEN)),
     spec("system.about.policy", "system_about", "Windows key policy", "", &["nowinkeys", "group policy", "registry", "diagnostics"], action(OPEN)),
+    spec("system.about.photos", "system_about", "Register Aether Photos", "", &["photos", "images", "pictures", "open with", "default app", "associations"], action(OPEN)),
     spec("system.about.defaults", "system_about", "Default apps", "", &["open with", "file types", "associations", "photos", "video"], action(OPEN)),
     spec("advanced.open_config", "advanced", "Config file", "", &["edit", "text", "toml", "file"], action("Open in editor")),
     spec("advanced.reimport", "advanced", "Legacy config", "Replaces your current settings", &["import", "migrate", "toml"], action("Import again")),
@@ -418,6 +424,8 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "shell.freeze_search" => Bool(cfg.shell.freeze_search),
         "shell.freeze_widgets" => Bool(cfg.shell.freeze_widgets),
         "apps.settings_win_i" => Bool(cfg.apps.settings_win_i),
+        "apps.files_win_e" => Bool(cfg.apps.files_win_e),
+        "apps.files_internal" => Bool(cfg.apps.files_internal),
         "wm.enabled" => Bool(cfg.wm.enabled),
         "wm.focus_border" => Bool(cfg.wm.focus_border),
         "wm.caption_tint" => Bool(cfg.wm.caption_tint),
@@ -623,6 +631,8 @@ fn set_bool(cfg: &mut Config, id: &str, b: bool) -> bool {
         "shell.freeze_search" => &mut cfg.shell.freeze_search,
         "shell.freeze_widgets" => &mut cfg.shell.freeze_widgets,
         "apps.settings_win_i" => &mut cfg.apps.settings_win_i,
+        "apps.files_win_e" => &mut cfg.apps.files_win_e,
+        "apps.files_internal" => &mut cfg.apps.files_internal,
         "wm.enabled" => &mut cfg.wm.enabled,
         "wm.focus_border" => &mut cfg.wm.focus_border,
         "wm.caption_tint" => &mut cfg.wm.caption_tint,

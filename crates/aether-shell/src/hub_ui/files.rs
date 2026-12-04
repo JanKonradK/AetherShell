@@ -107,7 +107,7 @@ fn build_browser(c: &mut C, v: &HubView, dir: &str, mut y: f32) -> f32 {
     let pal = c.pal;
     let bar = Rect::new(L, y, IW, 32.0);
     c.icon_button(Rect::new(bar.x, bar.y + 2.0, 28.0, 28.0), "\u{E72B}", pal.muted, false, HubAction::BrowseClose);
-    let manager = launchers::file_manager_display_name(&v.cfg.preferred_file_manager);
+    let manager = crate::app::folder_opener_name(&v.cfg);
     let open = format!("Open in {manager}");
     let open_w = ((v.measure)(&open, Font::Small).ceil() + 24.0).min(200.0);
     let open_r = Rect::new(R - open_w, bar.y + 2.0, open_w, 28.0);

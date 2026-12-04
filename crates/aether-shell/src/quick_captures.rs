@@ -498,13 +498,14 @@ pub fn pump_menu() {
     .flatten();
     let Some(path) = path else { return };
     match outcome {
+        // v6.0-M2: Aether Photos / Aether Files with `apps.files_internal`, else Windows' handlers.
         MenuOutcome::Activated(ActionId(MENU_OPEN)) => {
             hide();
-            crate::hub_window::shot(ShotOp::Open, path);
+            crate::app::open_image_or_photos(std::path::Path::new(&path), false);
         }
         MenuOutcome::Activated(ActionId(MENU_REVEAL)) => {
             hide();
-            crate::hub_window::shot(ShotOp::Reveal, path);
+            crate::app::open_folder_or_files(std::path::Path::new(&path));
         }
         MenuOutcome::Activated(ActionId(MENU_SEARCH)) => {
             hide();

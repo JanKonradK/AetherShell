@@ -1581,8 +1581,12 @@ pub fn on_chord(wp: usize) {
         C::MediaPlayPause => media_command(MediaCmd::PlayPause),
         C::MediaNext => media_command(MediaCmd::Next),
         C::MediaPrev => media_command(MediaCmd::Prev),
-        // v6.0: Win+E reaches Aether Files only from M2 (`apps.files_win_e` stays off in M1).
-        C::Files => {}
+        // v6.0-M2: Win+E (`apps.files_win_e`) opens a new Aether Files window.
+        C::Files => {
+            if let Err(e) = launch_role(aether_types::AppRole::Files, &[]) {
+                set_bar_toast(e, false);
+            }
+        }
         C::Settings => crate::settings_window::open_system(),
         _ => {}
     }
@@ -1998,8 +2002,6 @@ pub const ROLE_HOST_CLASSES: [&str; 3] = ["AetherFilesHost", "AetherPhotosHost",
 
 /// Starts `aether-shell.exe <role flag> <extra_args...>` (paths stay separate OS arguments) and
 /// lets it take the foreground. Returns the child PID.
-// First callers (Win+E, Hub "Open folder", Lens "Edit") land in M2-W2.
-#[allow(dead_code)]
 pub fn launch_role(role: aether_types::AppRole, extra_args: &[std::ffi::OsString]) -> Result<u32, String> {
     // SAFETY: plain call. A user action just reached us, so we may hand the foreground on.
     unsafe {
@@ -2011,6 +2013,118 @@ pub fn launch_role(role: aether_types::AppRole, extra_args: &[std::ffi::OsString
         let _ = AllowSetForegroundWindow(pid);
     }
     Ok(pid)
+}
+
+// ---- v6.0-M2: Aether Files / Aether Photos routing (`apps.files_internal`) -----------------
+
+/// Image extensions AetherShell hands to Aether Photos, and the set "Register Aether Photos"
+/// offers Windows (System ▸ About & defaults).
+pub const PHOTOS_EXTENSIONS: [&str; 12] =
+    [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".ico", ".heic", ".avif", ".jxr"];
+
+/// Whether Aether Photos opens `path` (by extension, any case).
+pub fn is_photo_path(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        PHOTOS_EXTENSIONS.iter().any(|x| x[1..].eq_ignore_ascii_case(e))
+    })
+}
+
+/// Where one of AetherShell's own opens goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenRoute {
+    /// `aether-shell.exe <role flag> <args...>`, each a separate OS argument.
+    Role(aether_types::AppRole, Vec<std::ffi::OsString>),
+    /// The Windows / preferred file manager opener (the pre-M2 behaviour).
+    External,
+}
+
+/// A folder (or a file, revealed in its folder): Aether Files when `internal`.
+pub fn folder_route(internal: bool, path: &std::path::Path) -> OpenRoute {
+    if internal && !path.as_os_str().is_empty() {
+        OpenRoute::Role(aether_types::AppRole::Files, vec![path.as_os_str().to_os_string()])
+    } else {
+        OpenRoute::External
+    }
+}
+
+/// The Recycle Bin: Aether Files' bin view when `internal`.
+pub fn recycle_bin_route(internal: bool) -> OpenRoute {
+    if internal {
+        OpenRoute::Role(aether_types::AppRole::Files, vec![std::ffi::OsString::from("--recycle-bin")])
+    } else {
+        OpenRoute::External
+    }
+}
+
+/// An image: Aether Photos (`--edit` opens the editor) when `internal` and Photos reads the
+/// extension; anything else keeps its Windows handler.
+pub fn image_route(internal: bool, path: &std::path::Path, edit: bool) -> OpenRoute {
+    if !internal || !is_photo_path(path) {
+        return OpenRoute::External;
+    }
+    let mut args = vec![path.as_os_str().to_os_string()];
+    if edit {
+        args.push(std::ffi::OsString::from("--edit"));
+    }
+    OpenRoute::Role(aether_types::AppRole::Photos, args)
+}
+
+/// An arbitrary launcher / Hub path: folders go to Files, images to Photos, the rest stays external.
+pub fn path_route(internal: bool, path: &std::path::Path) -> OpenRoute {
+    if path.is_dir() {
+        folder_route(internal, path)
+    } else {
+        image_route(internal, path, false)
+    }
+}
+
+/// Display name of what opens folders: "Aether Files" with `apps.files_internal`, else the
+/// preferred file manager's name (never a raw exe name).
+pub fn folder_opener_name(cfg: &Config) -> String {
+    if cfg.apps.files_internal {
+        "Aether Files".into()
+    } else {
+        aether_files::launchers::file_manager_display_name(&cfg.preferred_file_manager).into_owned()
+    }
+}
+
+/// Runs `route`; `External` (or a role that fails to start) falls back to `external`.
+fn open_via(route: OpenRoute, external: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    shared().run_shell(move || {
+        // A role that fails to start (e.g. a missing exe) falls back silently.
+        if let OpenRoute::Role(role, args) = route {
+            if launch_role(role, &args).is_ok() {
+                return Ok("Opened".into());
+            }
+        }
+        external().map(|_| "Opened".into())
+    });
+}
+
+/// Opens folder `path` (a file opens its folder with it selected) in Aether Files when
+/// `apps.files_internal`, else in the preferred file manager.
+pub fn open_folder_or_files(path: &std::path::Path) {
+    let cfg = config();
+    let route = folder_route(cfg.apps.files_internal, path);
+    let manager = cfg.preferred_file_manager.clone();
+    let target = path.to_string_lossy().into_owned();
+    open_via(route, move || {
+        let reveal = !std::path::Path::new(&target).is_dir();
+        aether_files::open_in_file_manager(&manager, &target, reveal)
+    });
+}
+
+/// Opens the Recycle Bin in Aether Files when `apps.files_internal`, else `shell:RecycleBinFolder`.
+pub fn open_recycle_bin() {
+    open_via(recycle_bin_route(config().apps.files_internal), || shell_open("shell:RecycleBinFolder", None));
+}
+
+/// Opens image `path` in Aether Photos (the editor when `edit`) when `apps.files_internal`,
+/// else with its Windows handler.
+pub fn open_image_or_photos(path: &std::path::Path, edit: bool) {
+    let route = image_route(config().apps.files_internal, path, edit);
+    let target = path.to_string_lossy().into_owned();
+    open_via(route, move || sys::open_file(&target));
 }
 
 /// After a successful config flush: role windows re-load `ConfigStore` and tokens.
@@ -3057,6 +3171,45 @@ impl Toast {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_internal_off_keeps_every_open_external() {
+        use std::path::Path;
+        let dir = std::env::temp_dir();
+        assert_eq!(folder_route(false, &dir), OpenRoute::External);
+        assert_eq!(recycle_bin_route(false), OpenRoute::External);
+        assert_eq!(image_route(false, Path::new(r"C:\a.png"), false), OpenRoute::External);
+        assert_eq!(image_route(false, Path::new(r"C:\a.png"), true), OpenRoute::External);
+        assert_eq!(path_route(false, &dir), OpenRoute::External);
+        // The fresh-install default never routes anything to Aether Files / Photos.
+        assert!(!aether_types::Config::default().apps.files_internal);
+    }
+
+    #[test]
+    fn files_internal_on_routes_folders_bin_and_images() {
+        use aether_types::AppRole;
+        use std::ffi::OsString;
+        use std::path::Path;
+        let dir = std::env::temp_dir();
+        assert_eq!(folder_route(true, &dir), OpenRoute::Role(AppRole::Files, vec![dir.clone().into_os_string()]));
+        assert_eq!(folder_route(true, Path::new("")), OpenRoute::External);
+        assert_eq!(recycle_bin_route(true), OpenRoute::Role(AppRole::Files, vec![OsString::from("--recycle-bin")]));
+        let shot = Path::new(r"C:\My Shots\a & b.PNG");
+        assert_eq!(image_route(true, shot, false), OpenRoute::Role(AppRole::Photos, vec![shot.as_os_str().to_os_string()]));
+        assert_eq!(
+            image_route(true, shot, true),
+            OpenRoute::Role(AppRole::Photos, vec![shot.as_os_str().to_os_string(), OsString::from("--edit")])
+        );
+        // Videos and documents keep their Windows handler until Aether Video (M3).
+        for other in [r"C:\rec.mp4", r"C:\notes.txt", r"C:\noext"] {
+            assert_eq!(image_route(true, Path::new(other), false), OpenRoute::External, "{other}");
+        }
+        assert_eq!(path_route(true, &dir), folder_route(true, &dir));
+        assert_eq!(path_route(true, shot), image_route(true, shot, false));
+        for ext in PHOTOS_EXTENSIONS {
+            assert!(ext.starts_with('.') && is_photo_path(Path::new(&format!("x{}", ext.to_uppercase()))), "{ext}");
+        }
+    }
 
     #[test]
     fn debloat_is_always_a_dry_run() {

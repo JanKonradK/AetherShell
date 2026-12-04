@@ -179,6 +179,8 @@ pub enum SysAct {
     Bt(u16),
     Browse,
     Startup(u16),
+    /// About & defaults: register / unregister Aether Photos.
+    PhotosDefault,
     ConfirmYes,
     ConfirmNo,
 }
@@ -343,6 +345,7 @@ pub fn plan(st: &mut SettingsState, a: SysAct) -> Step {
         SysAct::Bt(i) => network::bt_job(sys, i).map_or(Step::Redraw, Step::Job),
         SysAct::Browse => Step::Browse,
         SysAct::Startup(i) => apps::startup_job(sys, i).map_or(Step::Redraw, Step::Job),
+        SysAct::PhotosDefault => about::photos_job(sys).map_or(Step::Redraw, Step::Job),
         SysAct::ConfirmNo => {
             sys.confirm = None;
             Step::Redraw
@@ -881,6 +884,7 @@ pub(crate) mod tests {
                 device_name: "DESK".into(),
             },
             policy: WinKeysPolicy { hkcu_no_win_keys: true, ..Default::default() },
+            photos: aether_system::assoc::AssocStatus::default(),
         };
         SysState {
             display: Some(Box::new(display::Data { displays, brightness })),

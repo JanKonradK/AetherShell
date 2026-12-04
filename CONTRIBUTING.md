@@ -22,6 +22,9 @@ Direct2D. Small, focused PRs with tests are the easiest to review.
 | `aether-schedule` | Shift schedule manager (manual entries and ICS feeds) |
 | `aether-connectivity` | VPN, Bluetooth / USB device state, LocalSend peer discovery |
 | `aether-files` | Everything IPC search, terminal / file-manager launchers, recents and favorites |
+| `aether-explorer` | Aether Files (`--files`): multi-tab native explorer, Everything / `walkdir` search, `IFileOperation` ops with undo, preview |
+| `aether-imaging` | UI-free imaging backend: WIC decode (via `CoCreateInstance`), EXIF, mip pyramid, non-destructive edits, metadata-free encoders |
+| `aether-photos` | Aether Photos (`--photos <path> [--edit]`): viewer and editor on top of `aether-imaging` |
 | `aether-wm` | Zero-injection DWM window styler, `Win+Alt` tiler and per-window actions |
 | `aether-oleio` | Shared OLE file drag-out (`DoDragDrop`) and drop target (`IDropTarget`) |
 | `aether-elevated` | Optional elevated RTSS helper (`aether-elevated.exe`); see [SECURITY.md](SECURITY.md) |
@@ -59,6 +62,12 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
   `UpdateLayeredWindow*`.
 - **Taskbar journal:** `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` keeps its name; schema
   changes are additive only (`tray_lock` and `frozen` in v6.0), so older builds can still restore it.
+- **App roles (v6.0-M2):** `--files` / `--photos` run as separate `aether-shell.exe` processes in a
+  memory-capped job (the `JobHandle` must live until exit), forward to a running host with
+  `WM_COPYDATA`, and take paths as separate OS arguments (`launch_role`, never a shell string).
+  AetherShell routes folders, the Recycle Bin and images to them only with `apps.files_internal`
+  and `Win+E` only with `apps.files_win_e` (both off by default; Full Shell turns them on).
+  Default-app registration (`aether_system::assoc`) is HKCU-only, opt-in and never writes `UserChoice`.
 
 UI changes must also follow [`.claude/skills/apple-craft/SKILL.md`](.claude/skills/apple-craft/SKILL.md)
 (elevation levels, radii, type scale, spacing, disclosure, motion).
@@ -83,7 +92,14 @@ $env:CARGO_TARGET_DIR = "$env:USERPROFILE\.cargo-targets\my-branch"
 
 Useful runtime flags: `aether-shell.exe --restore-windows` (alias `--restore-taskbar`: restore the
 taskbar and turn every OS replacement off), `--preset full-shell|companion`, `--probe-tray` (dump
-the tray's UIA elements), `--reset-appearance`.
+the tray's UIA elements), `--reset-appearance`, `--files [path] [--select <file>] [--recycle-bin]`,
+`--photos <image> [--edit]`.
+
+M2 performance and golden-export gates run in release:
+
+```powershell
+cargo test --release -p aether-explorer -p aether-imaging -p aether-photos --locked -- --nocapture
+```
 
 After installing a build (`scripts\Install-AetherShell.ps1`), `scripts\Verify-AetherShell-Live.ps1`
 checks integrity level, GPU DLLs, memory and handle budgets on the live process; add `-IdleCpu`
