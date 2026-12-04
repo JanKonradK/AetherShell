@@ -14,27 +14,28 @@ No Electron, no WebView2, no GPU driver DLLs loaded into the UI process, and < 1
 - **Native Control Center & Today Popovers**:
   - **Control Center** (`344` DIP bento popover): Wi-Fi / Ethernet, Bluetooth, VPN, LocalSend, Aether Quiet mode (plus read-only Windows Do Not Disturb status), Screen Lens trigger, Sound device switcher + volume + collapsible per-app mixer, Display brightness (WMI + DDC/CI, hidden when unsupported, disabled in games) + Night Light link, real SMTC Now Playing with 64×64 album art and transport controls, system telemetry footer, battery indicator on laptops, Settings, and Power menu.
   - **Today** (`344` DIP popover from the clock): date header, upcoming schedule events, Pomodoro timer, quick notes, and direct access to Windows Notification Center (also available via right-click on the clock).
-- **App Menu, Spotlight & Window picker** (`720×560` unified surface):
-  - **App Menu**: 6×3 Pinned apps grid (up to 18 pins, drag-to-reorder), Recent apps, A–Z All Apps list with sticky headers and packaged Microsoft Store / MSIX app discovery via `FOLDERID_AppsFolder`, clean user/Windows Settings/Aether Settings/Power footer with native Win32 power APIs and confirmation scrims.
+- **App Menu, Spotlight & Window picker** (`720×560` unified surface with luminous boot & typing aura):
+  - **App Menu**: 6×3 Pinned apps grid (up to 18 pins, drag-to-reorder), Recent apps, A–Z All Apps list with sticky headers, packaged Microsoft Store / MSIX app discovery via `FOLDERID_AppsFolder`, clean user/Windows Settings/Aether Settings/Power footer with native Win32 power APIs, confirmation scrims, and a **Windows Start…** escape hatch when Start is frozen.
   - **Spotlight**: instant search across apps, commands, files (Everything IPC), clipboard history (`Tab` / `Alt+Shift+V`), snippets, emoji, calculator, currency conversion, translation, and Windows `ms-settings:` deep links.
-  - **Window picker** (`Win+W` in Full Shell): every open window, most recently used first (the Dock's MRU), filtered as you type; `Enter` brings it forward. No `Tab` binding involved.
-- **Dock v5**: Supports **Bottom**, **Left**, and **Right** edges with fixed-capacity ULW canvas + baked 9-slice shadow, identity-keyed slot springs, in-canvas gliding label pill, dark-icon backing plates, running indicators + `HSHELL_FLASH` attention highlights, Apps trigger, Downloads and Screenshots stacks (Screenshots auto-hides when empty), native Recycle Bin tile, pointer-capture drag-to-reorder / drag-off-to-unpin, external `IDropTarget` drops (pin `.exe`/`.lnk`, open-with, recycle on Trash), multi-window picker + scroll cycling, subtle scale-only hover magnification (icons only, ≤ 1.15, no neighbour spread), `Win+1..9` for the n-th app (Full Shell), auto-hide edge reveal with fullscreen game concealment, and full keyboard navigation.
-- **Streamlined Hub & Settings**: 6-tab ULW Hub (**Media**, **Files**, **Gaming**, **OBS**, **Schedule**, **AI**, plus **Metrics** from Control Center) and Settings with **Quick setup** presets (**Full Shell**, **Companion**, **Gamer**), a live Full Shell health checklist, live mini Top Bar preview, Bar composer with **Minimal · Telemetry · Custom** layouts, and 8 themes (`Slate` default, `Obsidian`, `Catppuccin`, `Nord`, `TokyoNight`, `PureOled`, and more).
+  - **Window picker** (`Win+W` in Full Shell): every open window, most recently used first (the Dock's MRU), filtered as you type with per-window actions (**Topmost**, **Center**, **Opacity**, **Borderless** — experimental controls omitted for games); `Enter` brings it forward. No `Tab` binding involved.
+- **Dock**: Supports **Bottom**, **Left**, and **Right** edges with fixed-capacity ULW canvas + baked 9-slice shadow, merged pinned + active window tracking, identity-keyed slot springs, in-canvas gliding label pill, dark-icon backing plates, running indicators + `HSHELL_FLASH` attention highlights, prismatic squircle **luminous aura** on launching/active tiles (settling to `0 Hz` when idle), Apps trigger, Downloads and Screenshots stacks (Screenshots auto-hides when empty), native Recycle Bin tile, pointer-capture drag-to-reorder / drag-off-to-unpin, external `IDropTarget` drops (pin `.exe`/`.lnk`, open-with, recycle on Trash), multi-window picker + scroll cycling, subtle scale-only hover magnification (icons only, ≤ 1.15, no neighbour spread), `Win+1..9` for the n-th app (Full Shell), auto-hide edge reveal with fullscreen game concealment, and full keyboard navigation.
+- **Streamlined Hub & Expanded Native Settings**: 6-tab ULW Hub (**Media**, **Files**, **Gaming**, **OBS**, **Schedule**, **AI**, plus **Metrics** from Control Center) and two-group Settings (`Win+I` opt-in): **System** (**Display** with live mode/refresh switching & 15 s Keep/Revert guard, **Sound**, **Network & Bluetooth**, **Personalization** with `IDesktopWallpaper` picker & Window Styler controls, **Apps & startup**, **Power & storage**, **About & defaults**) alongside **AetherShell** pages (**Quick setup**, **Desktop**, **Top bar**, **Center**, **Appearance**, **Dock**, **Startup**, **Config**), unified search, live mini Top Bar preview, and 8 themes.
+- **Zero-Injection OS Window Styler & Tiler (`aether-wm`)**: Opt-in DWM focus border highlight, caption tint, dark titlebars, corner style (`Round`, `RoundSmall`, `Square`), `Win+Alt` window tiling chords with DPI-scaled gaps, and automatic pause while a fullscreen game has focus — all reversible on exit or `--restore-windows` with zero DLL injection.
 - **Screen Lens**: Region capture with OCR, color picker, pin-to-screen, and instant visual search running in-process inside `aether-shell.exe`.
 
 ## Companion (default) vs. Full Shell
 
 On a fresh install AetherShell is a **Companion**: **every OS-level replacement is OFF**.
 
-- `replace_win_key`, `replace_win_s`, `taskbar_mode`, `dock.enabled`, `hot_corners.enabled`, `win_n_button`, `clipboard_disk_cache` (and the v5.1 `shell_chords`, `replace_osd`, `hide_desktop_icons`) all default to disabled / untouched.
-- AetherShell runs strictly at **Medium integrity** (`TokenIsElevated = 0`) and never kills `explorer.exe`, injects into it, or modifies `Winlogon\Shell`.
+- `replace_win_key`, `replace_win_s`, `taskbar_mode`, `dock.enabled`, `hot_corners.enabled`, `win_n_button`, `clipboard_disk_cache`, `shell.*` (`hard_lock`, `freeze_*`), `wm.*`, and `apps.*` all default to disabled / untouched.
+- AetherShell runs strictly at **Medium integrity** (`TokenIsElevated = 0`) and never kills `explorer.exe`, terminates shell hosts, injects into processes, or modifies `Winlogon\Shell`.
 - The launcher footer shows a muted **Desktop: Companion ›** link that opens Quick setup.
 
-When you want AetherShell to be your desktop, open **Settings → Quick setup** and press **Hide Windows** on the **Full Shell** card (or run `aether-shell.exe --preset full-shell`). Full Shell hides the taskbar, Start, Search, desktop icons and Windows pop-ups, turns on the Dock, shell chords (`Win+A/N/V/W/X/D/1..9`, `Win+Shift+S`) and the unified OSD, and puts a bar on every monitor:
+When you want AetherShell to be your desktop, open **Settings → Quick setup** and press **Hide Windows** on the **Full Shell** card (or run `aether-shell.exe --preset full-shell`). Full Shell hides the taskbar, desktop icons and Windows pop-ups, locks Explorer's tray (`hard_lock`) and pauses Start / Search / Widgets hosts (`NtSuspendProcess` + working-set trim guarded by a 2 s hang watchdog), turns on the Dock, shell chords (`Win+A/N/V/W/X/D/1..9`, `Win+Shift+S`, `Win+I`), the Win-key mask (even on long holds or untagged remapper presses) and the unified OSD, and puts a bar on every monitor:
 
 1. Every exact change is listed before it applies.
-2. Your real taskbar state and icon visibility are journaled to `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` **before** anything changes; a watchdog restores them if AetherShell crashes. The file name is unchanged since v5.0 (new fields are additive), so v5.0 still restores it.
-3. A **10-second Keep / Revert countdown** rolls back automatically if unconfirmed or interrupted.
+2. Your real taskbar state, lock state, frozen hosts and icon visibility are journaled to `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` **before** anything changes; an out-of-process `--guard` watchdog (plus `WM_QUERYENDSESSION`) resumes frozen hosts, unlocks and restores them on exit, shutdown or crash. The file name is unchanged since v5.0 (new fields are additive), so older builds still restore it.
+3. A **30-second topmost floating Keep / Revert banner** (mirrored in Settings and as the first tray row) rolls back automatically if unconfirmed or interrupted; closing Settings alone never reverts a preset.
 4. **Restore Windows** is always one step away: the Companion card, the Top Bar and tray menus, the Start Menu recovery shortcut, and `aether-shell.exe --restore-windows` (alias `--restore-taskbar`). Going back to Companion also restores the bar monitor you had before (for example `secondary`).
 
 **`NoWinKeys` policy:** if `HKCU\…\Policies\Explorer\NoWinKeys = 1` is set, Windows ignores synthetic Win key presses. AetherShell only **reads** this policy (it never writes or deletes policy values): Settings → Dock & desktop shows a read-only notice with a *Copy path* button, and `Win+N` opens the notification center via `ms-actioncenter:` instead.
@@ -98,9 +99,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Uninstall-AetherShell.ps1
 | `Alt+Space` | Toggle Spotlight launcher (configurable) |
 | `Win` *(opt-in)* | Toggle App Menu (`replace_win_key`) |
 | `Win+S` *(opt-in)* | Open Spotlight search (`replace_win_s`) |
+| `Win+I` *(opt-in)* | Open native System Settings (`apps.settings_win_i`, enabled by Full Shell) |
 | `Alt+Shift+V` | Open launcher in clipboard history mode |
-| `Win+Alt+Left` / `Right` | Snap active window to left / right half |
-| `Win+Alt+Up` / `Down` | Maximize / center active window |
+| `Win+Alt+Left` / `Right` | Snap active window to left / right half (also via `wm.tiling_chords` with configurable DPI gaps) |
+| `Win+Alt+Up` / `Down` / `C` / `F` | Tile top / bottom half, center, or maximize active window (opt-in `wm.tiling_chords`; `Up`/`Down` fall back to maximize/center when off) |
 | `Ctrl+Alt+M` | Move active window to the next monitor |
 | `Ctrl+Alt+T` | Toggle always-on-top |
 | `Ctrl+Alt+S` | Toggle Media (Captures) hub |
@@ -129,9 +131,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Uninstall-AetherShell.ps1
 Settings are stored in `%APPDATA%\AetherShell\config.v3.toml` using atomic, comment-preserving writes (`toml_edit`):
 
 - Legacy `%APPDATA%\AetherShell\config.toml` is imported read-only and never overwritten.
-- Before the first v5 schema write, a one-shot backup is saved to `config.v3.toml.pre-v5`.
+- Before the first v5 / v6 schema write, a one-shot backup is saved (`config.v3.toml.pre-v5` or `config.v3.toml.pre-v6`).
 - If `config.v3.toml` cannot be parsed, AetherShell warns you, leaves the file untouched on disk, and runs on safe defaults.
-- **Downgrade note:** `monitor = "all"` is v5.1+. If you go back to v5.0 with it set, v5.0 cannot read that value, falls back to safe defaults and does **not** overwrite your config file; set `monitor` to `primary` (or reinstall v5.1) to use it again.
+- **Downgrade note:** schema 7 (`[shell]`, `[wm]`, `[apps]`) and `monitor = "all"` require newer builds. Older builds that fail to parse newer keys leave your config file untouched on disk and fall back to defaults.
 - Command line:
   - `aether-shell.exe --preset full-shell|companion` applies a Quick setup preset (forwarded to the running instance).
   - `aether-shell.exe --restore-windows` (alias `--restore-taskbar`) puts the taskbar, Start, Search and desktop icons back.
@@ -190,19 +192,22 @@ Windows Defender, Windows Update, Game Mode, and Xbox services are never touched
 | `aether-schedule` | Shift & event schedule manager (manual + ICS) |
 | `aether-connectivity` | WlanAPI Wi-Fi, WinRT Radios, VPN, Bluetooth/USB devices, and LocalSend peers |
 | `aether-files` | Everything IPC search, file-manager/terminal launchers, recents, and favorites |
+| `aether-wm` | Zero-injection DWM window styler, `Win+Alt` tiler, and per-window actions |
+| `aether-oleio` | Shared OLE file drag-out (`DoDragDrop`) and drop target (`IDropTarget`) |
 | `aether-elevated` | Optional elevated RTSS-only named-pipe helper (`aether-elevated.exe`) |
 
 ## Not yet
 
-Honest limits of v5.1, so nothing here surprises you:
+Honest limits of v6.0-M1, so nothing here surprises you:
 
+- **Native Files, Photos, Video apps**: Out-of-process `Aether Files`, `Aether Photos`, and `Aether Video` arrive in v6.0-M2 and v6.0-M3.
 - **Native notifications**: Windows notifications are not mirrored into Today. `UserNotificationListener` requires package identity (a signed sparse MSIX), which AetherShell does not ship yet; `Win+N` / clock right-click open the Windows notification center.
 - **Night Light**: only a link to Windows Settings. Its state lives in an undocumented CloudStore blob, and gamma-ramp "warmth" is not implemented.
 - **Bluetooth pairing of new devices**: connecting known devices works; pairing a new one opens Windows' *Add device*.
 - **Per-app audio output routing** (`IAudioPolicyConfig`) is not offered; per-app volume and mute are.
 - **Virtual desktops**: no desktop pill or switcher.
 - **Elevated windows (UIPI)**: while an administrator window is in front, Windows hides its keys from AetherShell's medium-integrity hook, so chords pause (the bar says so once). No `uiAccess` or elevated hook is used.
-- **No Explorer replacement or injection**: Explorer keeps running underneath; AetherShell hides its surfaces, never replaces or patches it.
+- **No Explorer replacement or injection**: Explorer keeps running underneath; AetherShell hides its surfaces and pauses opt-in companion hosts cleanly, never terminates them or injects into Explorer.
 - 802.1X enterprise Wi-Fi setup and native tray right-click menus without a brief tray peek are not available.
 
 ## Contributing & License
