@@ -21,7 +21,7 @@ use windows::Win32::Foundation::{
     GetLastError, E_INVALIDARG, E_POINTER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND, HANDLE, HMODULE,
 };
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MFSTARTUP_FULL,
+    IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, IMFSourceReader, MFSTARTUP_FULL,
     MFSTARTUP_LITE, MF_VERSION,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -40,6 +40,12 @@ type ReaderFromByteStreamFn = unsafe extern "system" fn(
     p_byte_stream: *mut c_void,
     p_attributes: *mut c_void,
     pp_source_reader: *mut *mut c_void,
+) -> HRESULT;
+type SinkWriterFromUrlFn = unsafe extern "system" fn(
+    url: PCWSTR,
+    p_byte_stream: *mut c_void,
+    p_attributes: *mut c_void,
+    pp_sink_writer: *mut *mut c_void,
 ) -> HRESULT;
 type AvSetFn = unsafe extern "system" fn(task_name: PCWSTR, task_index: *mut u32) -> HANDLE;
 type AvRevertFn = unsafe extern "system" fn(avrt_handle: HANDLE) -> BOOL;
@@ -60,6 +66,7 @@ struct MfPlat {
 struct MfReadWrite {
     from_url: ReaderFromUrlFn,
     from_byte_stream: ReaderFromByteStreamFn,
+    sink_from_url: SinkWriterFromUrlFn,
 }
 
 /// `avrt.dll` exports.
@@ -115,6 +122,7 @@ fn mfreadwrite() -> Result<MfReadWrite> {
             Ok(MfReadWrite {
                 from_url: sym(m, s!("MFCreateSourceReaderFromURL"))?,
                 from_byte_stream: sym(m, s!("MFCreateSourceReaderFromByteStream"))?,
+                sink_from_url: sym(m, s!("MFCreateSinkWriterFromURL"))?,
             })
         }
     });
@@ -271,6 +279,16 @@ pub fn create_source_reader_from_byte_stream(
     let mut raw = null_mut();
     // SAFETY: the stream and optional attributes outlive the call; owned out-pointer.
     unsafe { take((t.from_byte_stream)(stream.as_raw(), raw_or_null(attributes), &mut raw), raw) }
+}
+
+/// `MFCreateSinkWriterFromURL` for a local output path (the container follows the extension).
+/// Requires a live [`MfSession`]. Used by tests to synthesise real media files.
+pub fn create_sink_writer_from_url(url: &OsStr, attributes: Option<&IMFAttributes>) -> Result<IMFSinkWriter> {
+    let t = mfreadwrite()?;
+    let url = wide(url)?;
+    let mut raw = null_mut();
+    // SAFETY: NUL-terminated URL and optional attributes outlive the call; owned out-pointer.
+    unsafe { take((t.sink_from_url)(PCWSTR(url.as_ptr()), null_mut(), raw_or_null(attributes), &mut raw), raw) }
 }
 
 /// RAII MMCSS registration of the calling thread (`AvSetMmThreadCharacteristicsW`), reverted on
