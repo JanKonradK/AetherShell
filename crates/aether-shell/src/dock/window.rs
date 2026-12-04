@@ -2498,7 +2498,7 @@ mod tests {
         aura_launch(&mut still, TileKey::Trash, true);
         while step_auras(&mut still, 1.0 / 60.0) {}
         assert!(!still.contains_key(&TileKey::Trash));
-        assert_eq!(aether_ui::pacer::subscribers(), 0);
+        crate::control_center::pop::test_util::assert_zero_subscribers();
     }
 
     #[test]

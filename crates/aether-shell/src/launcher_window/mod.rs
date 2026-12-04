@@ -4785,7 +4785,6 @@ mod tests {
         }
         assert!(!l.aura_moving() && l.aura.frame().intensity == 0.0 && l.search_aura.frame().intensity == 0.0);
         crate::control_center::pop::test_util::assert_zero_subscribers();
-        assert_eq!(aether_ui::pacer::subscribers(), 0);
     }
 
     #[test]
