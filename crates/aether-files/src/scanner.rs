@@ -1,4 +1,8 @@
-//! Files hub scanner: recent downloads, Windows Recent items, and recently installed apps.
+//! Files hub scanner: recent downloads, Windows Recent items, and installed apps.
+//!
+//! Installed apps come from the three `Uninstall` hives Windows' own "Installed apps" page reads:
+//! HKLM 64-bit, HKLM `WOW6432Node` (32-bit) and HKCU. System components and patches
+//! (`SystemComponent = 1`, `ParentKeyName`) are hidden; duplicates across hives are merged.
 
 use std::collections::HashSet;
 use std::fs;
@@ -230,11 +234,88 @@ fn reg_dword(key: HKEY, subkey: &HSTRING, value: PCWSTR) -> Option<u32> {
     (rc == ERROR_SUCCESS).then_some(data)
 }
 
-fn scan_uninstall_root(root: HKEY, path: &str, view: REG_SAM_FLAGS, out: &mut Vec<(u32, InstalledAppEntry)>) {
+/// Which `Uninstall` hive an app was found in (precedence order for merging duplicates).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum UninstallSource {
+    /// `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` (64-bit view).
+    #[default]
+    Machine64,
+    /// `HKLM\SOFTWARE\WOW6432Node\…\Uninstall` (32-bit installers).
+    Machine32,
+    /// `HKCU\…\Uninstall` (per-user installs).
+    User,
+}
+
+/// One installed program from an `Uninstall` key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstalledApp {
+    /// Registry subkey name (often a product code); stable id for the row.
+    pub key: String,
+    pub source: UninstallSource,
+    pub name: String,
+    pub publisher: String,
+    pub version: String,
+    /// `EstimatedSize` (KB in the registry) in bytes.
+    pub size_bytes: Option<u64>,
+    /// Parsed `InstallDate` (`YYYYMMDD`).
+    pub install_date: Option<u32>,
+    pub install_location: String,
+    pub uninstall_string: String,
+    pub quiet_uninstall_string: String,
+}
+
+impl InstalledApp {
+    /// Whether Windows would offer an Uninstall button for this row.
+    pub fn can_uninstall(&self) -> bool {
+        !self.uninstall_string.is_empty() || !self.quiet_uninstall_string.is_empty()
+    }
+
+    fn dedup_key(&self) -> (String, String) {
+        (self.name.trim().to_lowercase(), self.version.trim().to_lowercase())
+    }
+
+    /// Fills empty fields from a duplicate row of lower precedence.
+    fn merge_from(&mut self, other: &Self) {
+        let fill = |a: &mut String, b: &String| {
+            if a.is_empty() {
+                a.clone_from(b);
+            }
+        };
+        fill(&mut self.publisher, &other.publisher);
+        fill(&mut self.install_location, &other.install_location);
+        fill(&mut self.uninstall_string, &other.uninstall_string);
+        fill(&mut self.quiet_uninstall_string, &other.quiet_uninstall_string);
+        self.size_bytes = self.size_bytes.or(other.size_bytes);
+        self.install_date = self.install_date.or(other.install_date);
+    }
+}
+
+/// Merges rows with the same name + version (case-insensitive), keeping the highest-precedence
+/// source and filling its gaps from the others; sorted by name.
+pub fn dedup_apps(mut apps: Vec<InstalledApp>) -> Vec<InstalledApp> {
+    apps.sort_by_key(|a| a.source);
+    let mut out: Vec<InstalledApp> = Vec::with_capacity(apps.len());
+    let mut index: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+    for a in apps {
+        match index.get(&a.dedup_key()) {
+            Some(&i) => out[i].merge_from(&a),
+            None => {
+                index.insert(a.dedup_key(), out.len());
+                out.push(a);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.version.cmp(&b.version)));
+    out
+}
+
+/// Every visible app under one `Uninstall` key (system components and patches skipped).
+fn read_uninstall_root(root: HKEY, path: &str, view: REG_SAM_FLAGS, source: UninstallSource) -> Vec<InstalledApp> {
+    let mut out = Vec::new();
     let mut key = HKEY::default();
     // SAFETY: key handle closed below.
     if unsafe { RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ | view, &mut key) } != ERROR_SUCCESS {
-        return;
+        return out;
     }
     let mut index = 0u32;
     loop {
@@ -252,30 +333,65 @@ fn scan_uninstall_root(root: HKEY, path: &str, view: REG_SAM_FLAGS, out: &mut Ve
             }
             continue;
         }
-        let sub = HSTRING::from_wide(&name[..(len as usize).min(name.len())]);
-        if reg_dword(key, &sub, windows::core::w!("SystemComponent")) == Some(1) {
+        let sub_name = &name[..(len as usize).min(name.len())];
+        let sub = HSTRING::from_wide(sub_name);
+        if reg_dword(key, &sub, windows::core::w!("SystemComponent")) == Some(1)
+            || reg_string(key, &sub, windows::core::w!("ParentKeyName")).is_some()
+        {
             continue;
         }
         let Some(display) = reg_string(key, &sub, windows::core::w!("DisplayName")) else {
             continue;
         };
-        let Some(date) = reg_string(key, &sub, windows::core::w!("InstallDate")).and_then(|d| parse_install_date(&d)) else {
-            continue;
-        };
-        out.push((
-            date,
-            InstalledAppEntry {
-                name: display,
-                version: reg_string(key, &sub, windows::core::w!("DisplayVersion")).unwrap_or_default(),
-                install_date: format_install_date(date),
-                install_location: reg_string(key, &sub, windows::core::w!("InstallLocation")).unwrap_or_default(),
-            },
-        ));
+        let s = |v: PCWSTR| reg_string(key, &sub, v).unwrap_or_default();
+        out.push(InstalledApp {
+            key: String::from_utf16_lossy(sub_name),
+            source,
+            name: display,
+            publisher: s(windows::core::w!("Publisher")),
+            version: s(windows::core::w!("DisplayVersion")),
+            size_bytes: reg_dword(key, &sub, windows::core::w!("EstimatedSize")).filter(|&kb| kb > 0).map(|kb| u64::from(kb) * 1024),
+            install_date: reg_string(key, &sub, windows::core::w!("InstallDate")).and_then(|d| parse_install_date(&d)),
+            install_location: s(windows::core::w!("InstallLocation")),
+            uninstall_string: s(windows::core::w!("UninstallString")),
+            quiet_uninstall_string: s(windows::core::w!("QuietUninstallString")),
+        });
     }
     // SAFETY: closing the key opened above.
     unsafe {
         let _ = RegCloseKey(key);
     }
+    out
+}
+
+/// Raw rows from HKLM 64-bit, HKLM WOW6432Node and HKCU (not deduplicated).
+fn read_all_uninstall() -> Vec<InstalledApp> {
+    let mut all = read_uninstall_root(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, KEY_WOW64_64KEY, UninstallSource::Machine64);
+    all.extend(read_uninstall_root(HKEY_LOCAL_MACHINE, UNINSTALL_KEY_WOW, KEY_WOW64_64KEY, UninstallSource::Machine32));
+    all.extend(read_uninstall_root(HKEY_CURRENT_USER, UNINSTALL_KEY, REG_SAM_FLAGS(0), UninstallSource::User));
+    all
+}
+
+/// Every installed app Windows would list (has an uninstall command), merged and sorted by name.
+pub fn scan_installed_apps() -> Vec<InstalledApp> {
+    dedup_apps(read_all_uninstall().into_iter().filter(InstalledApp::can_uninstall).collect())
+}
+
+fn recent_rows(apps: Vec<InstalledApp>) -> Vec<(u32, InstalledAppEntry)> {
+    apps.into_iter()
+        .filter_map(|a| {
+            let date = a.install_date?;
+            Some((
+                date,
+                InstalledAppEntry {
+                    name: a.name,
+                    version: a.version,
+                    install_date: format_install_date(date),
+                    install_location: a.install_location,
+                },
+            ))
+        })
+        .collect()
 }
 
 /// Sort by install date desc, dedupe by name+version, keep `limit`.
@@ -292,11 +408,7 @@ pub fn rank_installs(mut items: Vec<(u32, InstalledAppEntry)>, limit: usize) -> 
 
 /// Recently installed apps from HKLM (64/32-bit) and HKCU Uninstall keys.
 pub fn scan_recent_installs() -> Vec<InstalledAppEntry> {
-    let mut all = Vec::new();
-    scan_uninstall_root(HKEY_LOCAL_MACHINE, UNINSTALL_KEY, KEY_WOW64_64KEY, &mut all);
-    scan_uninstall_root(HKEY_LOCAL_MACHINE, UNINSTALL_KEY_WOW, KEY_WOW64_64KEY, &mut all);
-    scan_uninstall_root(HKEY_CURRENT_USER, UNINSTALL_KEY, REG_SAM_FLAGS(0), &mut all);
-    rank_installs(all, MAX_INSTALLS)
+    rank_installs(recent_rows(read_all_uninstall()), MAX_INSTALLS)
 }
 
 /// Build the full Files hub snapshot.
@@ -395,6 +507,83 @@ mod tests {
         assert_eq!(ranked[1].name, "Mid");
     }
 
+    fn app(name: &str, version: &str, source: UninstallSource) -> InstalledApp {
+        InstalledApp { name: name.into(), version: version.into(), source, ..Default::default() }
+    }
+
+    #[test]
+    fn installed_apps_merge_across_hives() {
+        let mut a64 = app("Tool", "1.0", UninstallSource::Machine64);
+        a64.uninstall_string = "u64".into();
+        let mut a32 = app("tool ", "1.0", UninstallSource::Machine32);
+        a32.uninstall_string = "u32".into();
+        a32.quiet_uninstall_string = "q32".into();
+        a32.size_bytes = Some(2048);
+        a32.publisher = "Pub".into();
+        let mut user = app("TOOL", "1.0", UninstallSource::User);
+        user.install_date = Some(20250101);
+        let other_ver = app("Tool", "2.0", UninstallSource::User);
+        let zed = app("Zed", "1", UninstallSource::Machine32);
+        let merged = dedup_apps(vec![zed, user, other_ver, a32, a64]);
+        assert_eq!(merged.len(), 3, "{merged:?}");
+        let t = &merged[0];
+        assert_eq!((t.source, t.uninstall_string.as_str()), (UninstallSource::Machine64, "u64"), "highest precedence wins");
+        assert_eq!(t.quiet_uninstall_string, "q32");
+        assert_eq!((t.size_bytes, t.install_date, t.publisher.as_str()), (Some(2048), Some(20250101), "Pub"));
+        assert_eq!(merged[1].version, "2.0");
+        assert_eq!(merged[2].name, "Zed");
+        assert!(t.can_uninstall() && !merged[2].can_uninstall());
+        let rows = recent_rows(merged);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.install_date, "2025-01-01");
+    }
+
+    #[test]
+    fn uninstall_key_reader_in_test_hive() {
+        use windows::Win32::System::Registry::{RegDeleteKeyW, RegDeleteTreeW, RegSetKeyValueW, REG_DWORD, REG_SZ};
+        let base = format!(r"Software\AetherShellTest\files-uninstall-{}", std::process::id());
+        let set_sz = |sub: &str, name: &str, v: &str| {
+            let w: Vec<u16> = v.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: data pointer/length describe `w`.
+            let rc = unsafe {
+                RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!(r"{base}\{sub}")), &HSTRING::from(name), REG_SZ.0, Some(w.as_ptr().cast()), (w.len() * 2) as u32)
+            };
+            assert_eq!(rc, ERROR_SUCCESS);
+        };
+        let set_dw = |sub: &str, name: &str, v: u32| {
+            // SAFETY: DWORD data.
+            let rc = unsafe {
+                RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!(r"{base}\{sub}")), &HSTRING::from(name), REG_DWORD.0, Some((&v as *const u32).cast()), 4)
+            };
+            assert_eq!(rc, ERROR_SUCCESS);
+        };
+        set_sz("{GOOD}", "DisplayName", "Good App");
+        set_sz("{GOOD}", "Publisher", "Good Co");
+        set_sz("{GOOD}", "DisplayVersion", "3.1");
+        set_dw("{GOOD}", "EstimatedSize", 1500);
+        set_sz("{GOOD}", "InstallDate", "20251128");
+        set_sz("{GOOD}", "UninstallString", r#""C:\Apps\good\uninst.exe""#);
+        set_sz("{GOOD}", "QuietUninstallString", r#""C:\Apps\good\uninst.exe" /S"#);
+        set_sz("{SYS}", "DisplayName", "Hidden Component");
+        set_dw("{SYS}", "SystemComponent", 1);
+        set_sz("{PATCH}", "DisplayName", "Update for Good App");
+        set_sz("{PATCH}", "ParentKeyName", "{GOOD}");
+        set_sz("{NONAME}", "UninstallString", "x");
+        let rows = read_uninstall_root(HKEY_CURRENT_USER, &base, REG_SAM_FLAGS(0), UninstallSource::User);
+        // SAFETY: deletes only the throw-away test subtree, then its now-empty key and parent.
+        unsafe {
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(base.as_str()));
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(base.as_str()));
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, windows::core::w!(r"Software\AetherShellTest"));
+        }
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let g = &rows[0];
+        assert_eq!((g.key.as_str(), g.name.as_str(), g.publisher.as_str(), g.version.as_str()), ("{GOOD}", "Good App", "Good Co", "3.1"));
+        assert_eq!((g.size_bytes, g.install_date), (Some(1500 * 1024), Some(20251128)));
+        assert_eq!(g.quiet_uninstall_string, r#""C:\Apps\good\uninst.exe" /S"#);
+        assert!(g.can_uninstall());
+    }
+
     #[test]
     #[ignore = "reads this machine's registry and shell folders; run with --ignored --nocapture"]
     fn live_scan() {
@@ -410,6 +599,9 @@ mod tests {
             s.available_terminals,
             s.available_file_managers
         );
+        let apps = scan_installed_apps();
+        println!("installed apps: {}", apps.len());
+        assert!(apps.iter().all(InstalledApp::can_uninstall));
         assert!(!s.available_terminals.is_empty());
     }
 

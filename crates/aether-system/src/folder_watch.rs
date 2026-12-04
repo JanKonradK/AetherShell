@@ -6,6 +6,10 @@
 //! succeeds (the writer closed it). Partial-download names are ignored; Downloads also fire on
 //! the final `FILE_ACTION_RENAMED_NEW_NAME`. Buffer overflow (`ERROR_NOTIFY_ENUM_DIR`) is reported
 //! through `on_overflow` so the consumer can do one full rescan.
+//!
+//! Two watch modes share the same thread and plumbing ([`WatchMode`]): `Capture(kind)` (the
+//! screenshot / download / recording pop-ups above, unchanged) and `Entries`, which reports every
+//! file *and* folder change immediately (no settle, no name filter) for Aether Files listings.
 
 use std::collections::HashMap;
 use std::io;
@@ -21,8 +25,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -37,6 +41,9 @@ const EMITTED_TTL: Duration = Duration::from_secs(60);
 const BUF_BYTES: usize = 64 * 1024;
 const FILTER: FILE_NOTIFY_CHANGE =
     FILE_NOTIFY_CHANGE(FILE_NOTIFY_CHANGE_FILE_NAME.0 | FILE_NOTIFY_CHANGE_SIZE.0 | FILE_NOTIFY_CHANGE_LAST_WRITE.0);
+/// `Entries` mode also sees folder names and attribute changes (hidden / read-only toggles).
+const ENTRIES_FILTER: FILE_NOTIFY_CHANGE =
+    FILE_NOTIFY_CHANGE(FILTER.0 | FILE_NOTIFY_CHANGE_DIR_NAME.0 | FILE_NOTIFY_CHANGE_ATTRIBUTES.0);
 
 const ACTION_ADDED: u32 = 1;
 const ACTION_REMOVED: u32 = 2;
@@ -63,6 +70,52 @@ pub struct CaptureEvent {
     pub kind: DropKind,
     pub path: PathBuf,
     pub at: SystemTime,
+}
+
+/// What one watched folder reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WatchMode {
+    /// Stable, fully written files relevant to a capture kind (pop-ups, media dirty flag).
+    Capture(DropKind),
+    /// Every directory entry change, files and folders, reported as soon as the kernel does.
+    Entries,
+}
+
+impl WatchMode {
+    const fn filter(self) -> FILE_NOTIFY_CHANGE {
+        match self {
+            Self::Capture(_) => FILTER,
+            Self::Entries => ENTRIES_FILTER,
+        }
+    }
+}
+
+/// How a directory entry changed (`Entries` mode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryChange {
+    Added,
+    Removed,
+    /// Contents, size, timestamps or attributes changed.
+    Modified,
+    /// Renamed to `path`; `from` is the old full path when it was in the same notification.
+    Renamed { from: Option<PathBuf> },
+}
+
+/// One directory entry change (`Entries` mode). The entry may be a file or a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryEvent {
+    /// The watched folder the change was reported under.
+    pub dir: PathBuf,
+    pub path: PathBuf,
+    pub change: EntryChange,
+    pub at: SystemTime,
+}
+
+/// Any event a [`FolderWatcher`] can report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchEvent {
+    Capture(CaptureEvent),
+    Entry(EntryEvent),
 }
 
 fn ext_lower(p: &Path) -> String {
@@ -114,7 +167,7 @@ fn manual_event() -> io::Result<Owned> {
 /// `overlapped` and `buf` until the read completes or is cancelled.
 struct Watch {
     dir: PathBuf,
-    kind: DropKind,
+    mode: WatchMode,
     subtree: bool,
     handle: Owned,
     event: Owned,
@@ -127,7 +180,7 @@ struct Watch {
 unsafe impl Send for Watch {}
 
 impl Watch {
-    fn open(dir: PathBuf, kind: DropKind, subtree: bool) -> io::Result<Box<Self>> {
+    fn open(dir: PathBuf, mode: WatchMode, subtree: bool) -> io::Result<Box<Self>> {
         let wide = HSTRING::from(dir.as_os_str());
         // SAFETY: directory handle for change notifications; closed by `Owned`.
         let handle = unsafe {
@@ -146,7 +199,7 @@ impl Watch {
         let event = manual_event()?;
         let mut w = Box::new(Self {
             dir,
-            kind,
+            mode,
             subtree,
             handle,
             event,
@@ -172,7 +225,7 @@ impl Watch {
                 self.buf.as_mut_ptr().cast(),
                 (self.buf.len() * 4) as u32,
                 self.subtree,
-                FILTER,
+                self.mode.filter(),
                 None,
                 Some(&mut self.overlapped),
                 None,
@@ -215,6 +268,43 @@ impl Drop for Watch {
             }
         }
     }
+}
+
+/// Turns one notification batch into entry changes: an `OLD_NAME` + `NEW_NAME` pair becomes one
+/// `Renamed { from }`, an unpaired old name becomes `Removed`, and repeated `MODIFIED` records for
+/// the same path collapse into one.
+fn entry_changes(dir: &Path, records: Vec<(u32, PathBuf)>) -> Vec<(PathBuf, EntryChange)> {
+    let mut out: Vec<(PathBuf, EntryChange)> = Vec::new();
+    let mut old: Option<PathBuf> = None;
+    for (action, rel) in records {
+        let path = dir.join(rel);
+        if action != ACTION_RENAMED_NEW {
+            if let Some(o) = old.take() {
+                out.push((o, EntryChange::Removed));
+            }
+        }
+        let change = match action {
+            ACTION_ADDED => EntryChange::Added,
+            ACTION_REMOVED => EntryChange::Removed,
+            ACTION_MODIFIED => {
+                if out.iter().any(|(p, c)| *p == path && *c == EntryChange::Modified) {
+                    continue;
+                }
+                EntryChange::Modified
+            }
+            ACTION_RENAMED_OLD => {
+                old = Some(path);
+                continue;
+            }
+            ACTION_RENAMED_NEW => EntryChange::Renamed { from: old.take() },
+            _ => continue,
+        };
+        out.push((path, change));
+    }
+    if let Some(o) = old {
+        out.push((o, EntryChange::Removed));
+    }
+    out
 }
 
 /// Parses a `FILE_NOTIFY_INFORMATION` chain.
@@ -345,14 +435,53 @@ impl FolderWatcher {
         on_event: impl Fn(CaptureEvent) + Send + 'static,
         on_overflow: impl Fn(DropKind) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with(
+            dirs.into_iter().map(|(d, k, s)| (d, WatchMode::Capture(k), s)).collect(),
+            move |e| {
+                if let WatchEvent::Capture(c) = e {
+                    on_event(c);
+                }
+            },
+            move |mode, _| {
+                if let WatchMode::Capture(k) = mode {
+                    on_overflow(k);
+                }
+            },
+        )
+    }
+
+    /// Watches `dirs` (`(folder, subtree)`) in [`WatchMode::Entries`]: every file and folder
+    /// change is reported at once. `on_overflow(dir)` asks the consumer to re-list `dir`.
+    pub fn start_entries(
+        dirs: Vec<(PathBuf, bool)>,
+        on_entry: impl Fn(EntryEvent) + Send + 'static,
+        on_overflow: impl Fn(&Path) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start_with(
+            dirs.into_iter().map(|(d, s)| (d, WatchMode::Entries, s)).collect(),
+            move |e| {
+                if let WatchEvent::Entry(x) = e {
+                    on_entry(x);
+                }
+            },
+            move |_, dir| on_overflow(dir),
+        )
+    }
+
+    /// General form: each folder has its own [`WatchMode`]; one thread serves them all.
+    pub fn start_with(
+        dirs: Vec<(PathBuf, WatchMode, bool)>,
+        on_event: impl Fn(WatchEvent) + Send + 'static,
+        on_overflow: impl Fn(WatchMode, &Path) + Send + 'static,
+    ) -> io::Result<Self> {
         let requested = dirs.len();
         let mut last_err = None;
         let mut watches = Vec::new();
-        for (dir, kind, subtree) in dirs {
+        for (dir, mode, subtree) in dirs {
             if watches.len() >= 63 {
                 break;
             }
-            match Watch::open(dir, kind, subtree) {
+            match Watch::open(dir, mode, subtree) {
                 Ok(w) => watches.push(w),
                 Err(e) => last_err = Some(e),
             }
@@ -396,8 +525,8 @@ impl Drop for FolderWatcher {
 fn run(
     mut watches: Vec<Box<Watch>>,
     stop: HANDLE,
-    on_event: impl Fn(CaptureEvent),
-    on_overflow: impl Fn(DropKind),
+    on_event: impl Fn(WatchEvent),
+    on_overflow: impl Fn(WatchMode, &Path),
 ) {
     let mut gate = Gate::default();
     loop {
@@ -420,23 +549,29 @@ fn run(
                 break; // WAIT_FAILED / abandoned: never spin.
             };
             let watch = &mut watches[wi];
-            match watch.complete() {
-                Ok(Some(bytes)) => {
+            match (watch.complete(), watch.mode) {
+                (Ok(Some(bytes)), WatchMode::Capture(kind)) => {
                     for (action, rel) in watch.records(bytes) {
-                        gate.note(watch.kind, action, watch.dir.join(rel), now);
+                        gate.note(kind, action, watch.dir.join(rel), now);
                     }
                 }
-                Ok(None) => on_overflow(watch.kind),
+                (Ok(Some(bytes)), WatchMode::Entries) => {
+                    let at = SystemTime::now();
+                    for (path, change) in entry_changes(&watch.dir, watch.records(bytes)) {
+                        on_event(WatchEvent::Entry(EntryEvent { dir: watch.dir.clone(), path, change, at }));
+                    }
+                }
+                (Ok(None), mode) => on_overflow(mode, &watch.dir),
                 // Aborted / transient read error: simply re-arm below.
-                Err(_) => {}
+                (Err(_), _) => {}
             }
             if watch.arm().is_err() {
                 // Folder deleted or unmounted: stop waiting on it and ask for a resync.
-                on_overflow(watch.kind);
+                on_overflow(watch.mode, &watch.dir);
             }
         }
         for (kind, path) in gate.check(Instant::now(), probe) {
-            on_event(CaptureEvent { kind, path, at: SystemTime::now() });
+            on_event(WatchEvent::Capture(CaptureEvent { kind, path, at: SystemTime::now() }));
         }
         if watches.iter().all(|w| !w.armed) && gate.next_due().is_none() && !watches.is_empty() {
             // Every folder vanished: just wait for stop.
@@ -569,6 +704,64 @@ mod tests {
         g.note(DropKind::Recording, ACTION_ADDED, PathBuf::from(r"C:\x\gone.mp4"), t5);
         assert!(g.check(t5 + SETTLE, |_| None).is_empty());
         assert!(g.pending.is_empty());
+    }
+
+    #[test]
+    fn entry_changes_pair_renames_and_collapse_modifies() {
+        let d = Path::new(r"C:\w");
+        let recs = vec![
+            (ACTION_ADDED, PathBuf::from("a.txt")),
+            (ACTION_MODIFIED, PathBuf::from("a.txt")),
+            (ACTION_MODIFIED, PathBuf::from("a.txt")),
+            (ACTION_RENAMED_OLD, PathBuf::from("a.txt")),
+            (ACTION_RENAMED_NEW, PathBuf::from("b.txt")),
+            (ACTION_RENAMED_NEW, PathBuf::from("c.txt")),
+            (ACTION_RENAMED_OLD, PathBuf::from("gone")),
+            (ACTION_REMOVED, PathBuf::from(r"sub\x.tmp")),
+            (99, PathBuf::from("ignored")),
+            (ACTION_RENAMED_OLD, PathBuf::from("moved_out")),
+        ];
+        let got = entry_changes(d, recs);
+        assert_eq!(
+            got,
+            [
+                (d.join("a.txt"), EntryChange::Added),
+                (d.join("a.txt"), EntryChange::Modified),
+                (d.join("b.txt"), EntryChange::Renamed { from: Some(d.join("a.txt")) }),
+                (d.join("c.txt"), EntryChange::Renamed { from: None }),
+                (d.join("gone"), EntryChange::Removed),
+                (d.join(r"sub\x.tmp"), EntryChange::Removed),
+                (d.join("moved_out"), EntryChange::Removed),
+            ]
+        );
+        assert_eq!(WatchMode::Capture(DropKind::Download).filter(), FILTER);
+        assert_ne!(WatchMode::Entries.filter(), FILTER);
+    }
+
+    #[test]
+    fn entries_mode_reports_files_and_folders() {
+        let d = temp("entries");
+        let (tx, rx) = mpsc::channel();
+        let w = FolderWatcher::start_entries(vec![(d.clone(), false)], move |e| drop(tx.send(e)), |_| {}).unwrap();
+        std::fs::write(d.join("a.tmp"), b"x").unwrap();
+        std::fs::create_dir(d.join("folder")).unwrap();
+        std::fs::rename(d.join("a.tmp"), d.join("b.txt")).unwrap();
+        std::fs::remove_file(d.join("b.txt")).unwrap();
+        let end = Instant::now() + Duration::from_millis(1500);
+        let mut got = Vec::new();
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(e) => got.push(e),
+                Err(_) => break,
+            }
+        }
+        drop(w);
+        let _ = std::fs::remove_dir_all(&d);
+        let has = |p: &str, c: EntryChange| got.iter().any(|e| e.path == d.join(p) && e.change == c && e.dir == d);
+        assert!(has("a.tmp", EntryChange::Added), "{got:?}");
+        assert!(has("folder", EntryChange::Added), "{got:?}");
+        assert!(has("b.txt", EntryChange::Renamed { from: Some(d.join("a.tmp")) }), "{got:?}");
+        assert!(has("b.txt", EntryChange::Removed), "{got:?}");
     }
 
     #[test]

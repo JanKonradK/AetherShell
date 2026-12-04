@@ -20,6 +20,7 @@ pub mod policy;
 pub mod power;
 pub mod productivity;
 pub mod recycle;
+mod reg;
 pub mod rtss_shm;
 pub mod screenshots;
 pub mod shell_hook;
@@ -35,7 +36,7 @@ pub use audio::{
     media_prev, set_volume, toggle_mute,
 };
 pub use census::{Census, ProcLite};
-pub use folder_watch::{CaptureEvent, DropKind, FolderWatcher};
+pub use folder_watch::{CaptureEvent, DropKind, EntryChange, EntryEvent, FolderWatcher, WatchEvent, WatchMode};
 pub use gaming::{
     detect_game_status, detect_game_status_with_census, invalidate_power_plan_cache, launch_rtss, launch_rtss_at,
     power_plan_name, rtss_exe_path, set_power_plan_balanced, set_power_plan_high_perf, toggle_game_mode,
