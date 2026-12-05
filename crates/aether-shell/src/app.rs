@@ -562,14 +562,16 @@ pub fn move_window(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-/// Creates a hidden borderless popup window.
+/// Creates a hidden borderless popup window. No `CS_DROPSHADOW`: our rounded layered surfaces
+/// draw their own soft shadow (`aether_ui::shadow::ShadowHost`); the legacy rectangular
+/// `SysShadow` would freeze below them while `SurfaceReveal` slides or the window is dragged.
 pub fn create_window(class: PCWSTR, title: PCWSTR, ex: WINDOW_EX_STYLE, proc: WNDPROC) -> windows::core::Result<HWND> {
     // SAFETY: class data outlives the call (static strings).
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_DROPSHADOW | CS_DBLCLKS,
+            style: CS_DBLCLKS,
             lpfnWndProc: proc,
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),

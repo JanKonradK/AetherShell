@@ -1,15 +1,17 @@
 //! Apps page, Pinned view (`LauncherMode::Apps`): a 6 × 3 squircle grid of up to 18 pins from
 //! `[app_menu] pinned`, then a 2 × 2 Recent grid from launch history.
 //!
-//! - Pins reorder by drag (live reflow preview) or `Ctrl+Shift+←/→`; the order is written back
+//! - Pins reorder by Shift+drag (live reflow preview) or `Ctrl+Shift+←/→`; the order is written back
 //!   to `[app_menu] pinned` ([`reordered_refs`]).
 //! - Arrow keys walk pins then recents as one index space ([`step_grid`]).
 
-use aether_launcher::AppsCatalog;
+use std::path::Path;
+
+use aether_launcher::{AppsCatalog, CatalogApp};
 use aether_ui::motion::{preset, Motion, PressFeedback};
 use aether_types::{AppRef, Config, LauncherAction};
 
-use super::{action_glyph, hover_fill, icon_slot, IdleKey, LaunchHit, LauncherView, Rect, M, WIDTH};
+use super::{action_glyph, hover_fill, icon_slot, IconMap, IdleKey, LaunchHit, LauncherView, Rect, M, WIDTH};
 use crate::scene::{Align, Canvas, Font};
 use crate::start_deck::{self, icon_path};
 
@@ -98,20 +100,72 @@ pub struct RecentTile {
     pub when: String,
 }
 
-/// Pins in display order, named after the installed app when the catalog knows it.
+/// Case-insensitive file name and stem of `path` (`None` for 0–1 char generic leaves).
+fn leaf_names(path: &str) -> Option<(String, String)> {
+    let p = Path::new(path.trim());
+    let name = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let stem = p.file_stem().map_or_else(|| name.clone(), |s| s.to_string_lossy().to_ascii_lowercase());
+    (stem.chars().count() >= 2).then_some((name, stem))
+}
+
+/// Installed app a pin key stands for: the exact target, else the same exe / shortcut name
+/// (`obs64.exe`, `localsend_app.exe`, `FPilot`), else the same display name (`Terminal` is also
+/// `Windows Terminal`).
+pub fn catalog_match<'a>(catalog: &'a AppsCatalog, key: &str, title: &str) -> Option<&'a CatalogApp> {
+    if let Some(app) = catalog.find(key) {
+        return Some(app);
+    }
+    if let Some((name, stem)) = leaf_names(key) {
+        let hit = catalog.apps.iter().find(|a| {
+            leaf_names(&a.target).is_some_and(|(n, s)| n == name || s == stem || s == name || n == stem)
+        });
+        if hit.is_some() {
+            return hit;
+        }
+    }
+    let title = title.trim();
+    if title.chars().count() < 2 {
+        return None;
+    }
+    let alias = (title.eq_ignore_ascii_case("Terminal")).then_some("Windows Terminal");
+    catalog
+        .apps
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(title))
+        .or_else(|| alias.and_then(|t| catalog.apps.iter().find(|a| a.name.eq_ignore_ascii_case(t))))
+}
+
+/// Pins in display order. An exact catalog entry names the pin; any matching entry lends its real
+/// shell icon to pins whose action has none of its own (Terminal, OBS Studio, LocalSend, ...).
 pub fn pins(cfg: &Config, catalog: Option<&AppsCatalog>) -> Vec<PinTile> {
     let mut out: Vec<PinTile> = Vec::new();
     for key in start_deck::pin_keys(cfg).into_iter().take(MAX_PINS) {
         let (mut title, action) = start_deck::resolve_pin(&key, cfg);
+        if out.iter().any(|p| p.action == action) {
+            continue;
+        }
+        let matched = catalog.and_then(|c| catalog_match(c, &key, &title));
         if let Some(app) = catalog.and_then(|c| c.find(&key)) {
             title = app.name.clone();
         }
-        if !out.iter().any(|p| p.action == action) {
-            let icon = icon_path(&action).map(str::to_string);
-            out.push(PinTile { title, action, icon });
-        }
+        let icon = icon_path(&action)
+            .map(str::to_string)
+            .or_else(|| matched.and_then(|app| icon_path(&super::all_apps::action_of(app)).map(str::to_string)));
+        out.push(PinTile { title, action, icon });
     }
     out
+}
+
+/// Icon of an app tile: the shell bitmap when loaded, else its glyph on a quiet squircle well, so a
+/// missing or still-loading icon never looks bare.
+pub(super) fn draw_app_icon(c: &mut Canvas<LaunchHit>, r: Rect, icons: &IconMap, path: Option<&str>, glyph: &str) {
+    if path.is_some_and(|p| icons.contains_key(p)) {
+        icon_slot(c, r, icons, path, glyph);
+        return;
+    }
+    let well = c.pal.pill_bg;
+    c.fill(r, (r.w * 0.28).min(0.4 * r.w.min(r.h)), well);
+    icon_slot(c, r, icons, None, glyph);
 }
 
 /// Recently launched apps that are not pinned, newest first (hidden when `show_recent` is off).
@@ -270,7 +324,7 @@ pub(super) fn draw(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) {
         let icon_r = Rect::new((r.x + (r.w - PIN_ICON) * 0.5).round(), r.y + 8.0, PIN_ICON, PIN_ICON);
         // Hover lifts the icon 2 DIP; a press sinks it. The title only follows the lift.
         c.with_transform(icon_r, scale, (0.0, -lift), |c| {
-            icon_slot(c, icon_r, v.icons, tile.icon.as_deref(), action_glyph(&tile.action));
+            draw_app_icon(c, icon_r, v.icons, tile.icon.as_deref(), action_glyph(&tile.action));
         });
         c.text(Rect::new(r.x + 4.0, r.y + 52.0 - lift, r.w - 8.0, 20.0), &*tile.title, Font::Small, pal.text, Align::Center);
         c.hit(r, LaunchHit::Pin(idx));
@@ -340,6 +394,43 @@ mod tests {
         assert!(recents(&cfg_with(&[calc]), Some(&catalog), 100).is_empty());
         let r = recents(&cfg_with(&[]), Some(&catalog), 65);
         assert_eq!((r[0].title.as_str(), r[0].when.as_str()), ("Calculator", "1 min ago"));
+    }
+
+    #[test]
+    fn alias_and_exe_pins_borrow_real_catalog_icons() {
+        let terminal = r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+        let obs = r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\OBS Studio\OBS Studio (64bit).lnk";
+        let localsend = r"C:\Program Files\LocalSend\localsend_app.exe";
+        let fpilot = r"C:\Users\Public\Desktop\FPilot.lnk";
+        let app = |name: &str, target: &str| aether_launcher::CatalogApp {
+            name: name.into(),
+            target: target.into(),
+            packaged: target.starts_with("shell:"),
+            last_used: None,
+        };
+        let catalog = AppsCatalog {
+            apps: vec![
+                app("FPilot", fpilot),
+                app("LocalSend", localsend),
+                app("OBS Studio", obs),
+                app("Windows Terminal", terminal),
+                app("X", r"C:\x.lnk"),
+            ],
+            generation: 1,
+        };
+        let p = pins(&cfg_with(&["wt.exe", "obs64.exe", "localsend_app.exe", "FPilot", "nothing.exe"]), Some(&catalog));
+        let icons: Vec<Option<&str>> = p.iter().map(|t| t.icon.as_deref()).collect();
+        assert_eq!(icons, [Some(terminal), Some(obs), Some(localsend), Some(fpilot), None]);
+        // Built-in names stay; only exact targets rename a pin.
+        assert_eq!(p[0].title, "Terminal");
+        assert_eq!(p[1].title, "OBS Studio");
+        // Matching rules: exact target, exe/shortcut leaf, then display name.
+        assert_eq!(catalog_match(&catalog, &localsend.to_uppercase(), "").map(|a| a.name.as_str()), Some("LocalSend"));
+        assert_eq!(catalog_match(&catalog, r"D:\Portable\LOCALSEND_APP.EXE", "").map(|a| a.name.as_str()), Some("LocalSend"));
+        assert_eq!(catalog_match(&catalog, "fpilot.exe", "").map(|a| a.name.as_str()), Some("FPilot"));
+        assert_eq!(catalog_match(&catalog, "wt.exe", "terminal").map(|a| a.name.as_str()), Some("Windows Terminal"));
+        assert!(catalog_match(&catalog, "x", "").is_none(), "one-letter leaves never match");
+        assert!(catalog_match(&catalog, "nothing.exe", "Nothing").is_none());
     }
 
     #[test]

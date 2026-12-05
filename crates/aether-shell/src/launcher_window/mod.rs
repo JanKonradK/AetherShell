@@ -97,7 +97,7 @@ const ANSWER_LINES: usize = 3;
 /// Divider between list and detail pane, and the pane's content box.
 const DIVIDER_X: f32 = 416.0;
 const DETAIL: Rect = Rect::new(424.0, 72.0, 280.0, BODY_BOTTOM - 72.0);
-/// `Pinned` · `All apps` segmented control.
+/// `All apps` · `Pinned` segmented control.
 const SEGMENTS: Rect = Rect::new(248.0, 68.0, 224.0, 32.0);
 /// Reveal travel in DIPs (translate only).
 const RISE_DIP: f32 = 10.0;
@@ -158,16 +158,16 @@ pub enum LaunchHit {
     FooterDesktop,
 }
 
-/// Tabs of the Apps mode.
+/// Tabs of the Apps mode; the App Drawer grid of every app opens first.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AppsTab {
     #[default]
-    Pinned,
     AllApps,
+    Pinned,
 }
 
 impl AppsTab {
-    pub const ALL: [AppsTab; 2] = [AppsTab::Pinned, AppsTab::AllApps];
+    pub const ALL: [AppsTab; 2] = [AppsTab::AllApps, AppsTab::Pinned];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -295,8 +295,12 @@ pub struct Launcher {
     pin_press: Option<(usize, (f32, f32))>,
     /// Pin being dragged and the slot it would land in.
     pin_drag: Option<(usize, usize)>,
-    /// Press on empty space; moves the window once past the drag threshold.
+    /// Press anywhere but typed text or a Shift-pressed pin; moves the window once past the drag
+    /// threshold.
     move_drag: Option<MoveDrag>,
+    /// What that press would click (hit, DIP point, double click): dispatched on release unless
+    /// the press became a window move.
+    pending_click: Option<(LaunchHit, (f32, f32), bool)>,
     /// Remembered position, loaded when shown.
     saved_pos: Option<SavedPos>,
     pub caret_on: bool,
@@ -818,8 +822,8 @@ fn content_pill(v: &LauncherView<'_>) -> Option<Rect> {
         View::Pinned => (v.grid_sel < v.pins.len() + v.recents.len()).then(|| apps::grid_rect(v.grid_sel, v.pins.len())),
         View::AllApps => {
             let list = all_apps::list_rect();
-            let top = v.az_layout.row_top(v.az_sel)?;
-            Some(Rect::new(list.x, list.y + top, list.w, ROW_H))
+            let cell = v.az_layout.cell_rect(v.az_sel)?;
+            Some(Rect::new(cell.x, list.y + cell.y, cell.w, cell.h))
         }
         View::Results => {
             let base = base_of(v.answer);
@@ -1934,11 +1938,12 @@ fn show_mode(mode: LauncherMode, prefix: &str) {
         l.rest = (rx, ry);
         l.saved_pos = saved;
         l.move_drag = None;
+        l.pending_click = None;
         l.pin_press = None;
         l.pin_drag = None;
         l.set_animate(animate);
         l.mode = mode;
-        l.tab = AppsTab::Pinned;
+        l.tab = AppsTab::AllApps;
         l.visible = true;
         l.mouse = None;
         l.clip_mode = prefix == CLIP_PREFIX;
@@ -1991,7 +1996,7 @@ fn switch_mode(mode: LauncherMode) {
             l.menu.dismiss();
         }
         l.mode = mode;
-        l.tab = AppsTab::Pinned;
+        l.tab = AppsTab::AllApps;
         l.fade_old = std::mem::take(&mut l.last_body);
         l.fade.start();
         l.input.set("");
@@ -2000,6 +2005,7 @@ fn switch_mode(mode: LauncherMode) {
         l.idle_selected = 0;
         l.grid_sel = 0;
         l.az_sel = 0;
+        l.pending_click = None;
         l.pin_press = None;
         l.pin_drag = None;
         l.scroll_x = 0.0;
@@ -2036,6 +2042,7 @@ pub fn hide() {
         l.caret_on = false;
         l.dragging_text = false;
         l.move_drag = None;
+        l.pending_click = None;
         l.pin_press = None;
         l.pin_drag = None;
         l.confirm = None;
@@ -2285,8 +2292,9 @@ fn current_menu(cfg: &Config) -> Option<(MenuModel, Rect)> {
             View::Pinned => apps::grid_rect(l.grid_sel, apps::pins(cfg, l.catalog.as_ref()).len()),
             View::AllApps => {
                 let list = all_apps::list_rect();
-                let top = l.az_layout.row_top(l.az_sel).unwrap_or(0.0);
-                Rect::new(list.x, (list.y + top - l.scroll.offset()).clamp(list.y, list.bottom() - ROW_H), list.w, ROW_H)
+                let cell = l.az_layout.cell_rect(l.az_sel).unwrap_or(Rect::new(list.x, 0.0, list.w, all_apps::CELL_H));
+                let y = (list.y + cell.y - l.scroll.offset()).clamp(list.y, list.bottom() - cell.h);
+                Rect::new(cell.x, y, cell.w, cell.h)
             }
             View::Results => {
                 if let Some(answer) = l.answer.as_ref().filter(|_| l.selected == 0) {
@@ -2342,7 +2350,8 @@ fn place_cached(l: &mut Launcher, hwnd: HWND, tokens: &DesignTokens) {
     let (left, top) = (l.rest.0, l.rest.1 + appbar::scale_px(l.reveal.offset(RISE_DIP), dpi));
     let alpha = l.reveal.alpha();
     let _ = l.layered.transform(hwnd, Some((left, top)), alpha);
-    l.shadow.sync_behind(
+    l.shadow.sync_behind_owner(
+        hwnd,
         RECT { left, top, right: left + w, bottom: top + h },
         shadow_radius(tokens, dpi),
         tokens.shadow_strength,
@@ -2366,17 +2375,30 @@ fn cursor_pos() -> POINT {
     pt
 }
 
+/// Feeds `cursor` to an armed window move. Once past the threshold the press is a move: its
+/// deferred click and tile press are dropped and `rest` follows the window.
+fn move_step(l: &mut Launcher, cursor: POINT, clamp: impl FnOnce(RECT) -> RECT) -> Option<MoveStep> {
+    let step = l.move_drag.as_mut()?.update_with(cursor, clamp);
+    if let MoveStep::Moved(r) = step {
+        l.pending_click = None;
+        l.tile_fx.press.release_all();
+        l.rest = (r.left, r.top);
+    }
+    Some(step)
+}
+
 /// Follows the pointer while a window move is armed; `true` when the gesture is a move.
 fn drag_window(hwnd: HWND) -> bool {
     let tokens = app::tokens();
     let cursor = cursor_pos();
     let moved = with_app(|a| {
         let l = &mut a.launcher;
-        let drag = l.move_drag.as_mut()?;
-        match drag.update_with(cursor, window_move::clamp) {
+        match move_step(l, cursor, window_move::clamp)? {
             MoveStep::Pending => Some(false),
-            MoveStep::Moved(r) => {
-                l.rest = (r.left, r.top);
+            MoveStep::Moved(_) => {
+                if l.tile_fx.is_moving() {
+                    kick(l, hwnd);
+                }
                 place_cached(l, hwnd, &tokens);
                 Some(true)
             }
@@ -2620,17 +2642,26 @@ fn wanted_icons(
         View::AllApps => {
             let Some(catalog) = &l.catalog else { return Vec::new() };
             let list = all_apps::list_rect();
-            let (from, to) = (l.scroll.offset() - ROW_H, l.scroll.offset() + list.h);
+            // One tile row of slack each way, so icons are ready before a row scrolls in.
+            let (from, to) = (l.scroll.offset() - all_apps::CELL_H, l.scroll.offset() + list.h + all_apps::CELL_H);
             let mut out = Vec::new();
             for s in &l.az_layout.sections {
                 for i in s.first..s.first + s.count {
-                    let top = s.y + all_apps::HEADER_H + (i - s.first) as f32 * ROW_H;
-                    if top < from || top > to {
+                    let Some(cell) = l.az_layout.cell_rect(i) else { continue };
+                    if cell.bottom() < from || cell.y > to {
                         continue;
                     }
                     if let Some(path) = catalog.apps.get(i).and_then(|a| icon_path(&all_apps::action_of(a)).map(str::to_string)) {
-                        out.push((path, ROW_ICON));
+                        out.push((path, all_apps::GRID_ICON));
                     }
+                }
+            }
+            // Selection first, like the other views.
+            let sel = catalog.apps.get(l.az_sel).and_then(|a| icon_path(&all_apps::action_of(a)).map(str::to_string));
+            if let Some(sel) = sel {
+                if let Some(pos) = out.iter().position(|(p, _)| *p == sel) {
+                    let first = out.remove(pos);
+                    out.insert(0, first);
                 }
             }
             out
@@ -2931,7 +2962,8 @@ pub fn paint() {
                 l.last_present = None;
             }
         }
-        l.shadow.sync_behind(
+        l.shadow.sync_behind_owner(
+            hwnd,
             RECT { left: rx, top, right: rx + phys_w, bottom: top + phys_h },
             shadow_radius(&tokens, dpi),
             tokens.shadow_strength,
@@ -3122,8 +3154,12 @@ fn step_rows(delta: isize) {
         let l = &mut a.launcher;
         match l.view() {
             View::AllApps => {
+                // Grid rows, crossing letter sections like the arrows do.
                 let len = l.catalog.as_ref().map_or(0, |c| c.apps.len());
-                l.az_sel = (l.az_sel as isize + delta).clamp(0, len.saturating_sub(1) as isize) as usize;
+                let key = if delta < 0 { IdleKey::Up } else { IdleKey::Down };
+                for _ in 0..delta.unsigned_abs() {
+                    l.az_sel = l.az_layout.step_grid(l.az_sel, len, key);
+                }
             }
             View::Results => step_selection(delta, l.items.len(), &mut l.selected),
             _ => return,
@@ -3134,7 +3170,7 @@ fn step_rows(delta: isize) {
     paint();
 }
 
-/// Arrow keys in the Deck and Pinned views; `false` when another view handles them.
+/// Arrow keys in the Deck, Pinned and All apps grids; `false` when another view handles them.
 fn step_grid(key: IdleKey) -> bool {
     let cfg = app::config();
     let hwnd = app::windows().launcher;
@@ -3145,6 +3181,11 @@ fn step_grid(key: IdleKey) -> bool {
             View::Pinned => {
                 let (pins, recents) = l.grid(&cfg);
                 l.grid_sel = apps::step_grid(l.grid_sel, pins.len(), recents.len(), key);
+            }
+            View::AllApps => {
+                let len = l.catalog.as_ref().map_or(0, |c| c.apps.len());
+                l.az_sel = l.az_layout.step_grid(l.az_sel, len, key);
+                l.follow = true;
             }
             _ => return false,
         }
@@ -3163,6 +3204,7 @@ fn set_tab(tab: AppsTab) {
         let l = &mut a.launcher;
         l.tab = tab;
         l.grid_sel = 0;
+        l.pending_click = None;
         l.pin_press = None;
         l.pin_drag = None;
     });
@@ -3272,7 +3314,7 @@ fn ctrl_key(vk: u16, shift: bool) -> bool {
             }
         }
         x if (x == VK_1.0 || x == VK_2.0) && matches!(view, View::Pinned | View::AllApps) => {
-            set_tab(if x == VK_1.0 { AppsTab::Pinned } else { AppsTab::AllApps });
+            set_tab(AppsTab::ALL[usize::from(x != VK_1.0)]);
         }
         x if (VK_1.0..=VK_5.0).contains(&x) => {
             let cfg = app::config();
@@ -3322,7 +3364,11 @@ pub fn key_down(vk: u16) -> bool {
     }
 
     let view = with_app(|a| a.launcher.view()).unwrap_or(View::Deck);
-    let page = ((BODY_BOTTOM - BODY_Y) / ROW_H) as isize - 1;
+    let page = if view == View::AllApps {
+        grid_page()
+    } else {
+        ((BODY_BOTTOM - BODY_Y) / ROW_H) as isize - 1
+    };
     match vk {
         x if x == VK_ESCAPE.0 => {
             // Esc clears the query first, then hides.
@@ -3384,6 +3430,11 @@ pub fn key_down(vk: u16) -> bool {
     true
 }
 
+/// Page Up / Page Down in the All apps grid: the tile rows that fit the viewport.
+fn grid_page() -> isize {
+    ((all_apps::list_rect().h / (all_apps::CELL_H + all_apps::GAP_Y)).floor() as isize).max(1)
+}
+
 fn char_input(ch_code: u16) {
     if ch_code < 0x20 || ch_code == 0x7F || with_app(|a| a.launcher.confirm.is_some()) == Some(true) {
         return;
@@ -3392,12 +3443,52 @@ fn char_input(ch_code: u16) {
     edit(|i| i.push_unit(ch_code));
 }
 
+/// What a left press does at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressKind {
+    /// Caret placement and drag-selection in typed text.
+    TextDrag,
+    /// Shift+press on pin `i`: dragging reorders it, a release launches it.
+    PinReorder(usize),
+    /// Press on empty space while a confirmation is up: cancels it.
+    CancelConfirm,
+    /// Everything else: the window moves once the pointer passes the drag threshold, otherwise
+    /// the click runs on release ([`dispatch_click`]).
+    Deferred,
+}
+
+fn press_kind(hit: Option<&LaunchHit>, text_empty: bool, shift: bool, view: View, confirming: bool) -> PressKind {
+    match hit {
+        Some(LaunchHit::InputBox) if !text_empty => PressKind::TextDrag,
+        Some(LaunchHit::Pin(i)) if shift && view == View::Pinned => PressKind::PinReorder(*i),
+        None if confirming => PressKind::CancelConfirm,
+        _ => PressKind::Deferred,
+    }
+}
+
+/// Arms a deferred press: remembers its click, sinks a pressed tile and (unless it is a double
+/// click) arms `drag` to move the window.
+fn arm_press(l: &mut Launcher, hit: Option<LaunchHit>, at: (f32, f32), double_click: bool, drag: MoveDrag) {
+    if let Some(LaunchHit::Pin(i) | LaunchHit::App(i)) = hit {
+        l.tile_fx.press.press(i);
+    }
+    l.pending_click = hit.map(|h| (h, at, double_click));
+    l.move_drag = (!double_click).then_some(drag);
+}
+
 fn lbutton_down(hwnd: HWND, x: f32, y: f32, double_click: bool) {
     // SAFETY: keyboard state query.
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
-    let hit = with_app(|a| hit_test(&a.launcher.hits, (x, y))).flatten();
-    match hit {
-        Some(LaunchHit::InputBox) => {
+    let Some((hit, kind)) = with_app(|a| {
+        let l = &a.launcher;
+        let hit = hit_test(&l.hits, (x, y));
+        let kind = press_kind(hit.as_ref(), l.input.text().is_empty(), shift, l.view(), l.confirm.is_some());
+        (hit, kind)
+    }) else {
+        return;
+    };
+    match kind {
+        PressKind::TextDrag => {
             with_app(|a| {
                 let rel_x = x - a.launcher.input_rect.x + a.launcher.scroll_x;
                 let idx = a.gfx.hit_test_x(a.launcher.input.text(), Font::Input, rel_x.max(0.0));
@@ -3415,10 +3506,8 @@ fn lbutton_down(hwnd: HWND, x: f32, y: f32, double_click: bool) {
             });
             paint();
         }
-        Some(LaunchHit::Lock) => toggle_lock(),
-        Some(LaunchHit::Segment(tab)) => set_tab(tab),
-        Some(LaunchHit::Pin(i)) => {
-            // Click launches on release; dragging past the slop reorders instead.
+        PressKind::PinReorder(i) => {
+            // Shift+drag reorders; a release without a drag launches the pin.
             with_app(|a| {
                 let l = &mut a.launcher;
                 l.pin_press = Some((i, (x, y)));
@@ -3434,50 +3523,108 @@ fn lbutton_down(hwnd: HWND, x: f32, y: f32, double_click: bool) {
             }
             paint();
         }
-        Some(hit @ (LaunchHit::Row(_) | LaunchHit::Answer | LaunchHit::Idle(_) | LaunchHit::Recent(_) | LaunchHit::App(_))) => {
-            select_hit(&hit);
-            execute_selected();
-        }
-        Some(LaunchHit::Jump(i)) => jump_to_section(i),
-        Some(LaunchHit::WebSearch | LaunchHit::ConfirmRun) => execute_selected(),
-        Some(LaunchHit::Preset(action)) => apply_preset(action),
-        Some(LaunchHit::Glance(tab)) => {
-            leave();
-            crate::hub_window::show(tab);
-        }
-        Some(LaunchHit::FooterWindows) => open_menu_at_cursor(footer::windows_menu()),
-        Some(LaunchHit::FooterAether) => dispatch_action(LauncherAction::OpenSettings),
-        Some(LaunchHit::FooterPower) => open_menu_at_cursor(footer::power_menu(power_ui::caps())),
-        Some(LaunchHit::FooterDesktop) => {
-            leave();
-            crate::settings_window::open_section(crate::settings_window::SettingsSection::QuickSetup);
-        }
-        Some(LaunchHit::ConfirmCancel) => {
+        PressKind::CancelConfirm => {
             with_app(|a| a.launcher.confirm = None);
             paint();
         }
-        // Empty space: cancel a confirmation, else arm a window move (a click stays a click).
-        None => {
+        PressKind::Deferred => {
             let cursor = cursor_pos();
-            let cancelled = with_app(|a| {
+            with_app(|a| {
                 let l = &mut a.launcher;
-                if l.confirm.take().is_some() {
-                    return true;
+                let drag = MoveDrag::arm(cursor, rest_rect(l));
+                arm_press(l, hit, (x, y), double_click, drag);
+                if l.tile_fx.is_moving() {
+                    kick(l, hwnd);
                 }
-                if !double_click {
-                    l.move_drag = Some(MoveDrag::arm(cursor, rest_rect(l)));
-                }
-                false
             });
-            if cancelled == Some(true) {
-                paint();
-            } else {
-                // SAFETY: own window; released on button up or capture loss.
-                unsafe {
-                    let _ = SetCapture(hwnd);
-                }
+            // SAFETY: own window; released on button up or capture loss.
+            unsafe {
+                let _ = SetCapture(hwnd);
             }
+            paint();
         }
+    }
+}
+
+/// Runs a press that was released without moving the window.
+/// Only the caret uses the point: the hit already says what was pressed.
+fn dispatch_click(hwnd: HWND, hit: LaunchHit, x: f32, _y: f32, double_click: bool) {
+    match hit {
+        // Empty field: place the caret (nothing to drag-select yet).
+        LaunchHit::InputBox => {
+            // SAFETY: keyboard state query.
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+            with_app(|a| {
+                let rel_x = x - a.launcher.input_rect.x + a.launcher.scroll_x;
+                let idx = a.gfx.hit_test_x(a.launcher.input.text(), Font::Input, rel_x.max(0.0));
+                if double_click {
+                    a.launcher.input.select_word_at(idx);
+                } else {
+                    a.launcher.input.set_cursor(idx, shift);
+                }
+                a.launcher.note_edit();
+            });
+            start_caret(hwnd);
+            paint();
+        }
+        LaunchHit::Lock => toggle_lock(),
+        LaunchHit::Segment(tab) => set_tab(tab),
+        hit @ (LaunchHit::Row(_)
+        | LaunchHit::Answer
+        | LaunchHit::Idle(_)
+        | LaunchHit::Pin(_)
+        | LaunchHit::Recent(_)
+        | LaunchHit::App(_)) => {
+            select_hit(&hit);
+            execute_selected();
+        }
+        LaunchHit::Jump(i) => jump_to_section(i),
+        LaunchHit::WebSearch | LaunchHit::ConfirmRun => execute_selected(),
+        LaunchHit::Preset(action) => apply_preset(action),
+        LaunchHit::Glance(tab) => {
+            leave();
+            crate::hub_window::show(tab);
+        }
+        LaunchHit::FooterWindows => open_menu_at_cursor(footer::windows_menu()),
+        LaunchHit::FooterAether => dispatch_action(LauncherAction::OpenSettings),
+        LaunchHit::FooterPower => open_menu_at_cursor(footer::power_menu(power_ui::caps())),
+        LaunchHit::FooterDesktop => {
+            leave();
+            crate::settings_window::open_section(crate::settings_window::SettingsSection::QuickSetup);
+        }
+        LaunchHit::ConfirmCancel => {
+            with_app(|a| a.launcher.confirm = None);
+            paint();
+        }
+    }
+}
+
+/// Button up: commits a Shift+drag pin reorder, ends a window move, else runs the deferred click.
+fn lbutton_up(hwnd: HWND) {
+    with_app(|a| a.launcher.dragging_text = false);
+    pin_release();
+    let released = with_app(|a| {
+        let l = &mut a.launcher;
+        let pressed = !l.tile_fx.press.is_empty();
+        l.tile_fx.press.release_all();
+        if l.tile_fx.is_moving() {
+            kick(l, hwnd);
+        }
+        pressed
+    })
+    .unwrap_or(false);
+    let moved = end_drag();
+    let pending = with_app(|a| a.launcher.pending_click.take()).flatten();
+    // SAFETY: releases only our own capture.
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
+    match pending.filter(|_| !moved) {
+        Some((hit, (px, py), dbl)) => dispatch_click(hwnd, hit, px, py, dbl),
+        None if released => paint(),
+        None => {}
     }
 }
 
@@ -3560,6 +3707,7 @@ fn mouse_move(hwnd: HWND, x: f32, y: f32) {
         l.mouse = Some((x, y));
         let over_pin = match hit_test(&l.hits, (x, y)) {
             Some(LaunchHit::Pin(i)) if l.view() == View::Pinned && l.pin_drag.is_none() => Some(i),
+            Some(LaunchHit::App(i)) if l.view() == View::AllApps => Some(i),
             _ => None,
         };
         if l.tile_fx.hover(over_pin) && l.tile_fx.is_moving() {
@@ -3709,22 +3857,22 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            with_app(|a| a.launcher.dragging_text = false);
-            pin_release();
-            end_drag();
-            unsafe {
-                if GetCapture() == hwnd {
-                    let _ = ReleaseCapture();
-                }
-            }
+            lbutton_up(hwnd);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            // Capture taken away mid-gesture: keep wherever the window got to, drop a pin drag.
+            // Capture taken away mid-gesture: keep wherever the window got to, drop a pin drag
+            // and the click the press was holding.
             with_app(|a| {
-                a.launcher.dragging_text = false;
-                a.launcher.pin_press = None;
-                a.launcher.pin_drag = None;
+                let l = &mut a.launcher;
+                l.dragging_text = false;
+                l.pin_press = None;
+                l.pin_drag = None;
+                l.pending_click = None;
+                l.tile_fx.press.release_all();
+                if l.tile_fx.is_moving() {
+                    kick(l, hwnd);
+                }
             });
             end_drag();
             LRESULT(0)
@@ -4334,6 +4482,132 @@ mod tests {
         assert!(c.hits.iter().all(|(_, h)| *h != LaunchHit::App(0)), "first app scrolled away");
     }
 
+    #[test]
+    fn apps_mode_opens_on_the_all_apps_grid() {
+        assert_eq!(AppsTab::default(), AppsTab::AllApps);
+        assert_eq!(AppsTab::ALL, [AppsTab::AllApps, AppsTab::Pinned]);
+        assert_eq!(AppsTab::ALL.map(AppsTab::label), ["All apps", "Pinned"]);
+        assert!(segment_rect(AppsTab::AllApps).x < segment_rect(AppsTab::Pinned).x, "segments follow ALL");
+        assert_eq!(view_of(LauncherMode::Apps, AppsTab::default(), "", false), View::AllApps);
+        let (c, _) = Fixture::apps_mode(AppsTab::default()).build();
+        assert_eq!(text_cmd(&c, "All apps").2, c.pal.text, "active segment");
+        assert_eq!(text_cmd(&c, "Pinned").2, c.pal.muted);
+        // A grid of tiles: five per row, each with a 44 DIP icon slot.
+        let tiles: Vec<Rect> = c.hits.iter().filter(|(_, h)| matches!(h, LaunchHit::App(_))).map(|(r, _)| *r).collect();
+        assert!(tiles.len() >= all_apps::GRID_COLS, "{}", tiles.len());
+        let first_row = tiles.iter().filter(|r| (r.y - tiles[0].y).abs() < 0.5).count();
+        assert!(first_row <= all_apps::GRID_COLS);
+        assert!(tiles.iter().all(|r| r.w > all_apps::GRID_ICON && r.h <= all_apps::CELL_H + 0.5));
+        // Icons still loading sit on a squircle well, never bare.
+        let well = |r: &Rect, radius: f32| (r.w - all_apps::GRID_ICON).abs() < 0.01 && radius > 0.0;
+        assert!(c.cmds.iter().any(|cmd| matches!(cmd, Cmd::Fill { rect, radius, color } if well(rect, *radius) && *color == c.pal.pill_bg)));
+    }
+
+    #[test]
+    fn grid_pill_tracks_the_selected_tile_and_icons_preload_by_row() {
+        let f = Fixture { az_sel: 7, ..Fixture::apps_mode(AppsTab::AllApps) };
+        let layout = all_apps::layout(&f.az);
+        let cell = layout.cell_rect(7).unwrap();
+        let (c, _) = f.build();
+        let tile = c.hits.iter().find(|(_, h)| *h == LaunchHit::App(7)).expect("selected tile drawn").0;
+        assert!((tile.x - cell.x).abs() < 0.01 && (tile.w - cell.w).abs() < 0.01);
+        // The selection pill is the tile itself.
+        let near = |a: &Rect| (a.x - tile.x).abs() + (a.y - tile.y).abs() + (a.w - tile.w).abs() + (a.h - tile.h).abs() < 0.01;
+        assert!(c.cmds.iter().any(|cmd| matches!(cmd, Cmd::Fill { rect, color, .. } if near(rect) && *color == c.pal.pill_hover)));
+        let mut l = Launcher { catalog: Some(AppsCatalog { apps: f.az.clone(), generation: 1 }), az_layout: layout, az_sel: 3, ..Default::default() };
+        l.tab = AppsTab::AllApps;
+        l.mode = LauncherMode::Apps;
+        let wanted = wanted_icons(&l, View::AllApps, &[], &[], &[]);
+        assert!(!wanted.is_empty() && wanted.iter().all(|(_, dip)| *dip == all_apps::GRID_ICON));
+        assert_eq!(wanted[0].0, f.az[3].target, "selection first");
+        // Only rows near the viewport (one row of slack) are requested.
+        let list = all_apps::list_rect();
+        for (path, _) in &wanted {
+            let i = f.az.iter().position(|a| &a.target == path).unwrap();
+            let r = l.az_layout.cell_rect(i).unwrap();
+            assert!(r.y <= list.h + all_apps::CELL_H && r.bottom() >= -all_apps::CELL_H, "{i} {r:?}");
+        }
+        assert!(wanted.len() < f.az.len());
+    }
+
+    // ---------- Pointer: drag anywhere ----------
+
+    fn armed(hit: Option<LaunchHit>, double_click: bool) -> Launcher {
+        let mut l = Launcher { rest: (100, 100), ..Default::default() };
+        let drag = MoveDrag::with_threshold(POINT { x: 500, y: 500 }, rest_rect(&l), (4, 4));
+        arm_press(&mut l, hit, (40.0, 300.0), double_click, drag);
+        l
+    }
+
+    #[test]
+    fn presses_defer_their_click_except_text_and_shift_pin_drags() {
+        use LaunchHit as H;
+        let kind = |hit: Option<H>, text_empty, shift, view, confirming| press_kind(hit.as_ref(), text_empty, shift, view, confirming);
+        assert_eq!(kind(Some(H::InputBox), false, false, View::Results, false), PressKind::TextDrag);
+        assert_eq!(kind(Some(H::InputBox), true, false, View::AllApps, false), PressKind::Deferred);
+        assert_eq!(kind(Some(H::Pin(2)), true, true, View::Pinned, false), PressKind::PinReorder(2));
+        assert_eq!(kind(Some(H::Pin(2)), true, false, View::Pinned, false), PressKind::Deferred);
+        assert_eq!(kind(None, true, false, View::Pinned, true), PressKind::CancelConfirm);
+        assert_eq!(kind(None, true, false, View::Pinned, false), PressKind::Deferred);
+        for hit in [
+            H::Segment(AppsTab::Pinned),
+            H::Lock,
+            H::App(4),
+            H::Recent(0),
+            H::Row(1),
+            H::Answer,
+            H::Idle(0),
+            H::Jump(2),
+            H::WebSearch,
+            H::FooterWindows,
+            H::FooterAether,
+            H::FooterPower,
+            H::FooterDesktop,
+        ] {
+            assert_eq!(kind(Some(hit.clone()), true, false, View::AllApps, false), PressKind::Deferred, "{hit:?}");
+            assert_eq!(kind(Some(hit.clone()), false, true, View::Results, false), PressKind::Deferred, "{hit:?}");
+        }
+    }
+
+    #[test]
+    fn a_press_anywhere_arms_both_a_move_and_its_click() {
+        use LaunchHit as H;
+        for hit in [H::App(3), H::Pin(1), H::Segment(AppsTab::Pinned), H::FooterAether, H::InputBox] {
+            let l = armed(Some(hit.clone()), false);
+            assert!(l.move_drag.is_some_and(|d| !d.is_moving()), "{hit:?}");
+            assert_eq!(l.pending_click, Some((hit.clone(), (40.0, 300.0), false)));
+            let tile = matches!(hit, H::App(_) | H::Pin(_));
+            assert_eq!(!l.tile_fx.press.is_empty(), tile, "press feedback only on tiles: {hit:?}");
+        }
+        // Empty space: a move, no click.
+        let l = armed(None, false);
+        assert!(l.move_drag.is_some() && l.pending_click.is_none());
+        // A double click never moves the window; it stays a click.
+        let l = armed(Some(H::App(3)), true);
+        assert!(l.move_drag.is_none());
+        assert_eq!(l.pending_click, Some((H::App(3), (40.0, 300.0), true)));
+    }
+
+    #[test]
+    fn dragging_past_the_threshold_moves_instead_of_clicking() {
+        let mut l = armed(Some(LaunchHit::App(3)), false);
+        // Jitter inside the drag rectangle keeps the click.
+        assert_eq!(move_step(&mut l, POINT { x: 502, y: 499 }, |r| r), Some(MoveStep::Pending));
+        assert!(l.pending_click.is_some() && !l.moving());
+        assert_eq!(l.rest, (100, 100));
+        // Past it the press is a move: the click is dropped and the window follows.
+        let Some(MoveStep::Moved(r)) = move_step(&mut l, POINT { x: 540, y: 520 }, |r| r) else { panic!("must move") };
+        assert_eq!((r.left, r.top), (140, 120));
+        assert!(l.pending_click.is_none() && l.moving());
+        assert_eq!(l.rest, (140, 120));
+        // Coming back near the grab point is still a move.
+        assert!(matches!(move_step(&mut l, POINT { x: 500, y: 500 }, |r| r), Some(MoveStep::Moved(_))));
+        assert!(l.pending_click.is_none());
+        // Without an armed move nothing happens (text and Shift+pin drags).
+        let mut idle = Launcher::default();
+        assert_eq!(move_step(&mut idle, POINT { x: 900, y: 900 }, |r| r), None);
+    }
+
     // ---------- Results ----------
 
     #[test]
@@ -4660,9 +4934,10 @@ mod tests {
         l.input.set("app");
         assert_eq!(l.current(&cfg), Some(apps(5)[0].clone()));
 
-        // Apps mode: pins first, then the A–Z list.
+        // Apps mode: the pins, then the A–Z grid.
         l.input.set("");
         l.mode = LauncherMode::Apps;
+        l.tab = AppsTab::Pinned;
         assert_eq!(l.current(&cfg).unwrap().action, LauncherAction::OpenSettings);
         l.tab = AppsTab::AllApps;
         let listed = catalog_apps(3);

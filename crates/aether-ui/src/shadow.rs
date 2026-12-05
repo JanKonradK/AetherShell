@@ -99,8 +99,22 @@ impl ShadowHost {
                 None,
             )
             .ok()?;
+            // No DWM frame, border or corner rounding on the companion: it is pure per-pixel alpha.
+            crate::gfx::apply_dwm_style(hwnd, false);
             self.hwnd = hwnd;
             Some(hwnd)
+        }
+    }
+
+    /// [`Self::sync_behind`], then z-orders the shadow directly below `owner`, so no other
+    /// topmost window can slip between a surface and its own shadow.
+    pub fn sync_behind_owner(&mut self, owner: HWND, owner_rc: RECT, radius_px: i32, strength: f32, alpha: u8) {
+        self.sync_behind(owner_rc, radius_px, strength, alpha);
+        if !self.hwnd.is_invalid() && strength > 0.01 && alpha > 0 && !owner.is_invalid() {
+            // SAFETY: owns `self.hwnd`; `owner` is a live window handle supplied by the caller.
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(owner), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -576,6 +590,41 @@ mod baked_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_is_frameless_and_sits_right_behind_its_owner() {
+        use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_NCRENDERING_ENABLED};
+        let mut owner = ShadowHost::default();
+        let owner_hwnd = owner.ensure_created().expect("owner window");
+        let mut sh = ShadowHost::default();
+        let hwnd = sh.ensure_created().expect("shadow window");
+        assert_eq!(sh.ensure_created(), Some(hwnd), "created once");
+        // SAFETY: own windows, local out-params.
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            for bit in [WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW] {
+                assert_ne!(ex & bit.0, 0, "{bit:?}");
+            }
+            // A borderless popup: DWM draws no non-client frame.
+            let mut nc = windows::core::BOOL(1);
+            let got = DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED, (&raw mut nc).cast(), 4);
+            assert!(got.is_err() || !nc.as_bool(), "no DWM frame");
+        }
+        // Off-screen so the test never flashes on a desktop.
+        let rc = RECT { left: -32000, top: -32000, right: -31800, bottom: -31880 };
+        sh.sync_behind_owner(owner_hwnd, rc, 12, 1.0, 255);
+        // SAFETY: z-order query of own windows.
+        let above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.ok();
+        assert_eq!(above, Some(owner_hwnd), "shadow directly below its owner");
+        assert_eq!(sh.origin(), Some((rc.left - SHADOW_SPREAD, rc.top - SHADOW_SPREAD)));
+        // Zero strength hides it; an invalid owner never reorders.
+        sh.sync_behind_owner(owner_hwnd, rc, 12, 0.0, 255);
+        assert_eq!(sh.origin(), None);
+        sh.sync_behind_owner(HWND::default(), rc, 12, 1.0, 255);
+        assert!(sh.origin().is_some());
+        sh.hide();
+        drop(owner);
+    }
 
     #[test]
     fn shadow_dib_builds_cleanly() {
