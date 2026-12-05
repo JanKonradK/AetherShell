@@ -400,6 +400,33 @@ fn on_appbar(hwnd: HWND, event: u32, lp: LPARAM) {
     }
 }
 
+/// `WM_SETTINGCHANGE` with `lParam` naming the `TraySettings` section (Explorer's taskbar
+/// settings changed). Bounded scan: never reads past 64 UTF-16 units.
+fn setting_is_tray_settings(lp: LPARAM) -> bool {
+    if lp.0 == 0 {
+        return false;
+    }
+    const MAX: usize = 64;
+    let p = lp.0 as *const u16;
+    let mut buf = [0u16; MAX];
+    let mut n = 0;
+    while n < MAX {
+        // SAFETY: the sender passes a NUL-terminated UTF-16 string; reading stops at its NUL.
+        let c = unsafe { p.add(n).read_unaligned() };
+        if c == 0 {
+            return is_tray_settings(&buf[..n]);
+        }
+        buf[n] = c;
+        n += 1;
+    }
+    false
+}
+
+/// Case-insensitive `"TraySettings"`.
+fn is_tray_settings(units: &[u16]) -> bool {
+    String::from_utf16(units).is_ok_and(|s| s.eq_ignore_ascii_case("TraySettings"))
+}
+
 /// `ABM_REMOVE` for every registered slot.
 fn unregister_bars() {
     let registered = with_app(|a| {
@@ -612,10 +639,18 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_APP_TODAY => today::toggle(),
             WM_APP_APP_MENU => launcher_window::toggle_mode(aether_types::LauncherMode::Apps),
             WM_POWERBROADCAST => {
-                if wp.0 as u32 == PBT_POWERSETTINGCHANGE {
-                    sys::gaming::invalidate_power_plan_cache();
+                match wp.0 as u32 {
+                    PBT_POWERSETTINGCHANGE => sys::gaming::invalidate_power_plan_cache(),
+                    // Sleep resume: Explorer re-evaluates its taskbar on wake.
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => taskbar_ctl::reassert(),
+                    _ => {}
                 }
                 return LRESULT(1);
+            }
+            WM_SETTINGCHANGE => {
+                if wp.0 as u32 == SPI_SETWORKAREA.0 || setting_is_tray_settings(lp) {
+                    shell_guard::request_sync();
+                }
             }
             WM_APP_DOCK => dock::toggle(),
             WM_APP_DOCK_REVEAL => {
@@ -631,7 +666,12 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             // The Settings window pumps its menu on its own HWND; nothing to do on the bar.
             WM_APP_SETTINGS_MENU => {}
             WM_APP_GAME => {
+                let was_game = app::shared().game.lock().active_game.is_some();
                 app::refresh_game_focus(GetForegroundWindow());
+                if was_game && app::shared().game.lock().active_game.is_none() {
+                    // Game exit: Explorer often shows its taskbar when a fullscreen app leaves.
+                    taskbar_ctl::reassert();
+                }
                 app::sync_win_key();
                 app::sync_hot_corners();
                 app::retarget_replay_toasts();
@@ -775,5 +815,24 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_settings_change_is_matched_case_insensitively_and_bounded() {
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        for (text, want) in [("TraySettings", true), ("traysettings", true), ("Policy", false), ("", false)] {
+            let w = wide(text);
+            assert_eq!(setting_is_tray_settings(LPARAM(w.as_ptr() as isize)), want, "{text}");
+        }
+        assert!(!setting_is_tray_settings(LPARAM(0)));
+        // Longer than the 64-unit bound: never matched, never read past it.
+        let long = wide(&"x".repeat(80));
+        assert!(!setting_is_tray_settings(LPARAM(long.as_ptr() as isize)));
+        assert!(!is_tray_settings(&[0xD800]), "lone surrogate");
     }
 }

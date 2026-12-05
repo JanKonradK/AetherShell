@@ -10,6 +10,10 @@
     A Start Menu shortcut "AetherShell - Restore Windows" runs `aether-shell.exe --restore-taskbar`.
     `-NoAutostart` skips the `HKCU\Run` entry.
 
+    `-Build` (source checkout only) runs `cargo build --release -p aether-shell --locked` first, so
+    the installed binary always matches the sources. Without it, installing from `target\release`
+    warns when any `crates\**\*.rs` file is newer than the binary.
+
     The optional elevated RTSS helper is never placed in a user-writable folder. With an elevated
     PowerShell, `-IncludeElevated` copies it to `%ProgramFiles%\AetherShell\aether-elevated.exe`
     (admin-only ACL) and `-RegisterElevatedTask` additionally registers `\AetherShell\ElevatedHelper`
@@ -26,11 +30,33 @@ param(
     [switch]$IncludeElevated,
     [switch]$RegisterElevatedTask,
     [switch]$UninstallElevated,
+    [switch]$Build,
     [string]$TaskUser = "$env:USERDOMAIN\$env:USERNAME"
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+$repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$repoManifest = Join-Path $repoRoot 'Cargo.toml'
+$releaseDir = Join-Path $repoRoot 'target\release'
+if ($env:CARGO_TARGET_DIR) { $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release' }
+
+if ($Build) {
+    if ($Rollback) { throw '-Build and -Rollback cannot be combined.' }
+    if (-not (Test-Path -LiteralPath $repoManifest)) {
+        throw "-Build needs a source checkout: $repoManifest not found. Run this script from the repository's scripts folder, or install a release zip without -Build."
+    }
+    Write-Host "Building aether-shell (release) in $repoRoot ..." -ForegroundColor Cyan
+    Push-Location -LiteralPath $repoRoot
+    try {
+        & cargo build --release -p aether-shell --locked
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p aether-shell --locked failed (exit code $LASTEXITCODE)." }
+    } finally {
+        Pop-Location
+    }
+    if (-not $SourceDir) { $SourceDir = $releaseDir }
+}
 
 if (-not $SourceDir) {
     $candidates = @($PSScriptRoot, (Split-Path -Parent $PSScriptRoot), (Join-Path $PSScriptRoot '..\target\release'))
@@ -244,6 +270,18 @@ if ($Rollback) {
     if (-not (Test-Path -LiteralPath $shellSrc)) {
         throw "Source binary not found: $shellSrc"
     }
+
+    # Staleness safeguard: a source checkout's target\release binary older than the sources.
+    $fromRelease = $SourceDir.TrimEnd('\') -ieq ([System.IO.Path]::GetFullPath($releaseDir)).TrimEnd('\')
+    if (-not $Build -and $fromRelease -and (Test-Path -LiteralPath $repoManifest)) {
+        $binTime = (Get-Item -LiteralPath $shellSrc).LastWriteTimeUtc
+        $newer = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'crates') -Recurse -Filter '*.rs' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -gt $binTime } | Select-Object -First 1
+        if ($newer) {
+            Write-Warning ("$shellSrc (built $($binTime.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss'))) is older than source files " +
+                "(e.g. $($newer.FullName)). It may not contain your latest changes; re-run with -Build to rebuild before installing.")
+        }
+    }
     $remainingPids = @([int[]]@(Stop-AllRoles))
     if ($remainingPids.Count -gt 0) {
         $msg = "Process PID(s) [$($remainingPids -join ', ')] could not be stopped from Medium IL (likely elevated High IL) and hold Global\AetherShellSingleInstance. Exit AetherShell via tray -> 'Exit AetherShell' before launching AetherShell."
@@ -275,7 +313,9 @@ if ($Rollback) {
         Install-ElevatedHelper (Join-Path $SourceDir 'aether-elevated.exe') ([bool]$RegisterElevatedTask)
     }
 
-    Write-Host "Installed AetherShell from $SourceDir to $installDir" -ForegroundColor Green
+    $installedItem = Get-Item -LiteralPath $installedShell
+    Write-Host ("Installed AetherShell from $SourceDir to $installDir " +
+        "(aether-shell.exe $($installedItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')), $($installedItem.Length) bytes)") -ForegroundColor Green
 }
 
 Copy-InstallScripts

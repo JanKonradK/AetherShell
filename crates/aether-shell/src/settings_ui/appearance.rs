@@ -12,15 +12,11 @@ use Item::{More, Spec};
 
 pub const REVERT_AFTER: Duration = Duration::from_secs(15);
 
-/// Settings that can make the shell unusable and are therefore guarded.
-fn guarded(cfg: &Config) -> (i32, f32, f32, f32, TaskbarMode) {
-    (
-        cfg.bar_height,
-        cfg.appearance.corner_radius,
-        cfg.typography.ui_scale,
-        cfg.opacity,
-        cfg.desktop.taskbar_mode,
-    )
+/// Settings that can make the shell unusable and are therefore guarded. `desktop.taskbar_mode`
+/// is not one of them: `crate::confirm` owns its 30 s Keep/Revert and `preset_pending.toml`
+/// crash recovery exclusively (two guards would revert it behind the user's Keep).
+fn guarded(cfg: &Config) -> (i32, f32, f32, f32) {
+    (cfg.bar_height, cfg.appearance.corner_radius, cfg.typography.ui_scale, cfg.opacity)
 }
 
 pub fn guarded_differs(a: &Config, b: &Config) -> bool {
@@ -32,7 +28,6 @@ fn restore_guarded(from: &Config, to: &mut Config) {
     to.appearance.corner_radius = from.appearance.corner_radius;
     to.typography.ui_scale = from.typography.ui_scale;
     to.opacity = from.opacity;
-    to.desktop.taskbar_mode = from.desktop.taskbar_mode;
 }
 
 struct Armed {
@@ -477,6 +472,23 @@ mod tests {
         }
         assert!(schema::set(&mut c, "typography.ui_scale", &SettingValue::Float(0.85 + 6.0 * 0.05)));
         assert_eq!(c.typography.ui_scale, 1.15);
+    }
+
+    #[test]
+    fn taskbar_mode_is_owned_by_confirm_not_the_revert_guard() {
+        let before = Config::default();
+        for mode in [TaskbarMode::AutoHide, TaskbarMode::Replace] {
+            let mut after = before.clone();
+            after.desktop.taskbar_mode = mode;
+            assert!(!guarded_differs(&before, &after), "{mode:?} must not arm the 15 s guard");
+            // A guard armed by another field never reverts the taskbar mode.
+            let mut g = RevertGuard::default();
+            let t0 = Instant::now();
+            g.arm_or_refresh(&before, t0);
+            after.opacity = 0.5;
+            assert!(g.revert_now(&mut after));
+            assert_eq!((after.desktop.taskbar_mode, after.opacity), (mode, before.opacity));
+        }
     }
 
     #[test]

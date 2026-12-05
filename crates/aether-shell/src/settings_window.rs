@@ -712,7 +712,6 @@ fn sync_guard_timer() {
 
 fn keep_changes() {
     if with_win(|w| w.st.guard.keep()) == Some(true) {
-        app::confirm_taskbar_change();
         // The live values were held back from disk until now.
         app::edit_config(|_| ());
         sync_guard_timer();

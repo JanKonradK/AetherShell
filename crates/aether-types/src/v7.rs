@@ -146,6 +146,12 @@ pub struct FrozenHost {
 pub struct TrayLockJournal {
     pub disabled: bool,
     pub z_bottom: bool,
+    /// v6.0.1: trays cloaked (`WS_EX_LAYERED | WS_EX_TRANSPARENT`, alpha 0, empty window region).
+    #[serde(default)]
+    pub cloaked: bool,
+    /// v6.0.1: the primary tray already had `WS_EX_LAYERED` before the cloak (kept on uncloak).
+    #[serde(default)]
+    pub prev_layered: bool,
 }
 
 /// Role IPC (`WM_COPYDATA` dwData = 'AER1'); payload is UTF-16, at most this many bytes.
@@ -165,7 +171,10 @@ mod tests {
         assert!(!wm.enabled && !wm.focus_border && !wm.caption_tint && !wm.dark_titlebars && !wm.tiling_chords);
         assert_eq!((wm.corners, wm.gap_dip, wm.exclude_exes.len()), (WmCorners::Default, 8, 0));
         assert_eq!(AppsConfig::default(), AppsConfig { files_win_e: false, settings_win_i: false, files_internal: false });
-        assert_eq!(TrayLockJournal::default(), TrayLockJournal { disabled: false, z_bottom: false });
+        assert_eq!(
+            TrayLockJournal::default(),
+            TrayLockJournal { disabled: false, z_bottom: false, cloaked: false, prev_layered: false }
+        );
     }
 
     #[test]
@@ -180,6 +189,19 @@ mod tests {
         assert_eq!(j, TrayLockJournal::default());
         let f = FrozenHost { name: "SearchHost.exe".into(), pid: 4, create_time: 9 };
         assert_eq!(serde_json::from_str::<FrozenHost>(&serde_json::to_string(&f).unwrap()).unwrap(), f);
+    }
+
+    #[test]
+    fn tray_lock_journal_v601_fields_are_additive() {
+        let j: TrayLockJournal = serde_json::from_str("{}").unwrap();
+        assert_eq!(j, TrayLockJournal::default());
+        // A v6.0 journal entry parses with the v6.0.1 fields off.
+        let v60: TrayLockJournal = serde_json::from_str(r#"{"disabled":true,"z_bottom":true}"#).unwrap();
+        assert_eq!(v60, TrayLockJournal { disabled: true, z_bottom: true, cloaked: false, prev_layered: false });
+        let v601 = TrayLockJournal { disabled: false, z_bottom: true, cloaked: true, prev_layered: true };
+        let raw = serde_json::to_string(&v601).unwrap();
+        assert!(raw.contains("\"cloaked\":true") && raw.contains("\"prev_layered\":true"));
+        assert_eq!(serde_json::from_str::<TrayLockJournal>(&raw).unwrap(), v601);
     }
 
     #[test]

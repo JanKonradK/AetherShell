@@ -76,10 +76,18 @@ pub(crate) const MSG_SYNC: u32 = WM_APP + 0x51;
 pub(crate) const TIMER_RESCAN: usize = 0;
 pub(crate) const TIMER_COALESCE: usize = 1;
 pub(crate) const TIMER_PEEK: usize = 2;
+/// Low-frequency self-heal of the tray lock ([`tray_lock::sweep`]) while `Replace`.
+pub(crate) const TIMER_SWEEP: usize = 3;
+/// Self-heal period; a sweep that finds nothing drifted makes no Win32 mutation.
+const SWEEP_MS: u32 = 2_000;
 
 thread_local! {
     /// Thread-timer ids of the guard thread by slot (`SetTimer(NULL, …)` picks its own ids).
-    static TIMER_IDS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static TIMER_IDS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+fn timer_armed(slot: usize) -> bool {
+    TIMER_IDS.with(std::cell::Cell::get)[slot] != 0
 }
 
 /// Arms (or re-arms) guard-thread timer `slot`.
@@ -180,6 +188,14 @@ pub fn set_replace(on: bool) {
         ensure_thread();
     }
     post_sync();
+}
+
+/// OS signal that may have revealed the tray (work area / `TraySettings` change): re-enforce on
+/// the guard thread while `Replace`. Never touches `ABM_SETSTATE`, so it cannot feed back.
+pub fn request_sync() {
+    if replace_now() {
+        post_sync();
+    }
 }
 
 /// Bar window that receives [`crate::msg::WM_APP_GUARD_EVENT`].
@@ -309,6 +325,11 @@ fn guard_thread(tx: std::sync::mpsc::Sender<u32>) {
                     kill_timer(TIMER_PEEK);
                     tray_lock::end_peek();
                 }
+                (WM_TIMER, Some(TIMER_SWEEP)) => {
+                    if replace_now() && !tray_lock::is_peeking() && !crate::frame::is_paused() {
+                        tray_lock::sweep(hard_lock_now(), &mut hooks);
+                    }
+                }
                 _ => {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -328,8 +349,13 @@ fn enforce(hooks: &mut tray_lock::Hooks, rescan: &mut bool) {
     hooks.sync(replace);
     if replace {
         tray_lock::apply(hard_lock_now());
+        if !timer_armed(TIMER_SWEEP) {
+            // Armed once: a MSG_SYNC never restarts the 2 s cadence.
+            arm_timer(TIMER_SWEEP, SWEEP_MS);
+        }
     } else {
         tray_lock::release();
+        kill_timer(TIMER_SWEEP);
     }
     let kinds = freeze_now();
     host_freeze::sync(&kinds);
@@ -374,5 +400,10 @@ mod tests {
         assert_eq!(kinds_from_bits(kind_bit(HostKind::Search)), vec![HostKind::Search]);
         assert!(event_text(EVENT_WATCHDOG).is_some_and(|(t, _)| t.contains("unfrozen")));
         assert_eq!(event_text(0), None);
+        // No guard thread: a settings-change sync request is a no-op.
+        request_sync();
+        assert_eq!(GUARD_TID.load(Ordering::Acquire), 0);
+        assert_eq!((TIMER_SWEEP, SWEEP_MS), (3, 2_000));
+        assert!(!timer_armed(TIMER_SWEEP));
     }
 }

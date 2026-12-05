@@ -221,6 +221,10 @@ impl TaskbarController {
         }
         self.current_mode = mode;
         set_active(mode, prev_autohide);
+        if mode == TaskbarMode::Replace {
+            // Explorer may finish a delayed auto-hide reveal after the first hide: catch it.
+            schedule_retries();
+        }
         Ok(())
     }
 
@@ -336,7 +340,7 @@ fn restore_taskbar_keep_icons(path: &Path) -> Result<(), String> {
         if trays.is_empty() {
             return Err("Explorer taskbar unavailable; retaining journal".into());
         }
-        crate::shell_guard::tray_lock::unlock(&trays);
+        crate::shell_guard::tray_lock::unlock_with(&trays, j.tray_lock.prev_layered);
         if j.mode != TaskbarMode::Untouched {
             show_tray_hwnds(&trays);
             set_autohide_state(j.prev_autohide)
@@ -565,7 +569,7 @@ pub fn restore_from_journal_at(path: &Path, expected_owner: Option<u32>) -> Resu
         if tray_hwnds.is_empty() {
             return Err("Explorer taskbar unavailable; retaining journal".into());
         }
-        crate::shell_guard::tray_lock::unlock(&tray_hwnds);
+        crate::shell_guard::tray_lock::unlock_with(&tray_hwnds, j.tray_lock.prev_layered);
     }
     if j.mode != TaskbarMode::Untouched {
         let tray_hwnds = collect_tray_hwnds();
@@ -706,13 +710,18 @@ fn query_autohide_state() -> Result<bool, String> {
 }
 
 /// Writes the auto-hide bit (keeping always-on-top as Explorer reports it) and reads it back
-/// through `ABM_GETSTATE`; `Err` unless Explorer reports the requested state.
+/// through `ABM_GETSTATE`; `Err` unless Explorer reports the requested state. Already in the
+/// requested state: no `ABM_SETSTATE` at all (every write makes Win11 re-evaluate and can reveal
+/// `Shell_TrayWnd`, so the 0 / 0.5 / 2 / 5 s reasserts must be free when nothing changed).
 fn set_autohide_state(autohide: bool) -> Result<(), String> {
     let tray = find_primary_tray().ok_or_else(|| "Explorer Shell_TrayWnd not found".to_string())?;
     let mut probe = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, ..Default::default() };
     // SAFETY: `cbSize` set; read-only state query.
     let current = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut probe) } as u32;
     let want = autohide_bits(current, autohide);
+    if want == current {
+        return Ok(());
+    }
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(25));
@@ -862,7 +871,7 @@ mod tests {
             owner_pid: 7,
             written_epoch: 1_800_000_000,
             desktop_icons_hidden: true,
-            tray_lock: TrayLockJournal { disabled: true, z_bottom: true },
+            tray_lock: TrayLockJournal { disabled: true, z_bottom: true, ..Default::default() },
             frozen: vec![FrozenHost { name: "SearchHost.exe".into(), pid: 77, create_time: 5 }],
         };
         write_journal_at(&path, &v51).unwrap();
@@ -914,6 +923,45 @@ mod tests {
     }
 
     #[test]
+    fn autohide_bits_are_idempotent_so_reasserts_skip_abm_setstate() {
+        const ABS_ALWAYSONTOP: u32 = 2;
+        // `set_autohide_state` returns before ABM_SETSTATE exactly when `want == current`.
+        for current in [0, ABS_ALWAYSONTOP, ABS_AUTOHIDE, ABS_ALWAYSONTOP | ABS_AUTOHIDE] {
+            for autohide in [false, true] {
+                let want = autohide_bits(current, autohide);
+                assert_eq!(autohide_bits(want, autohide), want, "applying twice changes nothing");
+                assert_eq!(want == current, (current & ABS_AUTOHIDE != 0) == autohide, "{current:#x} {autohide}");
+            }
+        }
+    }
+
+    #[test]
+    fn v601_tray_lock_fields_are_additive() {
+        let (dir, path) = temp_journal("v601");
+        // A v6.0 journal (tray_lock without the cloak fields) parses with both off.
+        let v60_raw = r#"{"schema_version":1,"mode":"replace","prev_autohide":true,"owner_pid":5,"written_epoch":1,"desktop_icons_hidden":false,"tray_lock":{"disabled":true,"z_bottom":true},"frozen":[]}"#;
+        let j: TaskbarJournal = serde_json::from_str(v60_raw).expect("v6.0.1 parses a v6.0 journal");
+        assert_eq!(j.tray_lock, TrayLockJournal { disabled: true, z_bottom: true, cloaked: false, prev_layered: false });
+        let v51_raw = r#"{"schema_version":1,"mode":"replace","prev_autohide":false,"owner_pid":3,"written_epoch":1}"#;
+        let old: TaskbarJournal = serde_json::from_str(v51_raw).expect("v6.0.1 parses a v5.x journal");
+        assert_eq!(old.tray_lock, TrayLockJournal::default());
+        // The cloak fields round-trip and keep the guard non-idle; v5.0 still reads the file.
+        let v601 = TaskbarJournal {
+            tray_lock: TrayLockJournal { disabled: false, z_bottom: true, cloaked: true, prev_layered: true },
+            ..j
+        };
+        write_journal_at(&path, &v601).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"cloaked\": true") && raw.contains("\"prev_layered\": true"));
+        assert_eq!(read_journal_at(&path), Some(v601.clone()));
+        assert!(!v601.guard_idle());
+        let v50: V50Journal = serde_json::from_str(&raw).expect("v5.0 still parses v6.0.1");
+        assert_eq!(v50.owner_pid, 5);
+        assert_eq!(TaskbarJournal::new(TaskbarMode::AutoHide, true, false).carry(Some(&v601)).tray_lock, v601.tray_lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn untouched_default_never_touches_explorer() {
         assert_eq!(active_mode(), TaskbarMode::Untouched);
         // No-ops while untouched: no timers, no hook, no journal writes.
@@ -933,7 +981,11 @@ mod tests {
         assert!(j.guard_idle());
         // The v6.0 fields round-trip and a v5.0 reader still parses the file.
         let frozen = vec![FrozenHost { name: "StartMenuExperienceHost.exe".into(), pid: 4242, create_time: 99 }];
-        let v60 = TaskbarJournal { tray_lock: TrayLockJournal { disabled: true, z_bottom: true }, frozen: frozen.clone(), ..j };
+        let v60 = TaskbarJournal {
+            tray_lock: TrayLockJournal { disabled: true, z_bottom: true, ..Default::default() },
+            frozen: frozen.clone(),
+            ..j
+        };
         write_journal_at(&path, &v60).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"tray_lock\"") && raw.contains("\"frozen\"") && raw.contains("StartMenuExperienceHost.exe"));

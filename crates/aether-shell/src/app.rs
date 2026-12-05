@@ -1006,6 +1006,8 @@ pub fn on_bar_pause(paused: bool) {
         arm_clock();
         invalidate_bars();
         sync_hot_corners();
+        // Leaving a game / fullscreen pause: Explorer may have shown its taskbar meanwhile.
+        crate::taskbar_ctl::reassert();
     }
 }
 
@@ -2298,14 +2300,6 @@ pub fn sync_taskbar_with_confirm(arm_confirm: bool) {
         }
         Some(Err(e)) => set_bar_toast(e, false),
         _ => {}
-    }
-}
-
-/// Appearance-guard Keep in Settings also keeps a pending taskbar-only change (a preset session
-/// is the banner's decision).
-pub fn confirm_taskbar_change() {
-    if crate::confirm::session().is_some_and(|s| s.kind == crate::confirm::Kind::Taskbar) {
-        crate::confirm::keep();
     }
 }
 
