@@ -91,6 +91,15 @@ pub fn hide() {
     });
 }
 
+/// Drops the OSD host and its Direct2D surface before OLE / COM teardown.
+pub fn teardown() {
+    HOST.with(|h| {
+        if let Ok(mut h) = h.try_borrow_mut() {
+            h.take();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -755,7 +755,7 @@ fn poll(app: &mut App) {
                         SearchEvent::Done { gen, total, capped, engine, .. } if gen == ts.folder.gen => {
                             ts.folder.finish(None);
                             if ti == w.active {
-                                let via = if engine == search::Engine::Everything { " (Everything)" } else { "" };
+                                let via = if engine == search::Engine::NativeIndex { " (Indexed)" } else { "" };
                                 w.status = if capped { format!("Showing the first {total} results{via}") } else { format!("{total} results{via}") };
                             }
                         }
@@ -2549,12 +2549,49 @@ pub fn run(req: Request) -> i32 {
     // SAFETY: OLE for drag and drop and the clipboard on this STA (balanced below).
     let ole = unsafe { OleInitialize(None) }.is_ok();
     let code = run_loop(req);
+    // Release all Direct2D / COM state before OLE & COM teardown so TLS cleanup never touches D2D/WARP.
+    aether_ui::overlay::clear_thread_gfx();
     if ole {
         // SAFETY: balances the successful OleInitialize.
         unsafe { OleUninitialize() };
     }
     drop(com);
     code
+}
+
+fn cleanup_loop_tls(pump: HWND) {
+    crate::shell::clear_active_menu();
+    MENU_CTX.with(|m| {
+        if let Ok(mut g) = m.try_borrow_mut() {
+            g.take();
+        }
+    });
+    MENU.with(|m| {
+        if let Ok(mut g) = m.try_borrow_mut() {
+            g.take();
+        }
+    });
+    AFTER.with(|q| {
+        if let Ok(mut g) = q.try_borrow_mut() {
+            g.clear();
+        }
+    });
+    CHROME.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            g.clear();
+        }
+    });
+    APP.with(|a| {
+        if let Ok(mut g) = a.try_borrow_mut() {
+            g.take();
+        }
+    });
+    if !pump.is_invalid() {
+        // SAFETY: message-only window owned by this thread.
+        unsafe {
+            let _ = DestroyWindow(pump);
+        }
+    }
 }
 
 fn run_loop(req: Request) -> i32 {
@@ -2566,7 +2603,10 @@ fn run_loop(req: Request) -> i32 {
         CreateWindowExW(WINDOW_EX_STYLE(0), PUMP_CLASS, w!(""), Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, GetModuleHandleW(None).ok().map(|h| HINSTANCE(h.0)), None)
     };
     let Ok(pump) = pump else { return 5 };
-    let Ok(gfx) = aether_ui::overlay::thread_gfx() else { return 6 };
+    let Ok(gfx) = aether_ui::overlay::thread_gfx() else {
+        cleanup_loop_tls(pump);
+        return 6;
+    };
     let cfg = aether_config::load_readonly().config;
     let tokens = DesignTokens::from_config(&cfg);
     let (events_tx, events_rx) = mpsc::channel();
@@ -2610,22 +2650,21 @@ fn run_loop(req: Request) -> i32 {
     if opened == 0 {
         if let After::NewWindow { tabs, active, rect, maximized, preview } = open_request(&req) {
             if create_window(tabs, active, rect, maximized, preview).is_none() {
-                APP.with(|a| *a.borrow_mut() = None);
+                cleanup_loop_tls(pump);
                 return 7;
             }
         }
     }
     flush_after();
     let mut msg = MSG::default();
-    // SAFETY: standard message loop on this thread.
+    // SAFETY: standard message loop on this thread (`> 0` exits on both WM_QUIT (0) and error (-1)).
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-    MENU.with(|m| *m.borrow_mut() = None);
-    APP.with(|a| *a.borrow_mut() = None);
+    cleanup_loop_tls(pump);
     0
 }
 

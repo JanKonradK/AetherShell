@@ -35,10 +35,10 @@ use self::pop::{Input, Pop};
 use crate::worker::CcDetail;
 
 /// Popover width in DIPs.
-pub const WIDTH: f32 = 344.0;
+pub const WIDTH: f32 = 368.0;
 const PAD: f32 = 16.0;
 const GAP: f32 = 8.0;
-const GROUP_GAP: f32 = 12.0;
+const GROUP_GAP: f32 = 16.0;
 const GROUP_R: f32 = 12.0;
 const ROW_H: f32 = 44.0;
 const ART: f32 = 64.0;
@@ -153,6 +153,8 @@ pub struct CcUi {
     /// Number of key units typed (the key itself never enters the view).
     pub key_len: usize,
     pub key_focused: bool,
+    /// Vertical scroll offset in card DIPs when content exceeds the monitor work area.
+    pub scroll: f32,
 }
 
 /// Per-surface motion: everything here is OR-ed into [`CcFx::is_moving`] (no settle leaks).
@@ -407,7 +409,7 @@ pub fn slider_rests(cc: &ControlCenterSnapshot, mixer: &AudioMixerSnapshot, snap
     out
 }
 
-/// Builds the Control Center content in card-local DIPs; returns the canvas and its height.
+/// Builds the Control Center content in card-local DIPs; returns the canvas and its total height.
 pub fn build(v: &CcView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -> (Canvas<CcAction>, f32) {
     let mut c: Canvas<CcAction> = Canvas::new(tokens.clone(), mouse);
     let y = match v.ui.page {
@@ -418,7 +420,7 @@ pub fn build(v: &CcView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -
         CcPage::Display => display_page(&mut c, v),
         CcPage::Power => power_page(&mut c, v),
     };
-    (c, (y + PAD).ceil())
+    (c, (y + v.ui.scroll + PAD).ceil())
 }
 
 /// Draws group `i` of the open stagger (alpha + 4 DIP rise; hit regions stay at rest).
@@ -432,7 +434,7 @@ fn staggered<R>(c: &mut Canvas<CcAction>, v: &CcView<'_>, i: usize, f: impl FnOn
 }
 
 fn main_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
-    let mut y = PAD;
+    let mut y = PAD - v.ui.scroll;
     y = staggered(c, v, 0, |c| connectivity(c, v, y));
     y = staggered(c, v, 1, |c| sound(c, v, y + GROUP_GAP));
     y = staggered(c, v, 2, |c| display(c, v, y + GROUP_GAP));
@@ -447,10 +449,11 @@ fn main_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
 /// Draws one tile: fills and the icon scale with press, text never does.
 fn tile(c: &mut Canvas<CcAction>, v: &CcView<'_>, t: &TileSpec, r: Rect) {
     let key = tile_key(t);
-    let blend = v.fx.thumb(key).unwrap_or(if t.on { 1.0 } else { 0.0 });
-    let press = v.fx.press.scale(key);
-    let tint = v.fx.press.tint(key);
     let whole = t.page.map_or_else(|| t.action.clone(), CcAction::Page);
+    let blend = v.fx.thumb(key).unwrap_or(if t.on { 1.0 } else { 0.0 });
+    // Match both synthetic `tile_key` presses and live pointer presses on `whole` / `t.action`.
+    let press = v.fx.press.scale(key).min(v.fx.press.scale(whole.key())).min(v.fx.press.scale(t.action.key()));
+    let tint = v.fx.press.tint(key).max(v.fx.press.tint(whole.key())).max(v.fx.press.tint(t.action.key()));
     let hovered = c.hovered(&r);
     let glow = if hovered { 1.0 } else { 0.0 };
     // The widget draws fills + icon only (empty texts); the labels are drawn unscaled below.
@@ -459,13 +462,15 @@ fn tile(c: &mut Canvas<CcAction>, v: &CcView<'_>, t: &TileSpec, r: Rect) {
         body.draw(c, r, Some(whole));
     });
     let l = ControlTile::layout(&c.tokens, r);
-    let chevron_w = if t.page.is_some() { 14.0 } else { 0.0 };
-    let (text, muted) = (c.pal.text, c.pal.muted);
+    // `ControlTile::layout` already reserves right inset; only trim space for the chevron glyph itself.
+    let chevron_w = if t.page.is_some() { 10.0 } else { 0.0 };
+    let text = c.pal.text;
+    let muted = c.pal.readable_muted(c.pal.pill_bg);
     c.text(Rect { w: (l.title.w - chevron_w).max(0.0), ..l.title }, t.label, FontRole::Body, text, Align::Left);
     let state = t.detail.as_deref().unwrap_or(if t.on { "On" } else { "Off" });
     c.text(Rect { w: (l.state.w - chevron_w).max(0.0), ..l.state }, state.to_string(), FontRole::Small, muted, Align::Left);
     if t.page.is_some() {
-        c.text(Rect::new(r.right() - 8.0 - chevron_w, r.y, chevron_w, r.h), "›", FontRole::Body, muted, Align::Center);
+        c.text(Rect::new(r.right() - 18.0, r.y, 12.0, r.h), "›", FontRole::Body, muted, Align::Center);
         // The icon toggles; the rest of the tile drills down (topmost hit wins).
         let icon_hit = Rect::new(r.x, r.y, l.icon.right() + 6.0 - r.x, r.h);
         c.hit(icon_hit, t.action.clone());
@@ -498,7 +503,7 @@ fn sound(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
     let audio = &v.snap.audio;
     let g = Rect::new(PAD, y, IW, ROW_H * 2.0);
     group(c, g);
-    let device = if audio.device_name.is_empty() { "Speakers" } else { audio.device_name.as_str() };
+    let device = crate::sound_flyout::active_output_name(v.mixer, v.snap);
     let row = ListRow { label: device, icon: Some(GLYPH_SPEAKER), ..Default::default() };
     let style = ListRowStyle { value: Some("›"), separator: true, ..Default::default() };
     row.draw(c, Rect::new(PAD, y, IW, ROW_H), style, Some(CcAction::Page(CcPage::Sound)));
@@ -549,28 +554,30 @@ fn display(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
 
 fn now_playing(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
     let Some(np) = v.cc.now_playing.as_ref() else { return y };
-    let g = Rect::new(PAD, y, IW, ART + 24.0);
+    let card_h = 92.0;
+    let g = Rect::new(PAD, y, IW, card_h);
     group(c, g);
-    let art = Rect::new(PAD + 12.0, y + 12.0, ART, ART);
+    let art = Rect::new(PAD + 12.0, y + (card_h - ART) * 0.5, ART, ART);
     let px = aether_audio::smtc::ART_PX;
     match np.art.as_ref().filter(|a| a.len() >= (px * px * 4) as usize) {
         Some(bgra) => {
-            c.bitmap_rounded(art, 8.0, BitmapData { key: np.gen ^ 0xA27, width: px, height: px, bgra: bgra.clone() });
+            c.bitmap_cover(art, 8.0, BitmapData { key: np.gen ^ 0xA27, width: px, height: px, bgra: bgra.clone() });
         }
         None => {
-            let (fill, ink) = (c.pal.pill_hover, c.pal.muted);
+            let (fill, ink) = (c.pal.pill_hover, c.pal.readable_muted(c.pal.pill_hover));
             c.fill(art, 8.0, fill);
             c.text(art, GLYPH_MUSIC, FontRole::Icon, ink, Align::Center);
         }
     }
     let x = art.right() + 12.0;
     let tw = (PAD + IW - 12.0 - x).max(0.0);
-    let (text, muted) = (c.pal.text, c.pal.muted);
+    let text = c.pal.text;
+    let muted = c.pal.readable_muted(c.pal.pill_bg);
     let title = if np.title.is_empty() { &*np.app } else { &*np.title };
-    c.text(Rect::new(x, y + 12.0, tw, 20.0), title, FontRole::Body, text, Align::Left);
+    c.text(Rect::new(x, y + 10.0, tw, 20.0), title, FontRole::BodyBold, text, Align::Left);
     let sub = if np.artist.is_empty() { &*np.app } else { &*np.artist };
-    c.text(Rect::new(x, y + 32.0, tw, 18.0), sub, FontRole::Small, muted, Align::Left);
-    let by = y + 12.0 + ART - 32.0;
+    c.text(Rect::new(x, y + 30.0, tw, 18.0), sub, FontRole::Small, muted, Align::Left);
+    let by = y + card_h - 36.0;
     let mut bx = x;
     let playing = np.status == PlaybackStatus::Playing;
     use aether_types::media_caps::{NEXT, PLAY_PAUSE, PREV};
@@ -580,7 +587,7 @@ fn now_playing(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
         (NEXT, GLYPH_NEXT, MediaCmd::Next),
     ] {
         if np.can(cap) {
-            let r = Rect::new(bx, by, 32.0, 32.0);
+            let r = Rect::new(bx, by, 32.0, 28.0);
             let a = CcAction::Media(cmd);
             let s = v.fx.press.scale(a.key());
             c.with_transform(r, s, (0.0, 0.0), |c| icon_button(c, r, glyph, a));
@@ -590,50 +597,64 @@ fn now_playing(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
     g.bottom()
 }
 
+fn measure_small(tokens: &DesignTokens, text: &str) -> f32 {
+    if let Ok(gfx) = aether_ui::overlay::thread_gfx() {
+        return gfx.measure(tokens, text, FontRole::Small).ceil() + 4.0;
+    }
+    (text.chars().count() as f32 * tokens.small_size * 0.68).ceil() + 6.0
+}
+
 fn footer(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
     let s = v.snap;
     let h = 32.0;
-    let parts = [("CPU", s.cpu.usage_pct), ("RAM", s.memory.usage_pct), ("GPU", s.gpu.load_pct)];
-    let mut x = PAD;
-    let summary_start = x;
-    for (i, (name, pct)) in parts.iter().enumerate() {
-        let text = format!("{name} {pct:.0}%");
-        let w = text.chars().count() as f32 * c.tokens.small_size * 0.58 + 2.0;
-        let ink = load_ink(c, *pct);
-        c.text(Rect::new(x, y, w, h), text, FontRole::Small, ink, Align::Left);
-        x += w;
-        if i + 1 < parts.len() {
-            let muted = c.pal.muted;
-            c.text(Rect::new(x, y, 12.0, h), "·", FontRole::Small, muted, Align::Center);
-            x += 12.0;
-        }
-    }
-    c.hit(Rect::new(summary_start, y, x - summary_start, h), CcAction::Metrics);
     let power = Rect::new(PAD + IW - 32.0, y, 32.0, 32.0);
     let settings = Rect::new(power.x - 4.0 - 32.0, y, 32.0, 32.0);
     icon_button(c, power, GLYPH_POWER, CcAction::Page(CcPage::Power));
     icon_button(c, settings, GLYPH_SETTINGS, CcAction::Settings);
+    let mut right_edge = settings.x - 8.0;
     if let Some(b) = v.cc.battery {
-        let ink = if b.pct <= 10 && !b.plugged { c.pal.crit } else { c.pal.muted };
+        let ink = if b.pct <= 10 && !b.plugged { c.pal.crit } else { c.pal.readable_muted(c.pal.panel_bg) };
         let label = format!("{}%", b.pct);
-        let bw = 52.0;
-        let br = Rect::new(settings.x - 8.0 - bw, y, bw, h);
+        let lw = measure_small(&c.tokens, &label);
+        let bw = 20.0 + lw;
+        let br = Rect::new(right_edge - bw, y, bw, h);
         c.text(Rect::new(br.x, y, 18.0, h), GLYPH_BATTERY, FontRole::Icon, ink, Align::Left);
-        c.text(Rect::new(br.x + 20.0, y, bw - 20.0, h), label, FontRole::Small, ink, Align::Left);
+        c.text(Rect::new(br.x + 20.0, y, lw, h), label, FontRole::Small, ink, Align::Left);
+        right_edge = br.x - 8.0;
     }
+    let parts = [("CPU", s.cpu.usage_pct), ("RAM", s.memory.usage_pct), ("GPU", s.gpu.load_pct)];
+    let mut x = PAD;
+    let summary_start = x;
+    let muted_dot = c.pal.readable_muted(c.pal.panel_bg);
+    for (i, (name, pct)) in parts.iter().enumerate() {
+        let text = format!("{name} {pct:.0}%");
+        let w = measure_small(&c.tokens, &text).min((right_edge - x).max(0.0));
+        if w < 12.0 {
+            break;
+        }
+        let ink = load_ink(c, *pct);
+        c.text(Rect::new(x, y, w, h), text, FontRole::Small, ink, Align::Left);
+        x += w;
+        if i + 1 < parts.len() && x + 12.0 < right_edge {
+            c.text(Rect::new(x, y, 10.0, h), "·", FontRole::Small, muted_dot, Align::Center);
+            x += 10.0;
+        }
+    }
+    c.hit(Rect::new(summary_start, y, (x - summary_start).max(1.0), h), CcAction::Metrics);
     y + h
 }
 
 // ---- Pages -----------------------------------------------------------------------------------
 
 /// `‹` back button, page title and an optional trailing control; returns the y below it.
-fn page_header(c: &mut Canvas<CcAction>, title: &str, trailing: impl FnOnce(&mut Canvas<CcAction>, Rect)) -> f32 {
-    let back = Rect::new(PAD - 4.0, PAD, 32.0, 32.0);
+fn page_header(c: &mut Canvas<CcAction>, scroll: f32, title: &str, trailing: impl FnOnce(&mut Canvas<CcAction>, Rect)) -> f32 {
+    let top = PAD - scroll;
+    let back = Rect::new(PAD - 4.0, top, 32.0, 32.0);
     icon_button(c, back, GLYPH_BACK, CcAction::Page(CcPage::Main));
     let text = c.pal.text;
-    c.text(Rect::new(back.right() + 4.0, PAD, IW - 120.0, 32.0), title, FontRole::Title, text, Align::Left);
-    trailing(c, Rect::new(PAD + IW - 112.0, PAD, 112.0, 32.0));
-    PAD + 32.0
+    c.text(Rect::new(back.right() + 4.0, top, IW - 120.0, 32.0), title, FontRole::Title, text, Align::Left);
+    trailing(c, Rect::new(PAD + IW - 112.0, top, 112.0, 32.0));
+    top + 32.0
 }
 
 /// Radio switch right-aligned in `slot`.
@@ -671,7 +692,7 @@ fn wifi_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
     let on = radio.is_some_and(|w| w.state == RadioState::On);
     let can = radio.is_some_and(|w| w.can_toggle);
     let d = v.detail;
-    let mut y = page_header(c, "Wi-Fi", |c, slot| {
+    let mut y = page_header(c, v.ui.scroll, "Wi-Fi", |c, slot| {
         radio_switch(c, v, slot, RadioKind::WiFi, on, can);
         if on {
             let scan = Rect::new(slot.right() - Toggle::size(&c.tokens).0 - 8.0 - 32.0, slot.y, 32.0, 32.0);
@@ -698,14 +719,8 @@ fn wifi_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
         let text = if d.wifi_scanning || !d.wifi_loaded { "Searching…" } else { "No networks found" };
         return muted_row(c, y, text);
     }
-    let y0 = y;
-    let rows: f32 = nets.iter().map(|n| if v.ui.wifi_sel.as_deref() == Some(&*n.ssid) { ROW_H + expand_h(n, v.ui) } else { ROW_H }).sum();
-    let g = Rect::new(PAD, y, IW, rows);
-    group(c, g);
-    for (i, n) in nets.iter().enumerate() {
-        let selected = v.ui.wifi_sel.as_deref() == Some(&*n.ssid);
-        let busy = d.wifi_connecting.as_deref() == Some(&*n.ssid);
-        let detail = if busy {
+    let net_detail = |n: &WifiNetwork| -> &'static str {
+        if d.wifi_connecting.as_deref() == Some(&*n.ssid) {
             "Connecting…"
         } else if n.connected {
             "Connected"
@@ -713,20 +728,36 @@ fn wifi_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
             "Saved"
         } else {
             ""
-        };
+        }
+    };
+    let net_row_h = |n: &WifiNetwork| if net_detail(n).is_empty() { ROW_H } else { 54.0 };
+    let y0 = y;
+    let rows: f32 = nets
+        .iter()
+        .map(|n| {
+            let rh = net_row_h(n);
+            if v.ui.wifi_sel.as_deref() == Some(&*n.ssid) { rh + expand_h(n, v.ui) } else { rh }
+        })
+        .sum();
+    let g = Rect::new(PAD, y, IW, rows);
+    group(c, g);
+    for (i, n) in nets.iter().enumerate() {
+        let selected = v.ui.wifi_sel.as_deref() == Some(&*n.ssid);
+        let detail = net_detail(n);
+        let rh = net_row_h(n);
         let row = ListRow { label: &n.ssid, detail, icon: Some(signal_glyph(n.signal)) };
-        let r = Rect::new(PAD, y, IW, ROW_H);
+        let r = Rect::new(PAD, y, IW, rh);
         let last = i + 1 == nets.len() && !selected;
         let secured = n.security != WifiSecurity::Open;
         let style = ListRowStyle { value: secured.then_some(GLYPH_LOCK), separator: !last && !selected, selected: n.connected, ..Default::default() };
         // The value glyph needs the icon font: draw it ourselves instead of as body text.
         let style = ListRowStyle { value: None, trailing_w: if secured { 20.0 } else { 0.0 }, ..style };
-        let out = row.draw(c, Rect { h: if detail.is_empty() { ROW_H } else { ROW_H }, ..r }, style, Some(CcAction::WifiSelect(n.ssid.clone())));
+        let out = row.draw(c, r, style, Some(CcAction::WifiSelect(n.ssid.clone())));
         if secured {
             let muted = c.pal.muted;
             c.text(out.trailing, GLYPH_LOCK, FontRole::Icon, muted, Align::Center);
         }
-        y += ROW_H;
+        y += rh;
         if selected {
             y = wifi_expanded(c, v, n, y, i + 1 == nets.len());
         }
@@ -808,7 +839,7 @@ fn bt_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
     let on = radio.is_some_and(|b| b.state == RadioState::On);
     let can = radio.is_some_and(|b| b.can_toggle);
     let d = v.detail;
-    let mut y = page_header(c, "Bluetooth", |c, slot| radio_switch(c, v, slot, RadioKind::Bluetooth, on, can));
+    let mut y = page_header(c, v.ui.scroll, "Bluetooth", |c, slot| radio_switch(c, v, slot, RadioKind::Bluetooth, on, can));
     y += GROUP_GAP;
     if radio.is_some() && !on {
         y = muted_row(c, y, "Bluetooth is off");
@@ -859,7 +890,7 @@ fn bt_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
 }
 
 fn sound_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
-    let mut y = page_header(c, "Sound", |_, _| {});
+    let mut y = page_header(c, v.ui.scroll, "Sound", |_, _| {});
     let audio = &v.snap.audio;
     // Output: device picker + master volume.
     y = header(c, y + GROUP_GAP, "Output", None);
@@ -925,7 +956,7 @@ fn sound_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
 }
 
 fn display_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
-    let mut y = page_header(c, "Display", |_, _| {});
+    let mut y = page_header(c, v.ui.scroll, "Display", |_, _| {});
     if !v.cc.displays.is_empty() {
         y = header(c, y + GROUP_GAP, "Brightness", None);
         let g = Rect::new(PAD, y, IW, ROW_H * v.cc.displays.len() as f32);
@@ -981,7 +1012,7 @@ const MODE_LABELS: [&str; 3] = ["Efficiency", "Balanced", "Performance"];
 const MODES: [PowerMode; 3] = [PowerMode::BestEfficiency, PowerMode::Balanced, PowerMode::BestPerformance];
 
 fn power_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
-    let mut y = page_header(c, "Power", |_, _| {});
+    let mut y = page_header(c, v.ui.scroll, "Power", |_, _| {});
     // Power mode overlay: hidden when the machine does not support it.
     if let Some(mode) = v.detail.power_mode {
         y = header(c, y + GROUP_GAP, "Power mode", None);
@@ -1110,9 +1141,13 @@ fn open_at(anchor: aether_ui::Anchor, page: Option<CcPage>) {
     if crate::app::shared().game_focus() != crate::worker::GAME_FOCUS_NONE {
         return;
     }
+    crate::sound_flyout::hide();
+    crate::keyboard_flyout::hide();
     crate::today::hide();
     crate::quick_captures::hide();
     crate::background_apps::hide();
+    crate::gaming_flyout::hide();
+    crate::ai_flyout::hide();
     let owner = pop::owner();
     let power = aether_system::power::caps();
     let page = page.unwrap_or_default();
@@ -1148,6 +1183,12 @@ pub fn hide() {
     if was == Some(true) {
         crate::app::shared().set_cc_open(false, None);
     }
+}
+
+/// Drops Control Center popover state and destroys the shared popover message owner before OLE / COM teardown.
+pub fn teardown() {
+    with_state(|s| *s = State::default());
+    pop::teardown_owner();
 }
 
 /// Drops transient state: drag, typed key (wiped), lock.
@@ -1225,12 +1266,20 @@ fn render() {
         }
         s.fx.sync_thumbs(&thumbs);
         s.fx.sync_values(&slider_rests(&cc, &mixer, &snap));
+        let max_h = p.max_height_dip().unwrap_or(720.0).max(240.0);
         let view = CcView { cc: &cc, mixer: &mixer, snap: &snap, detail: &detail, ui: &s.ui, fx: &s.fx, power: s.power };
-        let (content, h) = build(&view, &tokens, p.mouse);
+        let (mut content, h) = build(&view, &tokens, p.mouse);
+        let max_scroll = (h - max_h).max(0.0);
+        if s.ui.scroll > max_scroll {
+            s.ui.scroll = max_scroll;
+            let view = CcView { cc: &cc, mixer: &mixer, snap: &snap, detail: &detail, ui: &s.ui, fx: &s.fx, power: s.power };
+            content = build(&view, &tokens, p.mouse).0;
+        }
+        let visible_h = h.min(max_h);
         // Cross-fade between pages; the card keeps its height until the old content is gone.
         let canvas = if s.fx.swap.is_moving() {
             let mut c: Canvas<CcAction> = Canvas::new((*tokens).clone(), p.mouse);
-            let area = Rect::new(0.0, 0.0, WIDTH, h.max(s.height));
+            let area = Rect::new(0.0, 0.0, WIDTH, visible_h.max(s.height));
             s.fx.swap.draw(&mut c, area, |c| {
                 c.cmds.extend(content.cmds);
                 c.hits.extend(content.hits);
@@ -1240,7 +1289,7 @@ fn render() {
             content
         };
         if !s.fx.swap.is_moving() || s.fx.swap.past_midpoint() || s.height <= 0.0 {
-            s.height = h;
+            s.height = visible_h;
         }
         let dirty = s.dirty.take();
         p.present_dirty(&tokens, canvas, (WIDTH, s.height), dirty);
@@ -1368,7 +1417,22 @@ fn pump() {
                 }
                 redraw = true;
             }
-            Input::Wheel(_) | Input::RightUp(..) => {}
+            Input::Wheel(delta) => {
+                redraw |= with_state(|s| {
+                    let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(720.0);
+                    // Only scroll when the card is tall enough to clip.
+                    let step = -(delta as f32 / 120.0) * ROW_H;
+                    let next = (s.ui.scroll + step).max(0.0);
+                    let changed = (next - s.ui.scroll).abs() > 0.5 && (s.height >= max_h - 1.0 || s.ui.scroll > 0.0);
+                    if changed {
+                        s.ui.scroll = next;
+                        s.dirty = None;
+                    }
+                    changed
+                })
+                .unwrap_or(false);
+            }
+            Input::RightUp(..) => {}
         }
     }
     if dismissed {
@@ -1490,7 +1554,7 @@ fn activate(a: CcAction) -> bool {
         CcAction::Media(cmd) => shared.control_command(ControlCommand::Media(cmd)),
         CcAction::Metrics => {
             hide();
-            crate::hub_window::show(HubTab::Metrics);
+            crate::app::open_hub_tab(HubTab::Metrics);
             return false;
         }
         CcAction::Settings => {
@@ -1572,20 +1636,18 @@ fn activate(a: CcAction) -> bool {
 /// Esc-as-back hook), and bar-pill anchors. All popovers on the thread share one `Gfx`
 /// ([`aether_ui::overlay::thread_gfx`]).
 pub(crate) mod pop {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::sync::Arc;
 
     use aether_types::{DesignTokens, SecretString};
     use aether_ui::scene::{Canvas, Cmd, Rect};
     use aether_ui::{Anchor, OverlayEvent, PopoverHost};
     use windows::core::w;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, CreateWindowExW, DefWindowProcW, GetWindowLongPtrW, PostMessageW, RegisterClassW, SetWindowLongPtrW,
-        GWLP_WNDPROC, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_KEYDOWN, WM_NCDESTROY, WM_RBUTTONUP, WM_TIMER,
-        WNDCLASSW, WNDPROC,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_TIMER,
+        WNDCLASSW,
     };
 
     use crate::bar_ui::HitAction;
@@ -1602,6 +1664,14 @@ pub(crate) mod pop {
     pub const MSG_DATA: u32 = WM_APP + 0x106;
     /// Quick Captures context menu input.
     pub const MSG_QC_MENU: u32 = WM_APP + 0x107;
+    /// Dedicated Sound & Media popover input.
+    pub const MSG_SOUND: u32 = WM_APP + 0x108;
+    /// Dedicated Keyboard Layout switcher popover input.
+    pub const MSG_KB: u32 = WM_APP + 0x109;
+    /// Dedicated Gaming (+ conditional OBS) popover input.
+    pub const MSG_GAMING: u32 = WM_APP + 0x10A;
+    /// Dedicated AI Usage popover input.
+    pub const MSG_AI: u32 = WM_APP + 0x10B;
 
     thread_local! {
         static OWNER: Cell<isize> = const { Cell::new(0) };
@@ -1642,6 +1712,20 @@ pub(crate) mod pop {
         Some(hwnd)
     }
 
+    /// Destroys the shared message-only popover owner window on shell teardown.
+    pub fn teardown_owner() {
+        let raw = OWNER.with(|o| o.replace(0));
+        if raw != 0 {
+            if let Some(s) = crate::worker::current() {
+                s.set_pop_owner(None);
+            }
+            // SAFETY: message-only window created on this UI thread.
+            unsafe {
+                let _ = DestroyWindow(HWND(raw as *mut _));
+            }
+        }
+    }
+
     extern "system" fn owner_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             MSG_CC => super::pump(),
@@ -1651,9 +1735,14 @@ pub(crate) mod pop {
             MSG_QC => crate::quick_captures::pump(),
             MSG_QC_MENU => crate::quick_captures::pump_menu(),
             MSG_TRAY => crate::background_apps::pump(),
+            MSG_SOUND => crate::sound_flyout::pump(),
+            MSG_KB => crate::keyboard_flyout::pump(),
+            MSG_GAMING => crate::gaming_flyout::pump(),
+            MSG_AI => crate::ai_flyout::pump(),
             MSG_DATA => match wp.0 {
                 crate::worker::POP_DATA_QUICK_THUMBS => crate::quick_captures::refresh(),
                 crate::worker::POP_DATA_TRAY => crate::background_apps::refresh(),
+                crate::worker::POP_DATA_SOUND => crate::sound_flyout::refresh(),
                 crate::background_apps::DATA_PEEK => crate::background_apps::peek(),
                 _ => {}
             },
@@ -1684,7 +1773,7 @@ pub(crate) mod pop {
         Dismissed,
     }
 
-    /// Converts a raw (card-local physical pixel) popover event; `None` for motion bookkeeping.
+        /// Converts a raw (card-local physical pixel) popover event; `None` for motion bookkeeping.
     pub fn map_event(ev: OverlayEvent, scale: f32, dt: f32) -> Option<Input> {
         let s = if scale.is_finite() && scale > 0.25 { scale } else { 1.0 };
         let p = |x: i32, y: i32| (x as f32 / s, y as f32 / s);
@@ -1701,76 +1790,20 @@ pub(crate) mod pop {
                 let (x, y) = p(x, y);
                 Input::Up(x, y)
             }
+            OverlayEvent::RightUp(x, y) => {
+                let (x, y) = p(x, y);
+                Input::RightUp(x, y)
+            }
+            OverlayEvent::RightDown(_, _) | OverlayEvent::Char(_) | OverlayEvent::TransitDone => return None,
             OverlayEvent::MouseLeave => Input::Leave,
             OverlayEvent::Wheel(d) => Input::Wheel(d),
             OverlayEvent::Key(k) => Input::Key(k),
             OverlayEvent::Dismiss => Input::Dismissed,
             OverlayEvent::Frame => Input::Frame(if dt.is_finite() { dt.clamp(0.0, 0.05) } else { 0.05 }),
-            OverlayEvent::TransitDone => return None,
         })
     }
 
-    /// Popover window subclass state (right clicks and Esc-as-back; the overlay window itself
-    /// only reports left-button and key events).
-    struct Sub {
-        hwnd: isize,
-        orig: isize,
-        owner: isize,
-        msg: u32,
-        esc_back: bool,
-        right: Vec<(i32, i32)>,
-        back: bool,
-    }
-
-    thread_local! {
-        static SUBS: RefCell<Vec<Sub>> = const { RefCell::new(Vec::new()) };
-    }
-
-    const VK_ESCAPE: usize = 0x1B;
-
-    extern "system" fn sub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        let raw = hwnd.0 as isize;
-        let found = SUBS.with(|s| {
-            let mut s = s.borrow_mut();
-            let i = s.iter().position(|x| x.hwnd == raw)?;
-            let sub = &mut s[i];
-            let post = match msg {
-                WM_RBUTTONUP => {
-                    let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
-                    // SAFETY: our own window.
-                    let _ = unsafe { ClientToScreen(hwnd, &mut pt) };
-                    sub.right.push((pt.x, pt.y));
-                    true
-                }
-                WM_KEYDOWN if wp.0 == VK_ESCAPE && sub.esc_back => {
-                    sub.back = true;
-                    true
-                }
-                _ => false,
-            };
-            let out = (sub.orig, post.then_some((sub.owner, sub.msg)));
-            if msg == WM_NCDESTROY {
-                s.remove(i);
-            }
-            Some(out)
-        });
-        let Some((orig, post)) = found else {
-            // SAFETY: unknown window (already unhooked): default handling.
-            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
-        };
-        if let Some((owner, m)) = post {
-            // SAFETY: posting to our own owner window.
-            unsafe {
-                let _ = PostMessageW(Some(HWND(owner as *mut _)), m, WPARAM(0), LPARAM(0));
-            }
-            return LRESULT(0);
-        }
-        // SAFETY: `orig` is the window's previous procedure, read with GetWindowLongPtrW.
-        unsafe {
-            let prev: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig);
-            CallWindowProcW(prev, hwnd, msg, wp, lp)
-        }
-    }
+    const VK_ESCAPE: u16 = 0x1B;
 
     /// Whether Ctrl is held right now.
     pub fn ctrl_down() -> bool {
@@ -1863,13 +1896,7 @@ pub(crate) mod pop {
         /// Esc reports [`Input::Back`] instead of closing (sub-pages, focused fields).
         pub fn set_esc_back(&mut self, on: bool) {
             self.esc_back = on;
-            if let Some(h) = self.host.hwnd() {
-                SUBS.with(|s| {
-                    if let Some(sub) = s.borrow_mut().iter_mut().find(|x| x.hwnd == h.0 as isize) {
-                        sub.esc_back = on;
-                    }
-                });
-            }
+            self.host.set_esc_closes(!on);
         }
 
         /// Paced content frames while `on` (release as soon as everything settles: 0 Hz).
@@ -1908,65 +1935,31 @@ pub(crate) mod pop {
             if r.is_err() {
                 return;
             }
-            if let Some(r) = self.host.card_rect() {
-                let w = (r.right - r.left) as f32;
-                if w > 0.0 && size.0 > 0.0 {
-                    self.scale = w / size.0;
-                }
-            }
+            // Use the monitor's true DPI scale (never `card_w / size.0`, which drifts when clamped).
+            self.scale = self.host.scale();
             self.hits = canvas.hits;
             self.last = canvas.cmds;
-            self.hook();
         }
 
-        /// Subclasses the popover window once it exists (right clicks, Esc-as-back).
-        fn hook(&mut self) {
-            let Some(h) = self.host.hwnd() else { return };
-            let raw = h.0 as isize;
-            if SUBS.with(|s| s.borrow().iter().any(|x| x.hwnd == raw)) {
-                return;
-            }
-            let Some(o) = owner() else { return };
-            // SAFETY: replaces our own popover window's procedure; the previous one is chained.
-            let orig = unsafe {
-                let orig = GetWindowLongPtrW(h, GWLP_WNDPROC);
-                SetWindowLongPtrW(h, GWLP_WNDPROC, sub_proc as *const () as usize as isize);
-                orig
-            };
-            SUBS.with(|s| {
-                s.borrow_mut().push(Sub {
-                    hwnd: raw,
-                    orig,
-                    owner: o.0 as isize,
-                    msg: self.msg,
-                    esc_back: self.esc_back,
-                    right: Vec::new(),
-                    back: false,
-                })
-            });
+        /// Maximum height in DIPs available on the current anchor's monitor work area.
+        #[allow(dead_code)]
+        pub fn max_height_dip(&self) -> Option<f32> {
+            self.host.max_height_dip()
         }
 
-        /// Drains queued input in card-local DIPs.
+        /// Drains queued input in card-local DIPs (preserving exact chronological order).
         pub fn inputs(&mut self) -> Vec<Input> {
             let scale = self.scale;
             let dt = self.host.frame_dt();
-            let mut out: Vec<Input> = self.host.pump().into_iter().filter_map(|ev| map_event(ev, scale, dt)).collect();
-            let Some(h) = self.host.hwnd() else { return out };
-            let (right, back) = SUBS.with(|s| {
-                let mut s = s.borrow_mut();
-                s.iter_mut()
-                    .find(|x| x.hwnd == h.0 as isize)
-                    .map(|x| (std::mem::take(&mut x.right), std::mem::take(&mut x.back)))
-                    .unwrap_or_default()
-            });
-            if let Some(card) = self.host.card_rect().filter(|_| self.is_visible()) {
-                let s = if scale > 0.25 { scale } else { 1.0 };
-                out.extend(right.into_iter().map(|(x, y)| Input::RightUp((x - card.left) as f32 / s, (y - card.top) as f32 / s)));
-            }
-            if back && self.is_visible() {
-                out.push(Input::Back);
-            }
-            out
+            let esc_back = self.esc_back;
+            self.host
+                .pump()
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    OverlayEvent::Key(VK_ESCAPE) if esc_back => Some(Input::Back),
+                    other => map_event(other, scale, dt),
+                })
+                .collect()
         }
 
         /// Topmost hit target at `p`.
@@ -1976,6 +1969,14 @@ pub(crate) mod pop {
 
         pub fn hit_at_mouse(&self) -> Option<(Rect, A)> {
             self.mouse.and_then(|p| self.hit_at(p))
+        }
+
+        pub fn hit_count(&self) -> usize {
+            self.hits.len()
+        }
+
+        pub fn hit_action_at_index(&self, i: usize) -> Option<A> {
+            self.hits.get(i).map(|(_, a)| a.clone())
         }
 
         /// Card-local DIP rect to screen pixels.
@@ -2029,7 +2030,8 @@ pub(crate) mod pop {
                     | Cmd::FillRectLive { rect, radius, .. }
                     | Cmd::StrokeRectLive { rect, radius, .. }
                     | Cmd::GradRectLive { rect, radius, .. }
-                    | Cmd::BitmapRounded { rect, radius, .. } => {
+                    | Cmd::BitmapRounded { rect, radius, .. }
+                    | Cmd::BitmapCover { rect, radius, .. } => {
                         assert!(*radius <= 0.4 * rect.w.min(rect.h) + 1e-3, "circle-free: {cmd:?}");
                     }
                     _ => {}
@@ -2224,7 +2226,7 @@ mod tests {
         let at = |p: (f32, f32)| c.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, a)| a.clone());
         assert_eq!(at((l.icon.x + 4.0, l.icon.y + 4.0)), Some(wifi.action));
         assert_eq!(at((r.right() - 10.0, r.y + 10.0)), Some(CcAction::Page(CcPage::WiFi)));
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::BitmapRounded { rect, .. } if rect.w == ART && rect.h == ART)));
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::BitmapRounded { rect, .. } | Cmd::BitmapCover { rect, .. } if rect.w == ART && rect.h == ART)));
         assert_clean(&c, h);
     }
 

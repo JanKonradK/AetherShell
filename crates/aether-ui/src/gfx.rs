@@ -45,6 +45,7 @@ struct FormatKey {
     size_tenths: u32,
     weight: u16,
     role: FontRole,
+    wrap: bool,
 }
 
 /// Device-independent Direct2D & DirectWrite factories plus dynamic token-keyed text formats.
@@ -52,6 +53,8 @@ pub struct Gfx {
     pub factory: ID2D1Factory,
     pub dwrite: IDWriteFactory,
     round_caps: ID2D1StrokeStyle,
+    /// OpenType tabular figures (`tnum`) applied to body/small/bar text so live numbers stay aligned.
+    tabular: Option<IDWriteTypography>,
     ui_fallback: &'static str,
     mono_fallback: &'static str,
     icon_fallback: &'static str,
@@ -88,10 +91,18 @@ impl Gfx {
             let ui_fallback = pick_family_static(&dwrite, &["Segoe UI Variable Text", "Segoe UI"]);
             let mono_fallback = pick_family_static(&dwrite, &["Cascadia Mono", "Consolas"]);
             let icon_fallback = pick_family_static(&dwrite, &["Segoe Fluent Icons", "Segoe MDL2 Assets"]);
+            let tabular = dwrite.CreateTypography().ok().filter(|typo| {
+                typo.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                })
+                .is_ok()
+            });
             Ok(Self {
                 factory,
                 dwrite,
                 round_caps,
+                tabular,
                 ui_fallback,
                 mono_fallback,
                 icon_fallback,
@@ -142,14 +153,24 @@ impl Gfx {
         }
     }
 
-    fn format_key(&self, tokens: &DesignTokens, role: FontRole, text_hint: &str) -> (FormatKey, f32) {
+    fn format_key(&self, tokens: &DesignTokens, role: FontRole, text_hint: &str, wrap: bool) -> (FormatKey, f32) {
         let (family, size, weight) = self.resolve_spec(tokens, role, text_hint);
-        let key = FormatKey { family, size_tenths: (size * 10.0).round().max(80.0) as u32, weight, role };
+        let key = FormatKey { family, size_tenths: (size * 10.0).round().max(80.0) as u32, weight, role, wrap };
         (key, size)
     }
 
     pub fn text_format(&self, tokens: &DesignTokens, role: FontRole, text_hint: &str) -> Option<IDWriteTextFormat> {
-        let (key, size) = self.format_key(tokens, role, text_hint);
+        self.text_format_wrapped(tokens, role, text_hint, false)
+    }
+
+    fn text_format_wrapped(
+        &self,
+        tokens: &DesignTokens,
+        role: FontRole,
+        text_hint: &str,
+        wrap: bool,
+    ) -> Option<IDWriteTextFormat> {
+        let (key, size) = self.format_key(tokens, role, text_hint, wrap);
         let (raw_family, weight) = (key.family.clone(), key.weight);
         let fallback = match role {
             FontRole::Mono | FontRole::MonoBig => self.mono_fallback,
@@ -180,8 +201,13 @@ impl Gfx {
                 size,
                 w!("en-us"),
             ).ok()?;
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if wrap {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            } else {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
             if let Ok(sign) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
                 let trim = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
@@ -204,7 +230,7 @@ impl Gfx {
             .get_or_build(key, || unsafe { squircle_geometry(&self.factory, key).ok() })
     }
 
-    /// Cached single-line layout of `text` in a `w x h` box (same result as `DrawText` in that box).
+    /// Cached layout of `text` in a `w x h` box (`wrap = true` enables multi-line word wrapping).
     fn text_layout(
         &self,
         tokens: &DesignTokens,
@@ -212,12 +238,13 @@ impl Gfx {
         text: &str,
         align: Align,
         (w, h): (f32, f32),
+        wrap: bool,
     ) -> Option<IDWriteTextLayout> {
         if !(w.is_finite() && h.is_finite()) {
             return None;
         }
         let q = |v: f32| (v.max(0.0) * SQUIRCLE_QUANT).round().min((MEASURE_BOX - 1) as f32) as u32;
-        self.layout_entry(tokens, role, text, align, (q(w), q(h))).map(|(l, _)| l)
+        self.layout_entry(tokens, role, text, align, (q(w), q(h)), wrap).map(|(l, _)| l)
     }
 
     /// Cached layout (and, for measure boxes, its width). A hit hashes and compares in place:
@@ -229,15 +256,16 @@ impl Gfx {
         text: &str,
         align: Align,
         (w, h): (u32, u32),
+        wrap: bool,
     ) -> Option<(IDWriteTextLayout, f32)> {
-        let format = self.format_key(tokens, role, text).0;
+        let format = self.format_key(tokens, role, text, wrap).0;
         let hash = LayoutCache::hash(&format, text, align, w, h);
         if let Some(hit) = self.layouts.lock().get(hash, &format, text, align, (w, h)) {
             crate::diag::bump(&crate::diag::LAYOUT_HITS);
             return Some(hit);
         }
         crate::diag::bump(&crate::diag::LAYOUT_MISSES);
-        let fmt = self.text_format(tokens, role, text)?;
+        let fmt = self.text_format_wrapped(tokens, role, text, wrap)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let measure = w == MEASURE_BOX;
         let (bw, bh) = if measure { (10_000.0, 100.0) } else { (w as f32 / SQUIRCLE_QUANT, h as f32 / SQUIRCLE_QUANT) };
@@ -249,6 +277,12 @@ impl Gfx {
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             });
+            if matches!(role, FontRole::Body | FontRole::BodyBold | FontRole::Small | FontRole::Bar) {
+                if let Some(typo) = &self.tabular {
+                    let range = DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 };
+                    let _ = l.SetTypography(typo, range);
+                }
+            }
             let mut m = DWRITE_TEXT_METRICS::default();
             let width = if measure && l.GetMetrics(&mut m).is_ok() { m.widthIncludingTrailingWhitespace } else { 0.0 };
             (l, width)
@@ -283,7 +317,7 @@ impl Gfx {
     /// Single-line advance width of `text` in DIPs (trailing whitespace included). Backed by the
     /// layout cache: a repeated measure is a hash lookup with zero heap allocations.
     pub fn measure(&self, tokens: &DesignTokens, text: &str, role: FontRole) -> f32 {
-        self.layout_entry(tokens, role, text, Align::Left, (MEASURE_BOX, MEASURE_BOX)).map_or(0.0, |(_, w)| w)
+        self.layout_entry(tokens, role, text, Align::Left, (MEASURE_BOX, MEASURE_BOX), false).map_or(0.0, |(_, w)| w)
     }
 
     pub fn measure_prefix(&self, tokens: &DesignTokens, text: &str, char_idx: usize, role: FontRole) -> f32 {
@@ -488,12 +522,38 @@ impl TargetResources {
         Some(brush.clone())
     }
 
+    /// Clamped brush aspect-preserving center-cropped ("cover") into local `(0, 0)-(w, h)`.
+    unsafe fn bitmap_brush_cover(&mut self, rt: &ID2D1RenderTarget, key: u64, w: f32, h: f32) -> Option<ID2D1BitmapBrush> {
+        let bmp = self.bitmaps.get(&key)?;
+        let size = bmp.GetSize();
+        if size.width <= 0.0 || size.height <= 0.0 || w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        if !self.bitmap_brushes.contains_key(&key) {
+            let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            let brush = rt.CreateBitmapBrush(bmp, Some(&props), None).ok()?;
+            self.bitmap_brushes.insert(key, brush);
+        }
+        let brush = self.bitmap_brushes.get(&key)?;
+        let s = (w / size.width).max(h / size.height);
+        let dx = (w - size.width * s) * 0.5;
+        let dy = (h - size.height * s) * 0.5;
+        brush.SetTransform(&(Matrix3x2::scale(s, s) * Matrix3x2::translation(dx, dy)));
+        Some(brush.clone())
+    }
+
     unsafe fn sync_bitmaps(&mut self, rt: &ID2D1RenderTarget, cmds: &[Cmd]) {
         if self.bitmaps.len() > MAX_BITMAPS {
             let wanted: HashSet<u64> = cmds
                 .iter()
                 .filter_map(|c| match c {
-                    Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } => Some(bitmap.key),
+                    Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } | Cmd::BitmapCover { bitmap, .. } => {
+                        Some(bitmap.key)
+                    }
                     _ => None,
                 })
                 .collect();
@@ -512,7 +572,9 @@ impl TargetResources {
         }
         for c in cmds {
             let bitmap = match c {
-                Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } => Some(bitmap),
+                Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } | Cmd::BitmapCover { bitmap, .. } => {
+                    Some(bitmap)
+                }
                 Cmd::BitmapLive { slot, gen, bitmap, .. } => {
                     self.sync_live(rt, *slot, *gen, bitmap);
                     None
@@ -668,7 +730,9 @@ pub fn render_cmds(
                         }
                     }
                 }
-                Cmd::Text { rect, text, role, color: col, align } => {
+                Cmd::Text { rect, text, role, color: col, align }
+                | Cmd::TextWrap { rect, text, role, color: col, align } => {
+                    let wrap = matches!(c, Cmd::TextWrap { .. });
                     // Glyphs at fractional scales miss DirectWrite's glyph cache (~2.5x the cost), so
                     // during brief scale motions text keeps its size and rides its box's anchor.
                     let scaled = stack.last().filter(|m| (m.M11 - 1.0).abs() > 1e-4).copied();
@@ -684,7 +748,7 @@ pub fn render_cmds(
                         }
                     };
                     let rect = &if *role == FontRole::Icon { snap_origin(rect, &m, dpi) } else { rect };
-                    if let Some(layout) = gfx.text_layout(tokens, *role, text, *align, (rect.w, rect.h)) {
+                    if let Some(layout) = gfx.text_layout(tokens, *role, text, *align, (rect.w, rect.h), wrap) {
                         brush.SetColor(&color(*col));
                         rt.DrawTextLayout(
                             vec2((rect.x, rect.y)),
@@ -710,6 +774,11 @@ pub fn render_cmds(
                 }
                 Cmd::BitmapRounded { rect, radius, bitmap } => {
                     if let Some(bb) = res.bitmap_brush(rt, bitmap.key, rect.w, rect.h) {
+                        fill_local(gfx, rt, rect, *radius, smoothing, &bb.into());
+                    }
+                }
+                Cmd::BitmapCover { rect, radius, bitmap } => {
+                    if let Some(bb) = res.bitmap_brush_cover(rt, bitmap.key, rect.w, rect.h) {
                         fill_local(gfx, rt, rect, *radius, smoothing, &bb.into());
                     }
                 }
@@ -742,6 +811,9 @@ pub fn render_cmds(
 }
 
 /// Apply Win11 dark frame and optional corner preference cleanly.
+///
+/// For frameless layered popups (`round == false`), also disables DWM show/hide transitions and
+/// non-client border painting so `SW_HIDE` never leaves a phantom DWM fade or border behind.
 pub fn apply_dwm_style(hwnd: HWND, round: bool) {
     let dark = BOOL(1);
     let pref = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
@@ -759,6 +831,22 @@ pub fn apply_dwm_style(hwnd: HWND, round: bool) {
             (&raw const pref).cast(),
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
+        if !round {
+            let disable = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const disable).cast(),
+                std::mem::size_of::<BOOL>() as u32,
+            );
+            let none_border = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const none_border).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
@@ -1387,10 +1475,13 @@ mod tests {
         assert!(gfx.measure(&tokens, "Wi-Fi 42%", FontRole::Title) > w);
         assert_eq!(gfx.measure(&tokens, "", FontRole::Body), 0.0);
         // Equal families share one interned string across roles.
-        let (a, b) = (gfx.format_key(&tokens, FontRole::Body, "x").0, gfx.format_key(&tokens, FontRole::Small, "x").0);
+        let (a, b) = (
+            gfx.format_key(&tokens, FontRole::Body, "x", false).0,
+            gfx.format_key(&tokens, FontRole::Small, "x", false).0,
+        );
         assert!(Arc::ptr_eq(&a.family, &b.family));
         // Draw layouts and measures of the same text are separate entries.
-        assert!(gfx.text_layout(&tokens, FontRole::Body, "Wi-Fi 42%", Align::Left, (100.0, 20.0)).is_some());
+        assert!(gfx.text_layout(&tokens, FontRole::Body, "Wi-Fi 42%", Align::Left, (100.0, 20.0), false).is_some());
         assert_eq!(gfx.layouts.lock().hot.len(), 5);
         // Bounded like the other caches.
         for i in 0..(3 * LAYOUT_GENERATION) {

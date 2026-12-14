@@ -532,7 +532,13 @@ impl CaptureCardHost {
                     };
                 }
             }
-            OverlayEvent::Key(_) | OverlayEvent::Wheel(_) | OverlayEvent::Frame | OverlayEvent::TransitDone => {}
+            OverlayEvent::RightDown(_, _)
+            | OverlayEvent::RightUp(_, _)
+            | OverlayEvent::Key(_)
+            | OverlayEvent::Char(_)
+            | OverlayEvent::Wheel(_)
+            | OverlayEvent::Frame
+            | OverlayEvent::TransitDone => {}
             OverlayEvent::Dismiss => return Some(CardAction::Dismiss),
         }
         None

@@ -35,6 +35,15 @@ thread_local! {
     static ACTIVE_MENU: RefCell<Option<IContextMenu3>> = const { RefCell::new(None) };
 }
 
+/// Releases any cached native shell context menu before COM teardown.
+pub fn clear_active_menu() {
+    let _ = ACTIVE_MENU.try_with(|m| {
+        if let Ok(mut g) = m.try_borrow_mut() {
+            g.take();
+        }
+    });
+}
+
 /// Forwards owner-draw / submenu messages to the native menu while it is open.
 pub fn forward_menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     if !matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {

@@ -90,7 +90,7 @@ pub struct PinTile {
     pub icon: Option<String>,
 }
 
-/// One recently launched app.
+/// One recently or frequently launched app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentTile {
     pub title: String,
@@ -98,6 +98,8 @@ pub struct RecentTile {
     pub icon: Option<String>,
     /// "5 min ago", "Yesterday", ...
     pub when: String,
+    /// True when backed by tracked usage counts (`uses > 0`).
+    pub frequent: bool,
 }
 
 /// Case-insensitive file name and stem of `path` (`None` for 0–1 char generic leaves).
@@ -168,12 +170,12 @@ pub(super) fn draw_app_icon(c: &mut Canvas<LaunchHit>, r: Rect, icons: &IconMap,
     icon_slot(c, r, icons, None, glyph);
 }
 
-/// Recently launched apps that are not pinned, newest first (hidden when `show_recent` is off).
+/// Most used / recently launched apps that are not pinned (hidden when `show_recent` is off).
 pub fn recents(cfg: &Config, catalog: Option<&AppsCatalog>, now: u64) -> Vec<RecentTile> {
     let Some(catalog) = catalog.filter(|_| cfg.app_menu.show_recent) else { return Vec::new() };
     let limit = MAX_RECENTS.min(usize::from(cfg.app_menu.recent_limit));
     catalog
-        .recent_apps(catalog.apps.len())
+        .most_used_apps(catalog.apps.len(), now)
         .into_iter()
         .map(|app| (app, LauncherAction::LaunchApp { path: app.target.clone(), args: None }))
         .filter(|(_, action)| !start_deck::is_pinned(cfg, action))
@@ -182,7 +184,11 @@ pub fn recents(cfg: &Config, catalog: Option<&AppsCatalog>, now: u64) -> Vec<Rec
             title: app.name.clone(),
             icon: icon_path(&action).map(str::to_string),
             action,
-            when: app.last_used.map(|t| relative_time(now, t)).unwrap_or_default(),
+            when: app
+                .last_used
+                .map(|t| relative_time(now, t))
+                .unwrap_or_else(|| if app.uses == 1 { "1 launch".into() } else if app.uses > 1 { format!("{} launches", app.uses) } else { String::new() }),
+            frequent: app.uses > 0,
         })
         .collect()
 }
@@ -322,18 +328,19 @@ pub(super) fn draw(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) {
             None => (0.0, 1.0),
         };
         let icon_r = Rect::new((r.x + (r.w - PIN_ICON) * 0.5).round(), r.y + 8.0, PIN_ICON, PIN_ICON);
-        // Hover lifts the icon 2 DIP; a press sinks it. The title only follows the lift.
+        // Hover lifts the icon 2 DIP; a press sinks it. Text stays grounded (never lifted or scaled).
         c.with_transform(icon_r, scale, (0.0, -lift), |c| {
             draw_app_icon(c, icon_r, v.icons, tile.icon.as_deref(), action_glyph(&tile.action));
         });
-        c.text(Rect::new(r.x + 4.0, r.y + 52.0 - lift, r.w - 8.0, 20.0), &*tile.title, Font::Small, pal.text, Align::Center);
+        c.text(Rect::new(r.x + 4.0, r.y + 52.0, r.w - 8.0, 20.0), &*tile.title, Font::Small, pal.text, Align::Center);
         c.hit(r, LaunchHit::Pin(idx));
     }
 
     if v.recents.is_empty() {
         return;
     }
-    c.text(Rect::new(M + 4.0, RECENT_LABEL_Y, 200.0, 16.0), "Recent", Font::Small, pal.muted, Align::Left);
+    let heading = if v.recents.iter().any(|r| r.frequent) { "Most used" } else { "Recent" };
+    c.text(Rect::new(M + 4.0, RECENT_LABEL_Y, 200.0, 16.0), heading, Font::Small, pal.muted, Align::Left);
     for (i, tile) in v.recents.iter().enumerate() {
         let r = recent_rect(i);
         if selected != Some(pins.len() + i) && c.hovered(&r) {
@@ -384,7 +391,7 @@ mod tests {
         assert_eq!(pins(&cfg_with(&refs), None).len(), MAX_PINS);
         let calc = r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
         let catalog = AppsCatalog {
-            apps: vec![aether_launcher::CatalogApp { name: "Calculator".into(), target: calc.into(), packaged: true, last_used: Some(5) }],
+            apps: vec![aether_launcher::CatalogApp { name: "Calculator".into(), target: calc.into(), packaged: true, last_used: Some(5), uses: 0 }],
             generation: 1,
         };
         let p = pins(&cfg_with(&[calc]), Some(&catalog));
@@ -407,6 +414,7 @@ mod tests {
             target: target.into(),
             packaged: target.starts_with("shell:"),
             last_used: None,
+            uses: 0,
         };
         let catalog = AppsCatalog {
             apps: vec![

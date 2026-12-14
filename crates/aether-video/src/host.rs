@@ -126,6 +126,7 @@ pub fn run_role(args: &[String]) -> i32 {
         OleInitialize(None).is_ok()
     };
     let code = run(req);
+    aether_ui::overlay::clear_thread_gfx();
     if ole {
         // SAFETY: balances the successful OleInitialize above on this thread.
         unsafe { OleUninitialize() };
@@ -507,7 +508,7 @@ fn run(req: Request) -> i32 {
         let _ = SetForegroundWindow(hwnd);
         with_app(|app| refresh(app));
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

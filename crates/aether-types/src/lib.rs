@@ -213,30 +213,53 @@ impl AiWindowLimit {
         (100.0 - self.used_percent).clamp(0.0, 100.0)
     }
 
+    /// Whether this window's reset timestamp is known and has already passed at `now_epoch`.
+    pub fn is_expired(&self, now_epoch: i64) -> bool {
+        self.resets_at_iso.as_deref().and_then(iso_to_epoch).is_some_and(|reset| reset <= now_epoch)
+    }
+
     /// Remaining capacity at `now_epoch`; a window whose reset time has passed is full again.
     pub fn left_at(&self, now_epoch: i64) -> f32 {
-        match self.resets_at_iso.as_deref().and_then(iso_to_epoch) {
-            Some(reset) if reset <= now_epoch => 100.0,
-            _ => self.left_percent(),
+        if self.is_expired(now_epoch) {
+            100.0
+        } else {
+            self.left_percent()
         }
     }
 
-    /// Classifies the window by `id`, then `kind`, then `window_mins`.
+    /// Classifies the window by unambiguous `id`, then `kind`, then `window_mins`, then generic
+    /// `primary`/`secondary` fallback (so ChatGPT Free's monthly `primary` window is never
+    /// misclassified as a 5-hour session).
     pub fn span(&self) -> WindowSpan {
         match self.id.as_str() {
-            "five_hour" | "primary" => return WindowSpan::FiveHour,
-            "seven_day" | "secondary" => return WindowSpan::Weekly,
+            "five_hour" => return WindowSpan::FiveHour,
+            "seven_day" => return WindowSpan::Weekly,
             _ => {}
         }
-        if self.kind.eq_ignore_ascii_case("session") {
+        if self.kind.eq_ignore_ascii_case("session") || self.kind.eq_ignore_ascii_case("five_hour") {
             return WindowSpan::FiveHour;
         }
-        if self.kind.eq_ignore_ascii_case("weekly") {
+        if self.kind.eq_ignore_ascii_case("weekly") || self.kind.eq_ignore_ascii_case("seven_day") {
             return WindowSpan::Weekly;
         }
-        match self.window_mins {
-            1..=720 => WindowSpan::FiveHour,
-            2881..=20160 => WindowSpan::Weekly,
+        if self.kind.eq_ignore_ascii_case("monthly")
+            || self.kind.eq_ignore_ascii_case("daily")
+            || self.kind.eq_ignore_ascii_case("extra_usage")
+            || self.kind.eq_ignore_ascii_case("code_review")
+            || self.kind.eq_ignore_ascii_case("model")
+        {
+            return WindowSpan::Other;
+        }
+        if self.window_mins > 0 {
+            return match self.window_mins {
+                1..=720 => WindowSpan::FiveHour,
+                2881..=20160 => WindowSpan::Weekly,
+                _ => WindowSpan::Other,
+            };
+        }
+        match self.id.as_str() {
+            "primary" => WindowSpan::FiveHour,
+            "secondary" => WindowSpan::Weekly,
             _ => WindowSpan::Other,
         }
     }
@@ -298,22 +321,31 @@ pub struct AiAccountUsage {
 }
 
 impl AiAccountUsage {
-    /// The 5-hour (session) window, if reported.
+    /// The primary 5-hour (session) window, if reported.
     pub fn five_hour(&self) -> Option<&AiWindowLimit> {
-        self.windows.iter().find(|w| w.span() == WindowSpan::FiveHour)
+        self.windows
+            .iter()
+            .find(|w| matches!(w.id.as_str(), "five_hour" | "primary") && w.span() == WindowSpan::FiveHour)
+            .or_else(|| self.windows.iter().find(|w| w.span() == WindowSpan::FiveHour))
     }
 
-    /// The weekly window, if reported.
+    /// The primary weekly window, if reported.
     pub fn weekly(&self) -> Option<&AiWindowLimit> {
-        self.windows.iter().find(|w| w.span() == WindowSpan::Weekly)
+        self.windows
+            .iter()
+            .find(|w| matches!(w.id.as_str(), "seven_day" | "secondary") && w.span() == WindowSpan::Weekly)
+            .or_else(|| self.windows.iter().find(|w| w.span() == WindowSpan::Weekly))
     }
 
-    /// Minimum remaining % over the 5-hour and weekly windows, falling back to all windows.
+    /// Minimum remaining % across all non-expired windows (including model-specific, monthly, and
+    /// code-review limits). Returns `None` when no live (non-expired) windows exist so callers
+    /// never fabricate "100% left" from stale/reset or missing data.
     pub fn min_left(&self, now_epoch: i64) -> Option<f32> {
-        let min = |it: &mut dyn Iterator<Item = &AiWindowLimit>| {
-            it.map(|w| w.left_at(now_epoch)).fold(None, |acc: Option<f32>, l| Some(acc.map_or(l, |a| a.min(l))))
-        };
-        min(&mut self.five_hour().into_iter().chain(self.weekly())).or_else(|| min(&mut self.windows.iter()))
+        self.windows
+            .iter()
+            .filter(|w| !w.is_expired(now_epoch))
+            .map(AiWindowLimit::left_percent)
+            .fold(None, |acc: Option<f32>, l| Some(acc.map_or(l, |a| a.min(l))))
     }
 }
 
@@ -595,6 +627,9 @@ pub struct DesignTokens {
     pub palette: ThemePalette,
     pub accent2: u32,
     pub surface_hi: u32,
+    pub control_hi: u32,
+    pub selected_bg: u32,
+    pub on_accent: u32,
     pub surface_style: SurfaceStyle,
     pub opacity: f32,
     pub font_family: String,
@@ -657,6 +692,9 @@ impl DesignTokens {
             palette: pal,
             accent2: cfg.theme.accent2(),
             surface_hi: cfg.theme.surface_hi(),
+            control_hi: cfg.theme.control_hi(),
+            selected_bg: cfg.theme.selected_bg(),
+            on_accent: cfg.theme.on_accent(),
             surface_style: cfg.appearance.surface_style,
             opacity,
             font_family: if cfg.typography.font_family.trim().is_empty() {
@@ -1117,6 +1155,12 @@ pub struct DockConfig {
     /// Trailing Recycle Bin tile.
     #[serde(default = "default_true")]
     pub trash: bool,
+    /// Pure macOS-style dock (icon-only, clean macOS spacing, no persistent title labels).
+    #[serde(default)]
+    pub pure_macos: bool,
+    /// Show the dock on every connected monitor when always visible.
+    #[serde(default)]
+    pub multi_monitor: bool,
 }
 
 impl Default for DockConfig {
@@ -1132,6 +1176,8 @@ impl Default for DockConfig {
             auto_hide: true,
             stacks: true,
             trash: true,
+            pure_macos: false,
+            multi_monitor: false,
         }
     }
 }
@@ -1238,6 +1284,9 @@ pub struct GamingConfig {
     pub extra_game_dirs: Vec<String>,
     #[serde(default)]
     pub presentmon_fallback: bool,
+    /// Per-game override (`game.id -> true` for direct `.exe` launch, `false` for storefront URI).
+    #[serde(default)]
+    pub direct_launch_overrides: std::collections::HashMap<String, bool>,
 }
 
 impl Default for GamingConfig {
@@ -1248,6 +1297,7 @@ impl Default for GamingConfig {
             auto_cap_margin_hz: 3,
             extra_game_dirs: Vec::new(),
             presentmon_fallback: false,
+            direct_launch_overrides: std::collections::HashMap::new(),
         }
     }
 }
@@ -1272,6 +1322,47 @@ impl Default for LauncherWebConfig {
             translate_enabled: true,
             fx_default_target: String::new(),
             translate_default_target: "en".to_string(),
+        }
+    }
+}
+
+/// One configured card in the optional Spotlight launcher widget row (`[launcher_widgets]`).
+///
+/// Unknown `id` values are preserved on disk and ignored in the view so forward-compatible
+/// configs survive round-trips.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LauncherWidgetItem {
+    pub id: String,
+    #[serde(default = "default_widget_weight")]
+    pub weight: u8,
+}
+
+fn default_widget_weight() -> u8 {
+    1
+}
+
+fn default_widget_items() -> Vec<LauncherWidgetItem> {
+    ["now_playing", "focus", "schedule", "ai_usage"]
+        .into_iter()
+        .map(|id| LauncherWidgetItem { id: id.into(), weight: 1 })
+        .collect()
+}
+
+/// Spotlight empty-query widget row (`[launcher_widgets]`, enabled with default cards).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherWidgetsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_widget_items")]
+    pub items: Vec<LauncherWidgetItem>,
+}
+
+impl Default for LauncherWidgetsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            items: default_widget_items(),
         }
     }
 }
@@ -1321,6 +1412,9 @@ pub struct Config {
     pub gaming: GamingConfig,
     #[serde(default)]
     pub launcher_web: LauncherWebConfig,
+    /// Optional Spotlight empty-query widget row (off by default).
+    #[serde(default)]
+    pub launcher_widgets: LauncherWidgetsConfig,
     /// v5 app menu (Launcher `Apps` mode) pins and recents.
     #[serde(default)]
     pub app_menu: AppMenuConfig,
@@ -1380,6 +1474,7 @@ impl Default for Config {
             media: MediaConfig::default(),
             gaming: GamingConfig::default(),
             launcher_web: LauncherWebConfig::default(),
+            launcher_widgets: LauncherWidgetsConfig::default(),
             app_menu: AppMenuConfig::default(),
             shell: ShellConfig::default(),
             wm: WmConfig::default(),
@@ -1716,20 +1811,59 @@ pub enum GameLauncherKind {
     Steam,
     Epic,
     HoYoPlay,
+    Kuro,
+    Hypergryph,
+    Gog,
+    Xbox,
+    Riot,
+    BattleNet,
+    Ea,
+    Ubisoft,
     #[default]
     Custom,
 }
 
-/// Installed PC game discovered across Steam, Epic, HoYoPlay, or manual config.
+impl GameLauncherKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Steam => "Steam",
+            Self::Epic => "Epic Games",
+            Self::HoYoPlay => "HoYoPlay",
+            Self::Kuro => "Kuro Games",
+            Self::Hypergryph => "Gryphline",
+            Self::Gog => "GOG",
+            Self::Xbox => "Xbox",
+            Self::Riot => "Riot",
+            Self::BattleNet => "Battle.net",
+            Self::Ea => "EA",
+            Self::Ubisoft => "Ubisoft",
+            Self::Custom => "Game",
+        }
+    }
+}
+
+/// Installed PC game discovered across storefronts or custom directories.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredGame {
     pub id: String,
     pub name: String,
     pub exe_name: String,
+    /// Full path to the direct game executable when discovered.
+    #[serde(default)]
+    pub exe_path: String,
+    /// Working directory for direct executable launches (usually `exe_path.parent()`).
+    #[serde(default)]
+    pub working_dir: String,
+    /// Optional arguments needed when launching directly or via a lightweight launcher CLI.
+    #[serde(default)]
+    pub launch_args: String,
     pub install_dir: String,
     pub launch_uri: String,
     pub icon_path: Option<String>,
     pub launcher: GameLauncherKind,
+    /// Whether launching `exe_path` directly (skipping the storefront launcher) is recommended.
+    #[serde(default)]
+    pub prefer_direct_exe: bool,
 }
 
 /// Where live FPS / frame-time telemetry comes from.
@@ -2160,6 +2294,7 @@ pub enum LauncherAction {
     LensColorPick,
     ToggleWinKey,
     OpenSettings,
+    ManageWidgets,
     LaunchGame(String),
     OpenSystemSetting(String),
     AdjustMouseScroll(u32),
@@ -2343,6 +2478,8 @@ launcher_hotkey = "Alt+Space"
         use WindowSpan::*;
         assert_eq!(win("five_hour", "weekly", 0, 0.0, None).span(), FiveHour);
         assert_eq!(win("primary", "", 0, 0.0, None).span(), FiveHour);
+        assert_eq!(win("primary", "monthly", 43_200, 0.0, None).span(), Other);
+        assert_eq!(win("primary", "", 43_200, 0.0, None).span(), Other);
         assert_eq!(win("seven_day", "session", 0, 0.0, None).span(), Weekly);
         assert_eq!(win("secondary", "", 0, 0.0, None).span(), Weekly);
         assert_eq!(win("x", "session", 10_080, 0.0, None).span(), FiveHour);
@@ -2354,18 +2491,29 @@ launcher_hotkey = "Alt+Space"
     }
 
     #[test]
-    fn min_left_prefers_five_hour_and_weekly() {
+    fn min_left_checks_all_live_windows_and_skips_expired() {
+        let now = iso_to_epoch("2026-11-29T00:00:00Z").unwrap();
         let mut a = AiAccountUsage {
-            windows: vec![win("opus", "", 0, 99.0, None), win("five_hour", "", 0, 20.0, None), win("seven_day", "", 0, 60.0, None)],
+            windows: vec![
+                win("seven_day_opus", "model", 10_080, 99.0, Some("2026-11-30T00:00:00Z")),
+                win("five_hour", "session", 300, 20.0, Some("2026-11-29T05:00:00Z")),
+                win("seven_day", "weekly", 10_080, 60.0, Some("2026-12-01T00:00:00Z")),
+            ],
             ..Default::default()
         };
         assert_eq!(a.five_hour().map(|w| w.used_percent), Some(20.0));
         assert_eq!(a.weekly().map(|w| w.used_percent), Some(60.0));
-        assert_eq!(a.min_left(0), Some(40.0));
-        a.windows.drain(1..);
-        assert_eq!(a.min_left(0), Some(1.0));
+        // Tightest across ALL live windows (Opus 99% used -> 1% left).
+        assert_eq!(a.min_left(now), Some(1.0));
+        // Expired windows do not fabricate 100% left or count as live limits.
+        a.windows[0].resets_at_iso = Some("2026-11-28T23:00:00Z".into());
+        assert!(a.windows[0].is_expired(now));
+        assert_eq!(a.min_left(now), Some(40.0));
+        // When all windows have expired, min_left returns None ("Needs refresh").
+        a.windows.truncate(1);
+        assert_eq!(a.min_left(now), None);
         a.windows.clear();
-        assert_eq!(a.min_left(0), None);
+        assert_eq!(a.min_left(now), None);
     }
 
     #[test]

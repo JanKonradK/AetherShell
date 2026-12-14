@@ -170,6 +170,14 @@ pub enum Cmd {
         color: u32,
         align: Align,
     },
+    /// Multi-line wrapped text (top-aligned, clipped to `rect`, with word wrapping).
+    TextWrap {
+        rect: Rect,
+        text: Arc<str>,
+        role: FontRole,
+        color: u32,
+        align: Align,
+    },
     Spark {
         points: Vec<(f32, f32)>,
         color: u32,
@@ -182,6 +190,12 @@ pub enum Cmd {
     },
     /// Bitmap stretched over `rect` and cut to its rounded outline, without a layer.
     BitmapRounded {
+        rect: Rect,
+        radius: f32,
+        bitmap: BitmapData,
+    },
+    /// Bitmap aspect-preserved center-cropped ("cover") into `rect` and cut to its rounded outline.
+    BitmapCover {
         rect: Rect,
         radius: f32,
         bitmap: BitmapData,
@@ -234,7 +248,13 @@ pub fn fade(cmds: &mut Vec<Cmd>, t: f32) {
         let alpha = ((*c & 0xFF) as f32 * t).round() as u32;
         *c = (*c & 0xFFFF_FF00) | alpha.min(0xFF);
     };
-    cmds.retain(|c| t >= 0.5 || !matches!(c, Cmd::Bitmap { .. } | Cmd::BitmapRounded { .. } | Cmd::BitmapLive { .. }));
+    cmds.retain(|c| {
+        t >= 0.5
+            || !matches!(
+                c,
+                Cmd::Bitmap { .. } | Cmd::BitmapRounded { .. } | Cmd::BitmapCover { .. } | Cmd::BitmapLive { .. }
+            )
+    });
     for c in cmds.iter_mut() {
         match c {
             Cmd::FillRect { color, .. }
@@ -242,7 +262,8 @@ pub fn fade(cmds: &mut Vec<Cmd>, t: f32) {
             | Cmd::FillRectLive { color, .. }
             | Cmd::StrokeRectLive { color, .. }
             | Cmd::Line { color, .. }
-            | Cmd::Text { color, .. } => a(color),
+            | Cmd::Text { color, .. }
+            | Cmd::TextWrap { color, .. } => a(color),
             Cmd::GradRect { c0, c1, .. } | Cmd::GradRectLive { c0, c1, .. } => {
                 a(c0);
                 a(c1);
@@ -272,7 +293,8 @@ impl Cmd {
             | Cmd::StrokeRectLive { rect, radius, .. }
             | Cmd::GradRectLive { rect, radius, .. }
             | Cmd::GradStrokeRect { rect, radius, .. }
-            | Cmd::BitmapRounded { rect, radius, .. } => Some((*rect, *radius)),
+            | Cmd::BitmapRounded { rect, radius, .. }
+            | Cmd::BitmapCover { rect, radius, .. } => Some((*rect, *radius)),
             _ => None,
         }
     }
@@ -287,8 +309,10 @@ impl Cmd {
             | Cmd::GradRectLive { rect, .. }
             | Cmd::GradStrokeRect { rect, .. }
             | Cmd::Text { rect, .. }
+            | Cmd::TextWrap { rect, .. }
             | Cmd::Bitmap { rect, .. }
             | Cmd::BitmapRounded { rect, .. }
+            | Cmd::BitmapCover { rect, .. }
             | Cmd::BitmapLive { rect, .. } => Some(*rect),
             Cmd::Line { a, b, width, .. } => {
                 let x = a.0.min(b.0) - width;
@@ -470,6 +494,24 @@ impl<A> Canvas<A> {
         });
     }
 
+    /// Multi-line word-wrapped text clipped to `rect` (top-aligned).
+    pub fn text_wrap(
+        &mut self,
+        rect: Rect,
+        text: impl Into<Arc<str>>,
+        role: FontRole,
+        color: u32,
+        align: Align,
+    ) {
+        self.push(Cmd::TextWrap {
+            rect,
+            text: text.into(),
+            role,
+            color,
+            align,
+        });
+    }
+
     pub fn spark(&mut self, points: Vec<(f32, f32)>, color: u32, fill: u32, base_y: f32) {
         self.push(Cmd::Spark {
             points,
@@ -538,6 +580,21 @@ impl<A> Canvas<A> {
             return;
         }
         self.push(Cmd::BitmapRounded {
+            rect,
+            radius: rect.clamped_radius(radius),
+            bitmap,
+        });
+    }
+
+    /// Draws `bitmap` aspect-preserved and center-cropped ("cover") into `rect` with rounded corners.
+    pub fn bitmap_cover(&mut self, rect: Rect, radius: f32, bitmap: BitmapData) {
+        if bitmap.width == 0
+            || bitmap.height == 0
+            || bitmap.bgra.len() < (bitmap.width as usize * bitmap.height as usize * 4)
+        {
+            return;
+        }
+        self.push(Cmd::BitmapCover {
             rect,
             radius: rect.clamped_radius(radius),
             bitmap,

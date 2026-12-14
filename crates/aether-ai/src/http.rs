@@ -11,8 +11,11 @@ use windows::Win32::Networking::WinHttp::*;
 /// `GET url` with headers, returning the body of a 200 response.
 pub(crate) type HttpGet = fn(&str, &[(&str, &str)]) -> Result<Vec<u8>, String>;
 
-const TIMEOUT_MS: i32 = 2_000;
-const TOTAL_BUDGET: Duration = Duration::from_secs(6);
+/// `POST url` with headers and body, returning the body of a 200 response.
+pub(crate) type HttpPost = fn(&str, &[(&str, &str)], &[u8]) -> Result<Vec<u8>, String>;
+
+const TIMEOUT_MS: i32 = 8_000;
+const TOTAL_BUDGET: Duration = Duration::from_secs(15);
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
 struct Handle(*mut c_void);
@@ -75,13 +78,25 @@ fn parse_url(url: &str) -> Result<Target, String> {
     })
 }
 
-/// HTTPS-only `GET` (2 s per operation, 6 s total, 2 MiB cap, no redirects or cookies) returning a 200 body.
+/// HTTPS-only `GET` (8 s per operation, 15 s total, 2 MiB cap, no redirects or cookies) returning a 200 body.
 pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    send(w!("GET"), url, headers, None)
+}
+
+/// HTTPS-only `POST` with explicit headers and payload (used for OAuth token refresh).
+pub(crate) fn post(url: &str, headers: &[(&str, &str)], payload: &[u8]) -> Result<Vec<u8>, String> {
+    send(w!("POST"), url, headers, Some(payload))
+}
+
+fn send(method: PCWSTR, url: &str, headers: &[(&str, &str)], payload: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let target = parse_url(url)?;
     let deadline = Instant::now() + TOTAL_BUDGET;
     let host = HSTRING::from(target.host.as_str());
     let path = HSTRING::from(target.path.as_str());
-    let header_text: String = std::iter::once(("Accept", "application/json"))
+    let has_accept = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept"));
+    let header_text: String = (!has_accept)
+        .then_some(("Accept", "application/json"))
+        .into_iter()
         .chain(headers.iter().copied())
         .map(|(k, v)| format!("{k}: {v}\r\n"))
         .collect();
@@ -92,7 +107,7 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     // buffers passed to WinHTTP are live, correctly sized locals for synchronous calls.
     unsafe {
         let session = Handle::new(WinHttpOpen(
-            w!("AetherShell"),
+            w!("AetherShell/1.0"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -103,7 +118,7 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
         let connection = Handle::new(WinHttpConnect(session.0, &host, target.port, 0))?;
         let request = Handle::new(WinHttpOpenRequest(
             connection.0,
-            w!("GET"),
+            method,
             &path,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -117,7 +132,11 @@ pub fn get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
             Some(&disabled),
         )
         .map_err(|_| "Cannot configure HTTPS request".to_string())?;
-        WinHttpSendRequest(request.0, Some(&header_wide), None, 0, 0, 0).map_err(offline)?;
+        let (opt_ptr, opt_len) = match payload {
+            Some(b) if !b.is_empty() => (Some(b.as_ptr().cast()), b.len() as u32),
+            _ => (None, 0),
+        };
+        WinHttpSendRequest(request.0, Some(&header_wide), opt_ptr, opt_len, opt_len, 0).map_err(offline)?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(offline)?;
 
         let mut status = 0u32;

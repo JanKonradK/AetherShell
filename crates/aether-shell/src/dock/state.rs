@@ -212,12 +212,28 @@ pub fn running_app_id(item: &DockAppItem) -> String {
     }
 }
 
-/// Whether pinned `spec` (`aumid:…`, bare AUMID, path or bare exe name) names `item`'s app.
+/// Whether pinned `spec` (`aumid:…`, bare AUMID, URI alias, path or bare exe name) names `item`'s app.
 pub fn pin_matches(spec: &str, item: &DockAppItem) -> bool {
     let s = spec.trim();
     if s.is_empty() {
         return false;
     }
+    let sl = s.to_ascii_lowercase();
+    let exe = item.exe_path.trim();
+    let exe_base = dock_icons::basename_lower(exe);
+    let item_aumid = item.aumid.as_deref().map(|a| a.trim().to_ascii_lowercase());
+
+    // Canonical Windows shell / alias pins that spawn a different host executable.
+    if sl.starts_with("ms-settings:") {
+        return exe_base == "systemsettings.exe"
+            || item_aumid.as_deref().is_some_and(|a| a.contains("immersivecontrolpanel"));
+    }
+    if sl == "wt.exe" || sl == "wt" {
+        return exe_base == "windowsterminal.exe"
+            || exe_base == "wt.exe"
+            || item_aumid.as_deref().is_some_and(|a| a.starts_with("microsoft.windowsterminal_"));
+    }
+
     let aumid = s
         .strip_prefix("aumid:")
         .map(str::trim)
@@ -225,14 +241,25 @@ pub fn pin_matches(spec: &str, item: &DockAppItem) -> bool {
     if let Some(a) = aumid {
         return item.aumid.as_deref().is_some_and(|x| x.trim().eq_ignore_ascii_case(a));
     }
-    let exe = item.exe_path.trim();
-    !exe.is_empty() && (exe.eq_ignore_ascii_case(s) || dock_icons::basename_lower(exe) == dock_icons::basename_lower(s))
+    !exe.is_empty() && (exe.eq_ignore_ascii_case(s) || exe_base == dock_icons::basename_lower(s))
 }
 
 /// Clean default name for a group (never a window title).
 fn default_name(spec: Option<&str>, windows: &[DockAppItem]) -> String {
     if let Some(n) = windows.iter().map(|w| w.display_name.trim()).find(|n| !n.is_empty()) {
         return n.to_string();
+    }
+    if let Some(s) = spec {
+        let sl = s.trim().to_ascii_lowercase();
+        if sl.starts_with("ms-settings:") {
+            return "Settings".into();
+        }
+        if sl == "wt.exe" || sl == "wt" {
+            return "Terminal".into();
+        }
+        if sl == "explorer.exe" {
+            return "File Explorer".into();
+        }
     }
     let src = windows
         .first()
@@ -251,6 +278,13 @@ fn default_name(spec: Option<&str>, windows: &[DockAppItem]) -> String {
 /// running apps in first-seen order, one group per `app_id`. Window order is preserved (callers
 /// pass windows most-recent first).
 pub fn build_groups(pinned: &[String], running: Vec<DockAppItem>) -> Vec<DockGroup> {
+    build_groups_ordered(pinned, running, &[])
+}
+
+/// Like [`build_groups`], but keeps unpinned running apps in their stable `open_order` (launch /
+/// first-seen order) so switching windows never shuffles Dock tiles horizontally. Inside each
+/// group, `windows` keeps the caller's MRU order.
+pub fn build_groups_ordered(pinned: &[String], running: Vec<DockAppItem>, open_order: &[String]) -> Vec<DockGroup> {
     let ids: Vec<String> = running.iter().map(running_app_id).collect();
     let mut used = vec![false; running.len()];
     let mut groups: Vec<DockGroup> = Vec::new();
@@ -277,17 +311,23 @@ pub fn build_groups(pinned: &[String], running: Vec<DockAppItem>) -> Vec<DockGro
         let display_name = default_name(Some(spec_t), &windows);
         groups.push(DockGroup::new(app_id, display_name, Some(spec.clone()), windows, true));
     }
+    let mut unpinned: Vec<DockGroup> = Vec::new();
     for (i, item) in running.into_iter().enumerate() {
         if used[i] {
             continue;
         }
-        if let Some(g) = groups.iter_mut().find(|g| !g.pinned && g.app_id == ids[i]) {
+        if let Some(g) = unpinned.iter_mut().find(|g| g.app_id == ids[i]) {
             g.windows.push(item);
         } else {
             let display_name = default_name(None, std::slice::from_ref(&item));
-            groups.push(DockGroup::new(ids[i].clone(), display_name, None, vec![item], false));
+            unpinned.push(DockGroup::new(ids[i].clone(), display_name, None, vec![item], false));
         }
     }
+    if !open_order.is_empty() {
+        // Stable sort: known open apps keep their launch order; brand-new apps append at the end.
+        unpinned.sort_by_key(|g| open_order.iter().position(|id| id == &g.app_id).unwrap_or(usize::MAX));
+    }
+    groups.extend(unpinned);
     groups
 }
 
@@ -308,6 +348,8 @@ pub struct Tile {
     pub section: Section,
     /// Index into the group list for app tiles.
     pub group: Option<usize>,
+    /// Whether this app currently has open windows (used to prioritize keeping running apps visible on overflow).
+    pub running: bool,
 }
 
 /// Tile order: `[Apps] [pinned…] │ [running…] │ [Downloads] [Screenshots] [Trash]`.
@@ -315,21 +357,21 @@ pub struct Tile {
 /// B7: stacks and Trash follow `dock.stacks` / `dock.trash`; the Screenshots stack appears only
 /// while its folder holds captures, so a fresh install shows `[Downloads] [Trash]`.
 pub fn build_tiles(groups: &[DockGroup], cfg: &DockConfig, screenshots_nonempty: bool) -> Vec<Tile> {
-    let mut out = vec![Tile { key: TileKey::Apps, section: Section::Pinned, group: None }];
+    let mut out = vec![Tile { key: TileKey::Apps, section: Section::Pinned, group: None, running: false }];
     for (i, g) in groups.iter().enumerate().filter(|(_, g)| g.pinned) {
-        out.push(Tile { key: g.key(), section: Section::Pinned, group: Some(i) });
+        out.push(Tile { key: g.key(), section: Section::Pinned, group: Some(i), running: g.is_running() });
     }
     for (i, g) in groups.iter().enumerate().filter(|(_, g)| !g.pinned) {
-        out.push(Tile { key: g.key(), section: Section::Running, group: Some(i) });
+        out.push(Tile { key: g.key(), section: Section::Running, group: Some(i), running: g.is_running() });
     }
     if cfg.stacks {
-        out.push(Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None });
+        out.push(Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, running: false });
         if screenshots_nonempty {
-            out.push(Tile { key: TileKey::Stack(StackKind::Screenshots), section: Section::Utility, group: None });
+            out.push(Tile { key: TileKey::Stack(StackKind::Screenshots), section: Section::Utility, group: None, running: false });
         }
     }
     if cfg.trash {
-        out.push(Tile { key: TileKey::Trash, section: Section::Utility, group: None });
+        out.push(Tile { key: TileKey::Trash, section: Section::Utility, group: None, running: false });
     }
     out
 }
@@ -612,6 +654,40 @@ mod tests {
         assert_ne!(b[0].key(), a[0].key());
         // Pinning a running app keeps its identity stable once pinned.
         assert_eq!(build_groups(&["a.exe".into()], vec![win(1, 1, r"C:\x\a.exe", "", None)])[0].key(), a[0].key());
+    }
+
+    #[test]
+    fn canonical_pins_and_stable_open_order() {
+        let wt_win = win(
+            1,
+            10,
+            r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.21_x64__8wekyb3d8bbwe\WindowsTerminal.exe",
+            "PowerShell",
+            Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+        );
+        let settings_win = win(
+            2,
+            11,
+            r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
+            "Settings",
+            Some("windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"),
+        );
+        assert!(pin_matches("wt.exe", &wt_win));
+        assert!(pin_matches("ms-settings:", &settings_win));
+
+        let g = build_groups(&["wt.exe".into(), "ms-settings:".into()], vec![wt_win, settings_win]);
+        assert_eq!(g.len(), 2, "canonical default pins absorb running windows without duplicating");
+        assert!(g[0].is_running() && g[1].is_running());
+
+        // Stable open-app ordering keeps unpinned apps from shuffling when MRU order changes.
+        let a = win(10, 100, r"C:\Apps\alpha.exe", "Alpha", None);
+        let b = win(20, 200, r"C:\Apps\beta.exe", "Beta", None);
+        let c = win(30, 300, r"C:\Apps\gamma.exe", "Gamma", None);
+        let open_order = vec![r"c:\apps\alpha.exe".to_string(), r"c:\apps\beta.exe".to_string()];
+        // Suppose Beta became most recently used (first in `running`), and Gamma just launched.
+        let ordered = build_groups_ordered(&[], vec![b, c, a], &open_order);
+        let ids: Vec<&str> = ordered.iter().map(|g| g.app_id.as_str()).collect();
+        assert_eq!(ids, vec![r"c:\apps\alpha.exe", r"c:\apps\beta.exe", r"c:\apps\gamma.exe"]);
     }
 
     #[test]

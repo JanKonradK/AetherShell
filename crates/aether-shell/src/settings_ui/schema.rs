@@ -1,4 +1,4 @@
-//! Searchable catalog of every setting and its binding onto [`Config`].
+//! Searchable catalog of every AetherShell setting and its binding onto [`Config`].
 
 use aether_types::{
     BarEdge, BarLayoutConfig, Config, CornerAction, DesignTokens, DockPosition, QuickActionPref, SettingKind,
@@ -7,77 +7,38 @@ use aether_types::{
 
 use super::appearance;
 
-/// Rail group of a section (`SectionHeader`); each holds at most 8 rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Group {
-    /// Windows settings AetherShell can change for you (Display, Sound, ...).
-    System,
-    /// AetherShell's own settings.
-    AetherShell,
-}
-
-impl Group {
-    /// Rail order.
-    pub const ALL: [Group; 2] = [Group::System, Group::AetherShell];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Group::System => "System",
-            Group::AetherShell => "AetherShell",
-        }
-    }
-}
-
 pub struct Section {
     pub id: &'static str,
     pub label: &'static str,
     pub icon: &'static str,
-    pub group: Group,
 }
 
 const fn section(id: &'static str, label: &'static str, icon: &'static str) -> Section {
-    Section { id, label, icon, group: Group::AetherShell }
+    Section { id, label, icon }
 }
 
-const fn system(id: &'static str, label: &'static str, icon: &'static str) -> Section {
-    Section { id, label, icon, group: Group::System }
-}
-
-/// Every section. The v5 indices (0..=7) are kept, so existing entry points and `Ctrl+Tab` order
-/// stay put; the System pages follow. The rail draws them grouped (System first).
+/// All 6 flat, non-collapsing AetherShell Settings sections in visual & `Ctrl+Tab` order.
 pub static SECTIONS: &[Section] = &[
     section("quick", "Quick setup", "\u{E945}"),
-    section("appearance", "Appearance", "\u{E790}"),
     section("bar", "Top bar", "\u{E8A9}"),
-    section("launcher", "Launcher", "\u{E721}"),
     section("desktop", "Dock & desktop", "\u{E7F4}"),
-    section("media", "Media", "\u{EB9F}"),
-    section("gaming", "Gaming", "\u{E7FC}"),
-    section("advanced", "Advanced", "\u{E713}"),
-    system("system_display", "Display", "\u{E7F8}"),
-    system("system_sound", "Sound", "\u{E767}"),
-    system("system_network", "Network & Bluetooth", "\u{E701}"),
-    system("system_personalization", "Personalization", "\u{E771}"),
-    system("system_apps", "Apps & startup", "\u{E71D}"),
-    system("system_power", "Power & storage", "\u{E83F}"),
-    system("system_about", "About & defaults", "\u{E946}"),
+    section("launcher", "Spotlight & files", "\u{E721}"),
+    section("appearance", "Appearance", "\u{E790}"),
+    section("gaming", "Gaming, AI & system", "\u{E7FC}"),
 ];
 
-/// Section indices of `group`, in rail order.
-pub fn group_sections(group: Group) -> impl Iterator<Item = usize> {
-    SECTIONS.iter().enumerate().filter(move |(_, s)| s.group == group).map(|(i, _)| i)
-}
-
-/// Index of a section by its id or an entry-point alias (`"quick_setup"`, `"top_bar"`, `"system"`).
+/// Index of a section by its id or a legacy/entry-point alias.
 pub fn section_index(id: &str) -> Option<usize> {
-    let id = match id {
+    let canonical = match id {
         "quick_setup" => "quick",
         "top_bar" => "bar",
         "dock" => "desktop",
-        "system" => "system_display",
+        "spotlight" | "files" => "launcher",
+        "media" | "ai" | "advanced" | "system" => "gaming",
+        s if s.starts_with("system_") => "gaming",
         other => other,
     };
-    SECTIONS.iter().position(|s| s.id == id)
+    SECTIONS.iter().position(|s| s.id == canonical)
 }
 
 type Choices = &'static [(&'static str, &'static str)];
@@ -140,7 +101,7 @@ const QUICK: Choices = &[
 ];
 /// Bar layout presets; `custom` is derived, never applied.
 const LAYOUTS: Choices = &[("minimal", "Minimal"), ("telemetry", "Telemetry"), ("custom", "Custom")];
-/// The v5 Dock icon grid.
+/// Dock icon grid.
 const DOCK_ICONS: Choices = &[("40", "40"), ("48", "48"), ("56", "56")];
 const DOCK_ICON_VALUES: &[f32] = &[40.0, 48.0, 56.0];
 /// Window styler corners (`[wm] corners`); `default` never touches a window.
@@ -179,8 +140,6 @@ const fn action(button_label: &'static str) -> SettingKind {
 }
 
 const TOGGLE: SettingKind = SettingKind::Toggle;
-/// Button of a System row in search results: opens its page.
-const OPEN: &str = "Open";
 
 /// Every setting, in display order within its section.
 pub static SPECS: &[SettingSpec] = &[
@@ -188,66 +147,33 @@ pub static SPECS: &[SettingSpec] = &[
     spec("preset.full_shell", "quick", "Full Shell", "Hides the taskbar and desktop icons; pauses Windows Start, Search and Widgets", &["preset", "taskbar", "dock", "replace", "start", "hide windows", "zero", "freeze", "lock"], action("Hide Windows")),
     spec("preset.companion", "quick", "Companion", "AetherShell next to Windows; every Windows replacement off", &["preset", "default", "safe", "untouched", "restore windows"], action("Restore Windows")),
     spec("preset.gamer", "quick", "Gamer", "Gaming and OBS on the bar; nothing in Windows changes", &["preset", "games", "obs", "fps"], action("Use")),
-    // ---- Appearance ----
-    spec("theme", "appearance", "Theme", "Color palette for every surface", &["color", "palette", "dark", "accent"], select(THEMES)),
-    spec("appearance.surface_style", "appearance", "Surface style", "", &["material", "glass", "oled", "matte", "elevated", "blur"], select(SURFACES)),
-    spec("opacity", "appearance", "Opacity", "", &["transparency", "alpha", "bar"], slider(0.5, 1.0, 0.01, "")),
-    spec("typography.ui_scale", "appearance", "UI scale", "", &["zoom", "text", "controls", "size", "dpi"], slider(0.85, 1.35, 0.05, "x")),
-    spec("typography.base_font_size", "appearance", "Base font size", "", &["text", "panels", "typography"], slider(11.0, 18.0, 0.5, "px")),
-    spec("typography.bar_font_size", "appearance", "Bar font size", "", &["text", "typography"], slider(10.5, 16.0, 0.5, "px")),
-    spec("typography.weight", "appearance", "Font weight", "", &["bold", "light", "typography"], slider(300.0, 700.0, 100.0, "")),
-    spec("appearance.corner_radius", "appearance", "Corner radius", "", &["round", "panels", "cards", "border"], slider(0.0, 16.0, 1.0, "px")),
-    spec("appearance.pill_radius", "appearance", "Pill radius", "", &["round", "controls", "border"], slider(0.0, 14.0, 1.0, "px")),
-    spec("bar_height", "appearance", "Bar height", "", &["size", "thickness"], slider(24.0, 56.0, 1.0, "px")),
-    spec("appearance.bar_padding_h", "appearance", "Bar padding", "", &["margin", "spacing"], slider(4.0, 18.0, 1.0, "px")),
-    spec("appearance.bar_gap", "appearance", "Bar gap", "", &["pills", "spacing"], slider(2.0, 14.0, 1.0, "px")),
-    spec("appearance.border_width", "appearance", "Border width", "", &["thickness", "outline", "stroke"], slider(0.0, 2.0, 0.5, "px")),
-    spec("appearance.shadow_strength", "appearance", "Shadow strength", "", &["depth", "elevation"], slider(0.0, 1.5, 0.1, "x")),
-    spec("animations_enabled", "appearance", "Animations", "", &["hover", "island", "motion", "reduce"], TOGGLE),
-    // ---- Bar ----
+    // ---- Top bar ----
     spec("bar.quick_action", "bar", "Center action", "", &["quick action", "screenshots", "lens", "clipboard", "most used"], select(QUICK)),
     spec("bar.layout_preset", "bar", "Layout", "", &["minimal", "telemetry", "cpu", "custom", "preset"], select(LAYOUTS)),
     spec("bar.layout", "bar", "Bar layout", "Reorder, move, hide and relabel modules", &["modules", "pills", "zone", "icon", "composer"], action("Open composer")),
     spec("bar.reset", "bar", "Reset bar layout", "", &["default", "modules", "order", "restore"], action("Reset\u{2026}")),
     spec("bar.clear_usage", "bar", "Clear usage history", "What the center action learned from your use", &["usage", "privacy", "history", "quick action"], action("Clear")),
-    spec("edge", "bar", "Screen edge", "", &["dock", "position", "top", "bottom"], select(EDGES)),
+    spec("edge", "bar", "Screen edge", "", &["position", "top", "bottom"], select(EDGES)),
     spec("show_seconds", "bar", "Show seconds", "", &["clock", "time"], TOGGLE),
-    // ---- Launcher ----
-    spec("launcher_hotkey", "launcher", "Launcher hotkey", "", &["shortcut", "keyboard", "search"], text("Alt+Space")),
-    spec("lens_hotkey", "launcher", "Screen Lens hotkey", "", &["shortcut", "screen search", "keyboard", "ocr"], text("Win+Alt+Q")),
-    spec("lens_auto_search", "launcher", "Search after selecting", "Screen Lens searches the web as soon as you select an area", &["lens", "screen search", "image", "automatic"], TOGGLE),
-    spec("launcher_web.fx_enabled", "launcher", "Currency conversion", "Amounts and currencies you type are sent to Google", &["google", "web", "privacy", "exchange", "rate", "fx"], TOGGLE),
-    spec("launcher_web.translate_enabled", "launcher", "Translation", "Text you translate is sent to Google", &["google", "web", "privacy", "language"], TOGGLE),
-    spec("launcher.quicklinks", "launcher", "Quicklinks", "Web searches run with @keyword", &["web", "url", "search"], action("Edit in config")),
-    spec("launcher.snippets", "launcher", "Snippets", "Text copied with ;keyword", &["text", "template"], action("Edit in config")),
-    spec("preferred_terminal", "launcher", "Terminal", "", &["executable", "path", "console", "shell", "wt"], text("wt.exe")),
-    spec("preferred_file_manager", "launcher", "File manager", "", &["executable", "path", "explorer", "folder", "fpilot"], text("explorer.exe")),
-    spec("everything_exe", "launcher", "Everything", "", &["path", "file", "search", "voidtools"], text("Everything.exe")),
-    // ---- Media ----
-    spec("media.discord_limit_mb", "media", "Discord upload limit", "Target size for compressed clips", &["compress", "size", "nitro"], select(DISCORD)),
-    spec("media.watch_downloads", "media", "Watch Downloads", "List new media from your Downloads folder", &["folder"], TOGGLE),
-    spec("media.watch_obs", "media", "Watch OBS recordings", "List new OBS recordings and replays", &["folder", "video"], TOGGLE),
-    spec("media.replay_toast_enabled", "media", "Replay toast", "Show a toast when a replay is saved", &["notification", "clip"], TOGGLE),
-    spec("media.replay_toast_secs", "media", "Replay toast duration", "", &["notification", "seconds"], slider(2.0, 15.0, 1.0, "s")),
-    spec("media.clipboard_max_items", "media", "Clipboard items", "", &["history", "entries", "limit"], slider(10.0, 200.0, 5.0, "")),
-    spec("media.clipboard_max_ram_mb", "media", "Clipboard memory", "", &["history", "limit", "ram"], slider(8.0, 128.0, 4.0, " MB")),
-    // ---- Gaming ----
-    spec("gaming.rtss_exe", "gaming", "RTSS", "", &["rivatuner", "statistics server", "path", "fps", "cap"], text("RTSS.exe")),
-    spec("gaming.auto_cap_margin_hz", "gaming", "Auto cap margin", "Hz kept below the refresh rate", &["fps", "refresh", "vrr"], slider(0.0, 10.0, 1.0, " Hz")),
-    spec("gaming.extra_game_dirs", "gaming", "Extra game folders", "Also scanned for installed games", &["library", "directory", "steam"], action("Manage folders")),
-    spec("obs.host", "gaming", "OBS WebSocket host", "", &["websocket", "server"], text("127.0.0.1")),
-    spec("obs.port", "gaming", "OBS WebSocket port", "", &["websocket", "server"], text("4455")),
-    spec("obs.auto_read_ws_config", "gaming", "Read OBS WebSocket config", "Use the port and password stored by OBS", &["websocket", "password"], TOGGLE),
-    spec("obs.overlay_enabled", "gaming", "Input overlay", "On-screen keyboard and mouse display", &["obs", "keys", "hud", "mouse"], TOGGLE),
-    // ---- Desktop ----
+    // ---- Dock & desktop ----
+    spec("dock.enabled", "desktop", "App Dock", "Floating dock for pinned and open apps", &["apps", "open windows", "taskbar", "opt-in"], TOGGLE),
+    spec("dock.auto_hide", "desktop", "Auto-hide dock", "Reveal at the screen edge and hide when idle", &["dock", "hide", "edge", "reveal"], TOGGLE),
+    spec("dock.pure_macos", "desktop", "Pure macOS dock", "Icon-only dock with running dots and magnification, without window preview cards", &["dock", "macos", "apple", "minimal", "icons", "magnification"], TOGGLE),
+    spec("dock.show_labels", "desktop", "Show running app labels", "Display app titles beside open windows in the dock", &["dock", "labels", "text", "open apps", "titles"], TOGGLE),
+    spec("dock.multi_monitor", "desktop", "Show dock on active monitor", "Follow the pointer across displays", &["dock", "monitor", "display", "multi-monitor"], TOGGLE),
+    spec("dock.position", "desktop", "Dock position", "", &["apps", "bottom", "left", "right"], select(DOCK_POS)),
+    spec("dock.icon_size", "desktop", "Dock icon size", "", &["apps", "size", "large", "small"], select(DOCK_ICONS)),
+    spec("dock.stacks", "desktop", "Show Downloads / Screenshots stacks", "", &["apps", "folders", "downloads", "screenshots"], TOGGLE),
+    spec("dock.trash", "desktop", "Show Recycle Bin", "", &["apps", "trash", "bin", "delete"], TOGGLE),
+    spec("dock.hotkey", "desktop", "Dock hotkey", "", &["shortcut", "keyboard", "apps"], text("Win+Alt+D")),
     spec("desktop.taskbar_mode", "desktop", "Windows taskbar", "", &["windows", "hide", "replace", "opt-in"], select(TASKBAR)),
     SettingSpec {
         elevated_note: ELEVATED,
-        ..spec("replace_win_key", "desktop", "Replace Win key", "Tap Win to open the Start Deck", &["start", "keyboard", "opt-in"], TOGGLE)
+        ..spec("replace_win_key", "desktop", "Replace Win key", "Tap Win to open the App Drawer", &["start", "keyboard", "opt-in"], TOGGLE)
     },
     SettingSpec {
         elevated_note: ELEVATED,
-        ..spec("desktop.replace_win_s", "desktop", "Replace Win+S", "Open the launcher instead of Search", &["search", "keyboard", "opt-in"], TOGGLE)
+        ..spec("desktop.replace_win_s", "desktop", "Replace Win+S", "Open Spotlight instead of Windows Search", &["search", "keyboard", "opt-in"], TOGGLE)
     },
     SettingSpec {
         elevated_note: ELEVATED,
@@ -273,57 +199,92 @@ pub static SPECS: &[SettingSpec] = &[
     spec("shell.freeze_start", "desktop", "Pause Windows Start", "Start sleeps while Full Shell runs", &["full shell", "freeze", "suspend", "start menu", "opt-in"], TOGGLE),
     spec("shell.freeze_search", "desktop", "Pause Windows Search", "Search sleeps while Full Shell runs", &["full shell", "freeze", "suspend", "opt-in"], TOGGLE),
     spec("shell.freeze_widgets", "desktop", "Pause Windows Widgets", "Widgets sleep while Full Shell runs", &["full shell", "freeze", "suspend", "news", "opt-in"], TOGGLE),
+    spec("wm.enabled", "desktop", "Window styling", "Accent border, tinted title bars and rounded corners on app windows", &["styler", "border", "accent", "titlebar", "opt-in"], TOGGLE),
+    spec("wm.focus_border", "desktop", "Focus border", "Accent outline on the active window", &["styler", "border", "active"], TOGGLE),
+    spec("wm.caption_tint", "desktop", "Tinted title bars", "", &["styler", "titlebar", "caption", "color"], TOGGLE),
+    spec("wm.corners", "desktop", "Window corners", "", &["styler", "rounded", "square", "radius"], select(WM_CORNERS)),
+    spec("wm.dark_titlebars", "desktop", "Dark title bars", "", &["styler", "titlebar", "dark mode"], TOGGLE),
+    SettingSpec {
+        elevated_note: ELEVATED,
+        ..spec("wm.tiling_chords", "desktop", "Window tiling", "Win+Alt with an arrow, C or F arranges the active window", &["tile", "snap", "layout", "keyboard", "opt-in"], TOGGLE)
+    },
+    spec("wm.gap_dip", "desktop", "Tiling gap", "", &["tile", "spacing", "margin"], slider(0.0, 32.0, 1.0, "px")),
+    spec("wm.exclude_exes", "desktop", "Excluded apps", "Never styled or tiled", &["styler", "tile", "exceptions", "games"], text("game.exe, app.exe")),
     spec("hot_corners.enabled", "desktop", "Hot corners", "Run an action by pushing the pointer into a screen corner", &["edge", "mouse", "opt-in"], TOGGLE),
     spec("hot_corners.top_left", "desktop", "Top-left corner", "", &["edge", "hot corner", "action"], select(CORNERS)),
     spec("hot_corners.top_right", "desktop", "Top-right corner", "", &["edge", "hot corner", "action"], select(CORNERS)),
     spec("hot_corners.bottom_left", "desktop", "Bottom-left corner", "", &["edge", "hot corner", "action"], select(CORNERS)),
     spec("hot_corners.bottom_right", "desktop", "Bottom-right corner", "", &["edge", "hot corner", "action"], select(CORNERS)),
-    spec("dock.enabled", "desktop", "App Dock", "Floating dock for pinned and running apps", &["apps", "opt-in"], TOGGLE),
-    spec("dock.position", "desktop", "Dock position", "", &["apps"], select(DOCK_POS)),
-    spec("dock.icon_size", "desktop", "Dock icon size", "", &["apps", "size", "large", "small"], select(DOCK_ICONS)),
-    spec("dock.stacks", "desktop", "Show Downloads / Screenshots stacks", "", &["apps", "folders", "downloads", "screenshots"], TOGGLE),
-    spec("dock.trash", "desktop", "Show Recycle Bin", "", &["apps", "trash", "bin", "delete"], TOGGLE),
-    spec("dock.hotkey", "desktop", "Dock hotkey", "", &["shortcut", "keyboard", "apps"], text("Win+Alt+D")),
-    // ---- System (live Windows settings; action rows open their page from search) ----
-    spec("system.display.resolution", "system_display", "Resolution", "", &["screen", "size", "pixels", "monitor", "display"], action(OPEN)),
-    spec("system.display.refresh", "system_display", "Refresh rate", "", &["hz", "fps", "monitor", "display", "smooth"], action(OPEN)),
-    spec("system.display.orientation", "system_display", "Orientation", "", &["rotate", "portrait", "landscape", "display"], action(OPEN)),
-    spec("system.display.primary", "system_display", "Main display", "", &["primary", "monitor", "multiple", "display"], action(OPEN)),
-    spec("system.display.brightness", "system_display", "Brightness", "", &["screen", "dim", "monitor", "ddc"], action(OPEN)),
-    spec("system.display.scale", "system_display", "Scale & layout in Windows", "", &["dpi", "zoom", "text size", "scaling"], action(OPEN)),
-    spec("system.sound.output", "system_sound", "Output device", "", &["speakers", "headphones", "volume", "default", "audio"], action(OPEN)),
-    spec("system.sound.input", "system_sound", "Input device", "", &["microphone", "mic", "mic volume", "default", "audio"], action(OPEN)),
-    spec("system.sound.mixer", "system_sound", "Volume mixer", "", &["apps", "per-app", "volume", "audio"], action(OPEN)),
-    spec("system.network.wifi", "system_network", "Wi-Fi", "", &["wireless", "wlan", "network", "password", "connect", "forget"], action(OPEN)),
-    spec("system.network.ethernet", "system_network", "Ethernet", "", &["wired", "lan", "cable", "ip address"], action(OPEN)),
-    spec("system.network.vpn", "system_network", "VPN", "", &["tunnel", "wireguard", "private network"], action(OPEN)),
-    spec("system.network.bluetooth", "system_network", "Bluetooth", "", &["headphones", "pair", "devices", "earbuds"], action(OPEN)),
-    spec("system.personalization.wallpaper", "system_personalization", "Desktop background", "", &["wallpaper", "image", "picture", "fit", "fill", "span"], action(OPEN)),
-    spec("wm.enabled", "system_personalization", "Window styling", "Accent border, tinted title bars and rounded corners on app windows", &["styler", "border", "accent", "titlebar", "opt-in"], TOGGLE),
-    spec("wm.focus_border", "system_personalization", "Focus border", "Accent outline on the active window", &["styler", "border", "active"], TOGGLE),
-    spec("wm.caption_tint", "system_personalization", "Tinted title bars", "", &["styler", "titlebar", "caption", "color"], TOGGLE),
-    spec("wm.corners", "system_personalization", "Window corners", "", &["styler", "rounded", "square", "radius"], select(WM_CORNERS)),
-    spec("wm.dark_titlebars", "system_personalization", "Dark title bars", "", &["styler", "titlebar", "dark mode"], TOGGLE),
-    SettingSpec {
-        elevated_note: ELEVATED,
-        ..spec("wm.tiling_chords", "system_personalization", "Window tiling", "Win+Alt with an arrow, C or F arranges the active window", &["tile", "snap", "layout", "keyboard", "opt-in"], TOGGLE)
-    },
-    spec("wm.gap_dip", "system_personalization", "Tiling gap", "", &["tile", "spacing", "margin"], slider(0.0, 32.0, 1.0, "px")),
-    spec("wm.exclude_exes", "system_personalization", "Excluded apps", "Never styled or tiled", &["styler", "tile", "exceptions", "games"], text("game.exe, app.exe")),
-    spec("system.apps.installed", "system_apps", "Installed apps", "", &["uninstall", "programs", "remove", "software"], action(OPEN)),
-    spec("system.apps.startup", "system_apps", "Startup apps", "", &["autostart", "boot", "login", "run", "sign in"], action(OPEN)),
-    spec("system.power.plan", "system_power", "Power plan", "", &["battery", "performance", "energy", "mode"], action(OPEN)),
-    spec("system.power.screen", "system_power", "Turn off the screen after", "", &["timeout", "display", "idle", "power"], action(OPEN)),
-    spec("system.power.sleep", "system_power", "Sleep after", "", &["timeout", "standby", "idle", "power"], action(OPEN)),
-    spec("system.power.storage", "system_power", "Storage", "", &["disk", "drive", "space", "free", "ssd"], action(OPEN)),
-    spec("system.power.cleanup", "system_power", "Clean temporary files", "", &["temp", "recycle bin", "cleanup", "free space", "trash"], action(OPEN)),
-    spec("system.about.device", "system_about", "This PC", "", &["version", "build", "cpu", "ram", "memory", "hardware", "windows", "about"], action(OPEN)),
-    spec("system.about.health", "system_about", "Full Shell health", "", &["check", "status", "diagnostics"], action(OPEN)),
-    spec("system.about.policy", "system_about", "Windows key policy", "", &["nowinkeys", "group policy", "registry", "diagnostics"], action(OPEN)),
-    spec("system.about.photos", "system_about", "Register Aether Photos", "", &["photos", "images", "pictures", "open with", "default app", "associations"], action(OPEN)),
-    spec("system.about.defaults", "system_about", "Default apps", "", &["open with", "file types", "associations", "photos", "video"], action(OPEN)),
-    spec("advanced.open_config", "advanced", "Config file", "", &["edit", "text", "toml", "file"], action("Open in editor")),
-    spec("advanced.reimport", "advanced", "Legacy config", "Replaces your current settings", &["import", "migrate", "toml"], action("Import again")),
+    // ---- Spotlight & files ----
+    spec(
+        "launcher_widgets.enabled",
+        "launcher",
+        "Spotlight widgets",
+        "Show a compact row of glanceable cards in empty Spotlight",
+        &["widgets", "spotlight", "schedule", "media", "focus", "ai", "cards"],
+        TOGGLE,
+    ),
+    spec(
+        "files.reindex",
+        "launcher",
+        "Native file index",
+        "Fast local filename index replacing external search tools",
+        &["file", "search", "index", "rebuild", "drives", "spotlight"],
+        action("Rebuild index"),
+    ),
+    spec("launcher_hotkey", "launcher", "Spotlight hotkey", "", &["shortcut", "keyboard", "search"], text("Alt+Space")),
+    spec("lens_hotkey", "launcher", "Screen Lens hotkey", "", &["shortcut", "screen search", "keyboard", "ocr"], text("Win+Alt+Q")),
+    spec("lens_auto_search", "launcher", "Search after selecting", "Screen Lens searches the web as soon as you select an area", &["lens", "screen search", "image", "automatic"], TOGGLE),
+    spec("launcher_web.fx_enabled", "launcher", "Currency conversion", "Amounts and currencies you type are sent to Google", &["google", "web", "privacy", "exchange", "rate", "fx"], TOGGLE),
+    spec("launcher_web.translate_enabled", "launcher", "Translation", "Text you translate is sent to Google", &["google", "web", "privacy", "language"], TOGGLE),
+    spec("launcher.quicklinks", "launcher", "Quicklinks", "Web searches run with @keyword", &["web", "url", "search"], action("Edit in config")),
+    spec("launcher.snippets", "launcher", "Snippets", "Text copied with ;keyword", &["text", "template"], action("Edit in config")),
+    spec("preferred_terminal", "launcher", "Terminal", "", &["executable", "path", "console", "shell", "wt"], text("wt.exe")),
+    spec("preferred_file_manager", "launcher", "File manager", "", &["executable", "path", "explorer", "folder", "fpilot"], text("explorer.exe")),
+    // ---- Appearance ----
+    spec("theme", "appearance", "Theme", "Color palette for every surface", &["color", "palette", "dark", "accent"], select(THEMES)),
+    spec("appearance.surface_style", "appearance", "Surface style", "", &["material", "glass", "oled", "matte", "elevated", "blur"], select(SURFACES)),
+    spec("opacity", "appearance", "Opacity", "", &["transparency", "alpha", "bar"], slider(0.5, 1.0, 0.01, "")),
+    spec("typography.ui_scale", "appearance", "UI scale", "", &["zoom", "text", "controls", "size", "dpi"], slider(0.85, 1.35, 0.05, "x")),
+    spec("typography.base_font_size", "appearance", "Base font size", "", &["text", "panels", "typography"], slider(11.0, 18.0, 0.5, "px")),
+    spec("typography.bar_font_size", "appearance", "Bar font size", "", &["text", "typography"], slider(10.5, 16.0, 0.5, "px")),
+    spec("typography.weight", "appearance", "Font weight", "", &["bold", "light", "typography"], slider(300.0, 700.0, 100.0, "")),
+    spec("appearance.corner_radius", "appearance", "Corner radius", "", &["round", "panels", "cards", "border"], slider(0.0, 16.0, 1.0, "px")),
+    spec("appearance.pill_radius", "appearance", "Pill radius", "", &["round", "controls", "border"], slider(0.0, 14.0, 1.0, "px")),
+    spec("bar_height", "appearance", "Bar height", "", &["size", "thickness"], slider(24.0, 56.0, 1.0, "px")),
+    spec("appearance.bar_padding_h", "appearance", "Bar padding", "", &["margin", "spacing"], slider(4.0, 18.0, 1.0, "px")),
+    spec("appearance.bar_gap", "appearance", "Bar gap", "", &["pills", "spacing"], slider(2.0, 14.0, 1.0, "px")),
+    spec("appearance.border_width", "appearance", "Border width", "", &["thickness", "outline", "stroke"], slider(0.0, 2.0, 0.5, "px")),
+    spec("appearance.shadow_strength", "appearance", "Shadow strength", "", &["depth", "elevation"], slider(0.0, 1.5, 0.1, "x")),
+    spec("animations_enabled", "appearance", "Animations", "", &["hover", "island", "motion", "reduce"], TOGGLE),
+    // ---- Gaming, AI & system ----
+    spec("gaming.rtss_exe", "gaming", "RTSS", "", &["rivatuner", "statistics server", "path", "fps", "cap"], text("RTSS.exe")),
+    spec("gaming.auto_cap_margin_hz", "gaming", "Auto cap margin", "Hz kept below the refresh rate", &["fps", "refresh", "vrr"], slider(0.0, 10.0, 1.0, " Hz")),
+    spec("gaming.extra_game_dirs", "gaming", "Extra game folders", "Scanned for direct-launch games (right-click a game in the Gaming flyout to toggle direct launch)", &["library", "directory", "steam", "epic", "direct"], action("Manage folders")),
+    spec("ai.auto_discover_t3", "gaming", "Discover T3 Code caches", "Combine T3 provider caches with local Claude and Codex CLI logins", &["ai", "claude", "codex", "chatgpt", "t3", "quota", "usage"], TOGGLE),
+    spec("ai.edit_accounts", "gaming", "AI accounts", "Configure extra OAuth or JSON endpoints in ai_accounts.toml", &["ai", "claude", "codex", "usage", "quota", "accounts"], action("Edit accounts")),
+    spec("ai.refresh", "gaming", "Refresh AI usage", "Poll connected AI accounts immediately", &["ai", "usage", "refresh", "quota"], action("Refresh now")),
+    spec("obs.overlay_enabled", "gaming", "Input overlay", "On-screen keyboard and mouse display", &["obs", "keys", "hud", "mouse"], TOGGLE),
+    spec("obs.auto_read_ws_config", "gaming", "Read OBS WebSocket config", "Use the port and password stored by OBS", &["websocket", "password"], TOGGLE),
+    spec("obs.host", "gaming", "OBS WebSocket host", "", &["websocket", "server"], text("127.0.0.1")),
+    spec("obs.port", "gaming", "OBS WebSocket port", "", &["websocket", "server"], text("4455")),
+    spec("media.discord_limit_mb", "gaming", "Discord upload limit", "Target size for compressed clips", &["compress", "size", "nitro", "media"], select(DISCORD)),
+    spec("media.watch_downloads", "gaming", "Watch Downloads", "List new media from your Downloads folder", &["folder", "media"], TOGGLE),
+    spec("media.watch_obs", "gaming", "Watch OBS recordings", "List new OBS recordings and replays", &["folder", "video", "media"], TOGGLE),
+    spec("media.replay_toast_enabled", "gaming", "Replay toast", "Show a toast when a replay is saved", &["notification", "clip", "media"], TOGGLE),
+    spec("media.replay_toast_secs", "gaming", "Replay toast duration", "", &["notification", "seconds", "media"], slider(2.0, 15.0, 1.0, "s")),
+    spec("media.clipboard_max_items", "gaming", "Clipboard items", "", &["history", "entries", "limit"], slider(10.0, 200.0, 5.0, "")),
+    spec("media.clipboard_max_ram_mb", "gaming", "Clipboard memory", "", &["history", "limit", "ram"], slider(8.0, 128.0, 4.0, " MB")),
+    // Windows Settings deep links (`ms-settings:`) instead of cloned OS pages.
+    spec("win.display", "gaming", "Display settings", "Resolution, refresh rate, HDR and scaling in Windows", &["windows", "monitor", "resolution", "refresh", "scale", "dpi"], action("Open")),
+    spec("win.sound", "gaming", "Sound settings", "Audio devices and advanced mixer in Windows", &["windows", "audio", "speakers", "microphone", "volume"], action("Open")),
+    spec("win.network", "gaming", "Network & Wi-Fi", "Connections, proxy and Ethernet in Windows", &["windows", "wifi", "wi-fi", "ethernet", "vpn", "internet"], action("Open")),
+    spec("win.bluetooth", "gaming", "Bluetooth & devices", "Pair headphones and peripherals in Windows", &["windows", "bluetooth", "pair", "headphones"], action("Open")),
+    spec("win.startup", "gaming", "Startup apps", "Manage apps that launch at Windows sign-in", &["windows", "startup", "autostart", "boot", "login"], action("Open")),
+    spec("win.defaults", "gaming", "Default apps", "File associations and default handlers in Windows", &["windows", "default apps", "associations", "open with", "photos"], action("Open")),
+    spec("win.power", "gaming", "Power & sleep", "Sleep timers, battery and power mode in Windows", &["windows", "power", "battery", "sleep", "storage"], action("Open")),
+    spec("advanced.open_config", "gaming", "Config file", "", &["edit", "text", "toml", "file", "advanced"], action("Open in editor")),
+    spec("advanced.reimport", "gaming", "Legacy config", "Replaces your current settings", &["import", "migrate", "toml", "advanced"], action("Import again")),
 ];
 
 pub fn index_of(id: &str) -> Option<usize> {
@@ -379,12 +340,12 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "bar.quick_action" => SettingValue::Choice(cfg.bar_layout.quick_action.key().into()),
         "bar.layout_preset" => SettingValue::Choice(layout_preset(&cfg.bar_layout).into()),
         "show_seconds" => Bool(cfg.show_seconds),
+        "launcher_widgets.enabled" => Bool(cfg.launcher_widgets.enabled),
         "launcher_hotkey" => Text(cfg.launcher_hotkey.clone()),
         "lens_hotkey" => Text(cfg.lens_hotkey.clone()),
         "lens_auto_search" => Bool(cfg.lens_auto_search),
         "preferred_terminal" => Text(cfg.preferred_terminal.clone()),
         "preferred_file_manager" => Text(cfg.preferred_file_manager.clone()),
-        "everything_exe" => Text(cfg.everything_exe.clone()),
         "launcher_web.fx_enabled" => Bool(cfg.launcher_web.fx_enabled),
         "launcher_web.translate_enabled" => Bool(cfg.launcher_web.translate_enabled),
         "media.discord_limit_mb" => choice(DISCORD, DISCORD_VALUES, &cfg.media.discord_limit_mb),
@@ -396,6 +357,7 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "media.clipboard_max_ram_mb" => Int(cfg.media.clipboard_max_ram_mb as i64),
         "gaming.rtss_exe" => Text(cfg.gaming.rtss_exe.clone()),
         "gaming.auto_cap_margin_hz" => Int(cfg.gaming.auto_cap_margin_hz.into()),
+        "ai.auto_discover_t3" => Bool(cfg.auto_discover_t3_caches),
         "obs.host" => Text(cfg.obs.host.clone()),
         "obs.port" => Text(cfg.obs.port.to_string()),
         "obs.auto_read_ws_config" => Bool(cfg.obs.auto_read_ws_config),
@@ -414,6 +376,10 @@ pub fn get(cfg: &Config, id: &str) -> Option<SettingValue> {
         "hot_corners.bottom_left" => choice(CORNERS, CORNER_VALUES, &cfg.hot_corners.bottom_left),
         "hot_corners.bottom_right" => choice(CORNERS, CORNER_VALUES, &cfg.hot_corners.bottom_right),
         "dock.enabled" => Bool(cfg.dock.enabled),
+        "dock.auto_hide" => Bool(cfg.dock.auto_hide),
+        "dock.pure_macos" => Bool(cfg.dock.pure_macos),
+        "dock.show_labels" => Bool(cfg.dock.show_labels),
+        "dock.multi_monitor" => Bool(cfg.dock.multi_monitor),
         "dock.position" => choice(DOCK_POS, DOCK_POS_VALUES, &cfg.dock.position),
         "dock.hotkey" => Text(cfg.dock.hotkey.clone()),
         "dock.icon_size" => choice(DOCK_ICONS, DOCK_ICON_VALUES, &dock_icon_step(cfg.dock.icon_size)),
@@ -481,12 +447,21 @@ pub fn hidden_note(cfg: &Config, id: &str) -> Option<&'static str> {
         | "hot_corners.top_right"
         | "hot_corners.bottom_left"
         | "hot_corners.bottom_right" => (cfg.hot_corners.enabled, "Applies when Hot corners is on"),
-        "dock.position" | "dock.hotkey" | "dock.icon_size" | "dock.stacks" | "dock.trash" => {
-            (cfg.dock.enabled, "Applies when App Dock is on")
-        }
+        "dock.auto_hide"
+        | "dock.pure_macos"
+        | "dock.multi_monitor"
+        | "dock.position"
+        | "dock.hotkey"
+        | "dock.icon_size"
+        | "dock.stacks"
+        | "dock.trash" => (cfg.dock.enabled, "Applies when App Dock is on"),
+        "dock.show_labels" => (
+            cfg.dock.enabled && !cfg.dock.pure_macos,
+            "Applies when App Dock is on and Pure macOS dock is off",
+        ),
         "media.replay_toast_secs" => (cfg.media.replay_toast_enabled, "Applies when Replay toast is on"),
         "desktop.pass_media_keys" => (cfg.desktop.replace_osd, "Applies when Volume indicator is on"),
-        // `shell_guard` only acts while Full Shell owns the taskbar and the Win key (§1.5).
+        // `shell_guard` only acts while Full Shell owns the taskbar and the Win key.
         "shell.hard_lock" | "shell.freeze_start" | "shell.freeze_search" | "shell.freeze_widgets" => {
             (full_shell_core(cfg), "Applies when the taskbar is replaced and Win is replaced")
         }
@@ -568,7 +543,7 @@ pub fn value_text(cfg: &Config, id: &str) -> Option<String> {
 /// Text shown while a field is not being edited: program paths appear as the program's name.
 pub fn display_text<'a>(id: &str, text: &'a str) -> &'a str {
     match id {
-        "preferred_terminal" | "preferred_file_manager" | "everything_exe" | "gaming.rtss_exe" => {
+        "preferred_terminal" | "preferred_file_manager" | "gaming.rtss_exe" => {
             std::path::Path::new(text).file_stem().and_then(|s| s.to_str()).unwrap_or(text)
         }
         _ => text,
@@ -604,15 +579,20 @@ fn set_bool(cfg: &mut Config, id: &str, b: bool) -> bool {
     if id == "wm.enabled" && b && !cfg.wm.enabled {
         seed_wm_styler(cfg);
     }
+    if id == "launcher_widgets.enabled" && b && !cfg.launcher_widgets.enabled && cfg.launcher_widgets.items.is_empty() {
+        cfg.launcher_widgets.items = aether_types::LauncherWidgetsConfig::default().items;
+    }
     *match id {
         "animations_enabled" => &mut cfg.animations_enabled,
         "show_seconds" => &mut cfg.show_seconds,
+        "launcher_widgets.enabled" => &mut cfg.launcher_widgets.enabled,
         "launcher_web.fx_enabled" => &mut cfg.launcher_web.fx_enabled,
         "launcher_web.translate_enabled" => &mut cfg.launcher_web.translate_enabled,
         "media.watch_downloads" => &mut cfg.media.watch_downloads,
         "media.watch_obs" => &mut cfg.media.watch_obs,
         "media.replay_toast_enabled" => &mut cfg.media.replay_toast_enabled,
         "lens_auto_search" => &mut cfg.lens_auto_search,
+        "ai.auto_discover_t3" => &mut cfg.auto_discover_t3_caches,
         "obs.auto_read_ws_config" => &mut cfg.obs.auto_read_ws_config,
         "obs.overlay_enabled" => &mut cfg.obs.overlay_enabled,
         "replace_win_key" => &mut cfg.replace_win_key,
@@ -624,6 +604,10 @@ fn set_bool(cfg: &mut Config, id: &str, b: bool) -> bool {
         "desktop.pass_media_keys" => &mut cfg.desktop.pass_media_keys,
         "hot_corners.enabled" => &mut cfg.hot_corners.enabled,
         "dock.enabled" => &mut cfg.dock.enabled,
+        "dock.auto_hide" => &mut cfg.dock.auto_hide,
+        "dock.pure_macos" => &mut cfg.dock.pure_macos,
+        "dock.show_labels" => &mut cfg.dock.show_labels,
+        "dock.multi_monitor" => &mut cfg.dock.multi_monitor,
         "dock.stacks" => &mut cfg.dock.stacks,
         "dock.trash" => &mut cfg.dock.trash,
         "shell.hard_lock" => &mut cfg.shell.hard_lock,
@@ -679,8 +663,7 @@ fn set_text(cfg: &mut Config, id: &str, t: &str) -> bool {
         cfg.wm.exclude_exes = parse_exes(t);
         return true;
     }
-    // Empty `everything_exe` means auto-detect a standard install.
-    if (t.is_empty() && id != "everything_exe") || (id.ends_with("hotkey") && crate::hotkeys::parse(t).is_none()) {
+    if t.is_empty() || (id.ends_with("hotkey") && crate::hotkeys::parse(t).is_none()) {
         return false;
     }
     let slot = match id {
@@ -697,7 +680,6 @@ fn set_text(cfg: &mut Config, id: &str, t: &str) -> bool {
         "lens_hotkey" => &mut cfg.lens_hotkey,
         "preferred_terminal" => &mut cfg.preferred_terminal,
         "preferred_file_manager" => &mut cfg.preferred_file_manager,
-        "everything_exe" => &mut cfg.everything_exe,
         "gaming.rtss_exe" => &mut cfg.gaming.rtss_exe,
         "obs.host" => &mut cfg.obs.host,
         "dock.hotkey" => &mut cfg.dock.hotkey,
@@ -714,21 +696,25 @@ mod tests {
     #[test]
     fn search_matches_title_description_keyword_and_section() {
         let ids = |q: &str| filter_specs(q).iter().map(|s| s.id).collect::<Vec<_>>();
-        // One probe per section, through different fields.
         for (query, id) in [
             ("CORNER radius", "appearance.corner_radius"),
             ("composer", "bar.layout"),
-            ("voidtools", "everything_exe"),
+            ("file index", "files.reindex"),
             ("compressed clips", "media.discord_limit_mb"),
             ("rivatuner", "gaming.rtss_exe"),
             ("auto search", "lens_auto_search"),
             ("recycle", "dock.trash"),
+            ("macos", "dock.pure_macos"),
+            ("labels", "dock.show_labels"),
+            ("multi-monitor", "dock.multi_monitor"),
             ("taskbar preset", "preset.full_shell"),
             ("hide windows", "preset.full_shell"),
             ("screenshots", "bar.quick_action"),
             ("telemetry", "bar.layout_preset"),
             ("usage", "bar.clear_usage"),
             ("toml", "advanced.open_config"),
+            ("claude", "ai.edit_accounts"),
+            ("display", "win.display"),
         ] {
             assert!(ids(query).contains(&id), "{query} should find {id}");
         }
@@ -742,35 +728,20 @@ mod tests {
     }
 
     #[test]
-    fn ids_are_unique_and_sections_known_and_populated() {
+    fn ids_are_unique_and_six_flat_sections_populated() {
         for (i, s) in SPECS.iter().enumerate() {
             assert_eq!(index_of(s.id), Some(i), "duplicate {}", s.id);
             assert!(section_index(s.section).is_some(), "{}", s.section);
         }
         let ids: Vec<&str> = SECTIONS.iter().map(|s| s.id).collect();
-        let aether = ["quick", "appearance", "bar", "launcher", "desktop", "media", "gaming", "advanced"];
-        let system = [
-            "system_display",
-            "system_sound",
-            "system_network",
-            "system_personalization",
-            "system_apps",
-            "system_power",
-            "system_about",
-        ];
-        // The AetherShell keys keep their indices; System follows in its own rail group.
-        assert_eq!(ids, [&aether[..], &system[..]].concat());
-        let group = |g| group_sections(g).map(|i| SECTIONS[i].id).collect::<Vec<_>>();
-        assert_eq!(group(Group::AetherShell), aether);
-        assert_eq!(group(Group::System), system);
-        assert_eq!(section_index("system"), section_index("system_display"), "Win+I lands on Display");
-        // v5.1 entry points (`settings_window::open_section`).
+        assert_eq!(ids, ["quick", "bar", "desktop", "launcher", "appearance", "gaming"]);
         assert_eq!(section_index("top_bar"), section_index("bar"));
         assert_eq!(section_index("quick_setup"), Some(0));
-        assert_eq!(section_index("desktop"), Some(4));
-        assert_eq!(section_index("dock"), Some(4), "Dock menu ▸ Settings lands on Dock & desktop");
-        // The deprecated Clean desktop preset is not offered (its serde name lives on in types).
+        assert_eq!(section_index("dock"), section_index("desktop"));
+        assert_eq!(section_index("advanced"), section_index("gaming"));
+        assert_eq!(section_index("system_display"), section_index("gaming"));
         assert_eq!(index_of("preset.clean_desktop"), None);
+        assert_eq!(index_of("everything_exe"), None, "Voidtools Everything replaced by native file index");
         assert!(SECTIONS.iter().all(|s| SPECS.iter().any(|x| x.section == s.id)));
     }
 
@@ -831,19 +802,20 @@ mod tests {
         assert_eq!(c.dock.icon_size, 48.0);
         assert_eq!(value_text(&c, "dock.icon_size").unwrap(), "48");
         assert!(set(&mut c, "dock.icon_size", &SettingValue::Choice("56".into())) && c.dock.icon_size == 56.0);
-        // A stored v4 size reads as its nearest grid step.
         c.dock.icon_size = 44.0;
         assert_eq!(get(&c, "dock.icon_size"), Some(SettingValue::Choice("48".into())));
-        for id in ["dock.stacks", "dock.trash"] {
+        for id in ["dock.stacks", "dock.trash", "dock.auto_hide"] {
             assert_eq!(get(&c, id), Some(SettingValue::Bool(true)), "{id}");
             assert!(set(&mut c, id, &SettingValue::Bool(false)));
         }
-        assert!(!c.dock.stacks && !c.dock.trash);
+        assert!(!c.dock.stacks && !c.dock.trash && !c.dock.auto_hide);
+        assert!(set(&mut c, "dock.pure_macos", &SettingValue::Bool(true)) && c.dock.pure_macos);
+        assert!(set(&mut c, "dock.show_labels", &SettingValue::Bool(true)) && c.dock.show_labels);
+        assert!(set(&mut c, "dock.multi_monitor", &SettingValue::Bool(true)) && c.dock.multi_monitor);
         let corner = SettingValue::Choice("show_desktop".into());
         assert!(set(&mut c, "hot_corners.top_left", &corner));
         assert_eq!(c.hot_corners.top_left, CornerAction::ShowDesktop);
         assert_eq!(value_text(&c, "hot_corners.top_left").unwrap(), "Show desktop");
-        assert_eq!(Config::default().hot_corners.top_left, CornerAction::None);
     }
 
     #[test]
@@ -874,7 +846,20 @@ mod tests {
                 ][..],
                 "hot_corners.enabled",
             ),
-            (&["dock.position", "dock.hotkey", "dock.icon_size", "dock.stacks", "dock.trash"], "dock.enabled"),
+            (
+                &[
+                    "dock.auto_hide",
+                    "dock.pure_macos",
+                    "dock.show_labels",
+                    "dock.multi_monitor",
+                    "dock.position",
+                    "dock.hotkey",
+                    "dock.icon_size",
+                    "dock.stacks",
+                    "dock.trash",
+                ],
+                "dock.enabled",
+            ),
             (&["media.replay_toast_secs"], "media.replay_toast_enabled"),
             (&["desktop.pass_media_keys"], "desktop.replace_osd"),
         ] {
@@ -887,6 +872,12 @@ mod tests {
                 }
             }
         }
+        // `dock.show_labels` hides when Pure macOS dock is enabled.
+        let mut mac = base.clone();
+        mac.dock.enabled = true;
+        mac.dock.pure_macos = true;
+        assert!(!visible(&mac, "dock.show_labels"));
+
         for (host, auto, want) in [
             ("127.0.0.1", true, false),
             ("localhost", true, false),
@@ -949,8 +940,7 @@ mod tests {
 
     #[test]
     fn dead_rows_are_gone_and_lens_auto_search_lives_in_launcher() {
-        // Sentinel detection behaved exactly like the adaptive poll; the disk cache has no writer.
-        for id in ["hot_corners.mode", "media.clipboard_disk_cache"] {
+        for id in ["hot_corners.mode", "media.clipboard_disk_cache", "everything_exe"] {
             assert_eq!(index_of(id), None, "{id}");
         }
         assert!(filter_specs("sentinel").is_empty() && filter_specs("disk cache").is_empty());
@@ -964,7 +954,6 @@ mod tests {
 
     #[test]
     fn program_paths_are_shown_by_name() {
-        assert_eq!(display_text("everything_exe", r"C:\Program Files (x86)\Everything\Everything.exe"), "Everything");
         assert_eq!(display_text("preferred_terminal", "wt.exe"), "wt");
         assert_eq!(display_text("preferred_terminal", ""), "");
         assert_eq!(display_text("obs.host", "obs.example.com"), "obs.example.com");
@@ -977,24 +966,49 @@ mod tests {
         assert!(set(&mut cfg, "wm.enabled", &SettingValue::Bool(true)));
         assert!(cfg.wm.focus_border && cfg.wm.caption_tint && cfg.wm.corners == WmCorners::Round);
         assert!(!cfg.wm.dark_titlebars, "dark title bars stay opt-in");
-        // Off, then a choice of the user's, then on again: nothing is re-seeded.
         assert!(set(&mut cfg, "wm.enabled", &SettingValue::Bool(false)));
         cfg.wm.focus_border = false;
         cfg.wm.caption_tint = false;
         cfg.wm.corners = WmCorners::Square;
         assert!(set(&mut cfg, "wm.enabled", &SettingValue::Bool(true)));
         assert!(!cfg.wm.focus_border && !cfg.wm.caption_tint && cfg.wm.corners == WmCorners::Square);
-        // Sub-flags explain their gate while the styler is off.
         cfg.wm.enabled = false;
         assert!(hidden_note(&cfg, "wm.focus_border").is_some());
         assert!(hidden_note(&cfg, "shell.hard_lock").is_some(), "Full Shell lock needs Full Shell");
         cfg.desktop.taskbar_mode = TaskbarMode::Replace;
         cfg.replace_win_key = true;
         assert!(hidden_note(&cfg, "shell.hard_lock").is_none());
-        // Excluded apps: trimmed, lower-case, deduped; empty clears.
         assert!(set(&mut cfg, "wm.exclude_exes", &SettingValue::Text("Game.exe; app.exe, game.exe".into())));
         assert_eq!(cfg.wm.exclude_exes, ["game.exe", "app.exe"]);
         assert!(set(&mut cfg, "wm.exclude_exes", &SettingValue::Text(String::new())));
         assert!(cfg.wm.exclude_exes.is_empty());
+    }
+
+    #[test]
+    fn launcher_widgets_enabled_round_trips_and_is_searchable() {
+        let mut cfg = Config::default();
+        assert_eq!(get(&cfg, "launcher_widgets.enabled"), Some(SettingValue::Bool(true)));
+        assert_eq!(cfg.launcher_widgets.items.len(), 4);
+        cfg.launcher_widgets.items = vec![
+            aether_types::LauncherWidgetItem { id: "schedule".into(), weight: 2 },
+            aether_types::LauncherWidgetItem { id: "focus".into(), weight: 1 },
+        ];
+        let saved = cfg.launcher_widgets.items.clone();
+        assert!(set(&mut cfg, "launcher_widgets.enabled", &SettingValue::Bool(false)));
+        assert_eq!(get(&cfg, "launcher_widgets.enabled"), Some(SettingValue::Bool(false)));
+        assert_eq!(cfg.launcher_widgets.items, saved, "toggling off preserves saved layout");
+        assert!(set(&mut cfg, "launcher_widgets.enabled", &SettingValue::Bool(true)));
+        assert_eq!(get(&cfg, "launcher_widgets.enabled"), Some(SettingValue::Bool(true)));
+        assert_eq!(cfg.launcher_widgets.items, saved);
+        cfg.launcher_widgets.enabled = false;
+        cfg.launcher_widgets.items.clear();
+        assert!(set(&mut cfg, "launcher_widgets.enabled", &SettingValue::Bool(true)));
+        assert_eq!(cfg.launcher_widgets.items.len(), 4);
+        for q in ["widgets", "spotlight", "schedule", "media", "focus", "ai", "cards"] {
+            assert!(
+                filter_specs(q).iter().any(|s| s.id == "launcher_widgets.enabled"),
+                "query {q:?} should find launcher_widgets.enabled"
+            );
+        }
     }
 }

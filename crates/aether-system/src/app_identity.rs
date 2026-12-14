@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use windows::core::{GUID, HSTRING, PWSTR};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, PROPERTYKEY, UNICODE_STRING};
-use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, QueryDosDeviceW, VerQueryValueW};
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PROPVARIANT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile,
@@ -198,8 +198,8 @@ fn exe_file_lower(s: &str) -> String {
     t.rsplit(['\\', '/']).next().unwrap_or(t).to_lowercase()
 }
 
-/// `SystemProcessIdInformation` (class 88): the image path of `pid` without opening it.
-fn image_name_no_handle(pid: u32) -> Option<String> {
+/// `SystemProcessIdInformation` (class 88): the NT image path of `pid` without opening it.
+pub fn image_name_no_handle(pid: u32) -> Option<String> {
     #[repr(C)]
     struct SystemProcessIdInformation {
         process_id: usize,
@@ -223,7 +223,47 @@ fn image_name_no_handle(pid: u32) -> Option<String> {
         return None;
     }
     let chars = (info.image_name.Length as usize / 2).min(buf.len());
-    Some(String::from_utf16_lossy(&buf[..chars]))
+    let s = String::from_utf16_lossy(&buf[..chars]);
+    (!s.is_empty()).then_some(s)
+}
+
+/// Converts an NT device path (`\Device\HarddiskVolume3\...`) to a Win32 drive path (`C:\...`).
+/// Safe to call without process handles; returns the input unchanged when no drive matches.
+pub fn nt_to_dos_path(nt: &str) -> String {
+    fn drive_map() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut buf = [0u16; 512];
+        for letter in b'A'..=b'Z' {
+            let dev = [u16::from(letter), u16::from(b':'), 0];
+            // SAFETY: NUL-terminated drive name and fixed output buffer.
+            let n = unsafe { QueryDosDeviceW(windows::core::PCWSTR(dev.as_ptr()), Some(&mut buf)) } as usize;
+            if n > 0 {
+                let end = buf[..n.min(buf.len())].iter().position(|&c| c == 0).unwrap_or(n.min(buf.len()));
+                let prefix = String::from_utf16_lossy(&buf[..end]);
+                if !prefix.is_empty() {
+                    out.push((prefix, format!("{}:", letter as char)));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        out
+    }
+    static MAP: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let nt_lower = nt.to_ascii_lowercase();
+    for (prefix, drive) in MAP.get_or_init(drive_map) {
+        let pl = prefix.to_ascii_lowercase();
+        if nt_lower.starts_with(&pl)
+            && (nt.len() == prefix.len() || nt.as_bytes().get(prefix.len()) == Some(&b'\\'))
+        {
+            return format!("{drive}{}", &nt[prefix.len()..]);
+        }
+    }
+    nt.to_string()
+}
+
+/// Handle-free Win32 image path for `pid` (safe for anti-cheat / elevated / PPL processes).
+pub fn image_path_no_handle(pid: u32) -> Option<String> {
+    image_name_no_handle(pid).map(|nt| nt_to_dos_path(&nt))
 }
 
 /// `(create_time, win32 image path)` through a limited-information handle. Never for games.
@@ -246,7 +286,7 @@ fn query_process(pid: u32) -> Option<(u64, String)> {
 }
 
 /// `PKEY_AppUserModel_ID` of the window's property store (packaged and AUMID-tagged apps).
-fn window_aumid(hwnd: HWND) -> Option<Arc<str>> {
+pub fn window_aumid(hwnd: HWND) -> Option<Arc<str>> {
     // SAFETY: PROPVARIANT is cleared after reading; the string is copied out first.
     unsafe {
         let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
@@ -267,6 +307,8 @@ fn known_name(stem_lower: &str) -> Option<&'static str> {
         "fpilot" => "File Pilot",
         "wt" | "windowsterminal" => "Terminal",
         "msedge" => "Microsoft Edge",
+        "systemsettings" => "Settings",
+        "taskmgr" => "Task Manager",
         "applicationframehost" | "" => "App",
         _ => return None,
     })

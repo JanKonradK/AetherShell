@@ -68,11 +68,14 @@ pub enum HitAction {
     Overlay,
     PauseResume,
     ResetTimer,
-    MuteMaster,
+    /// Sound (`91%`) pill: opens the dedicated Sound & Media flyout.
+    Sound,
+    /// Keyboard layout (`PL` / `US`) pill: opens the Keyboard Layout switcher flyout.
+    KeyboardLayout,
     Settings,
     Notifications,
     Dock,
-    /// Background apps (taskbar `Replace` mode): the tray UIA popover, peek as its fallback.
+    /// Background apps (notification area): the tray UIA popover, peek as its fallback.
     TrayPeek,
     /// The adaptive center pill showing `kind`.
     QuickAction(QuickActionKind),
@@ -115,7 +118,8 @@ pub fn bar_context(d: &View<'_, '_>, live: &BarLive) -> BarContextV51 {
         obs_running: d.obs.running,
         unseen_captures: d.shots.unseen,
         ai_accounts: d.ai.accounts.len() as u32,
-        tray_peek: d.cfg.desktop.taskbar_mode == TaskbarMode::Replace && TRAY_PEEK_ACTION.is_some(),
+        tray_peek: (d.cfg.desktop.tray_uia || d.cfg.desktop.taskbar_mode == TaskbarMode::Replace)
+            && TRAY_PEEK_ACTION.is_some(),
     };
     BarContextV51 {
         base,
@@ -325,31 +329,38 @@ pub fn game_label(exe: &str) -> &str {
     }
 }
 
-/// Remaining % of one account right now; an account without windows has its full quota.
-fn account_left(a: &AiAccountUsage, now: i64) -> f32 {
-    a.min_left(now).unwrap_or(100.0).clamp(0.0, 100.0)
+/// Remaining % of one account right now; `None` when the account has no live (non-expired)
+/// quota windows, so windowless or expired accounts never fabricate "100% left".
+fn account_left(a: &AiAccountUsage, now: i64) -> Option<f32> {
+    a.min_left(now).map(|v| v.clamp(0.0, 100.0))
 }
 
-/// Ready accounts (no error, more than 5% left), total accounts and the remaining % of each.
-pub fn ai_ready_counts(ai: &AiUsageSnapshot) -> (usize, usize, Vec<f32>) {
+/// Ready accounts (no error, live window with more than 5% left), total accounts, and the
+/// remaining % of each account (`None` when no live quota window is reported).
+pub fn ai_ready_counts(ai: &AiUsageSnapshot) -> (usize, usize, Vec<Option<f32>>) {
     ai_ready_counts_at(ai, chrono::Utc::now().timestamp())
 }
 
-/// [`ai_ready_counts`] at `now` (Unix seconds), so expired windows count as full.
-pub fn ai_ready_counts_at(ai: &AiUsageSnapshot, now: i64) -> (usize, usize, Vec<f32>) {
-    let lefts: Vec<f32> = ai.accounts.iter().map(|a| account_left(a, now)).collect();
-    let ready = ai.accounts.iter().zip(&lefts).filter(|(a, l)| a.error.is_none() && **l > 5.0).count();
+/// [`ai_ready_counts`] at `now` (Unix seconds); expired windows do not fabricate 100% capacity.
+pub fn ai_ready_counts_at(ai: &AiUsageSnapshot, now: i64) -> (usize, usize, Vec<Option<f32>>) {
+    let lefts: Vec<Option<f32>> = ai.accounts.iter().map(|a| account_left(a, now)).collect();
+    let ready = ai
+        .accounts
+        .iter()
+        .zip(&lefts)
+        .filter(|(a, l)| a.error.is_none() && l.is_some_and(|v| v > 5.0))
+        .count();
     (ready, ai.accounts.len(), lefts)
 }
 
 /// Index and remaining % of the account that can do the most right now: the best ready
-/// account, else the best of all.
+/// account, else the best account with live windows.
 fn ai_best(ai: &AiUsageSnapshot, now: i64) -> Option<(usize, f32)> {
     let best = |ready_only: bool| {
         ai.accounts
             .iter()
             .enumerate()
-            .map(|(i, a)| (i, a, account_left(a, now)))
+            .filter_map(|(i, a)| Some((i, a, account_left(a, now)?)))
             .filter(|(_, a, l)| !ready_only || (a.error.is_none() && *l > 5.0))
             .max_by(|x, y| x.2.total_cmp(&y.2))
             .map(|(i, _, l)| (i, l))
@@ -359,18 +370,31 @@ fn ai_best(ai: &AiUsageSnapshot, now: i64) -> Option<(usize, f32)> {
 
 /// `"AI 5h 78% · wk 41% left"` for the best account, plus the ready count with several accounts.
 fn ai_tooltip(ai: &AiUsageSnapshot, now: i64) -> Option<String> {
-    let (i, left) = ai_best(ai, now)?;
-    let a = &ai.accounts[i];
-    let spans: Vec<String> = [("5h", a.five_hour()), ("wk", a.weekly())]
-        .into_iter()
-        .filter_map(|(tag, w)| w.map(|w| format!("{tag} {:.0}%", w.left_at(now))))
-        .collect();
-    let mut tip = if spans.is_empty() { format!("AI {left:.0}% left") } else { format!("AI {} left", spans.join(" · ")) };
-    if ai.accounts.len() > 1 {
-        let (ready, total, _) = ai_ready_counts_at(ai, now);
-        tip.push_str(&format!(" · {ready}/{total} ready"));
+    if let Some((i, left)) = ai_best(ai, now) {
+        let a = &ai.accounts[i];
+        let spans: Vec<String> = [("5h", a.five_hour()), ("wk", a.weekly())]
+            .into_iter()
+            .filter_map(|(tag, w)| {
+                let w = w.filter(|w| !w.is_expired(now))?;
+                Some(format!("{tag} {:.0}%", w.left_percent()))
+            })
+            .collect();
+        let mut tip = if spans.is_empty() {
+            format!("AI {left:.0}% left")
+        } else {
+            format!("AI {} left", spans.join(" · "))
+        };
+        if ai.accounts.len() > 1 {
+            let (ready, total, _) = ai_ready_counts_at(ai, now);
+            tip.push_str(&format!(" · {ready}/{total} ready"));
+        }
+        return Some(tip);
     }
-    Some(tip)
+    if ai.accounts.is_empty() {
+        return None;
+    }
+    let all_err = ai.accounts.iter().all(|a| a.error.is_some());
+    Some(if all_err { "AI · Check failed".into() } else { "AI · Needs refresh".into() })
 }
 
 /// `"00:04:12.400"` → `"04:12"`; hours are kept once they count.
@@ -570,19 +594,41 @@ fn content(d: &View<'_, '_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleI
             let label = if muted { "Muted".into() } else { format!("{pct}%") };
             // Muted is a normal state: muted ink, not a warning.
             let (glyph, tint) = if muted { (icon::MUTED, pal.muted) } else { (icon::SPEAKER, pal.text) };
-            Content { glyph_tint: tint, ..value(glyph, "Vol", label, tint, HubTab::Audio) }
+            let text_only = if muted { "Muted".into() } else { format!("Vol {pct}%") };
+            Content {
+                glyph_tint: tint,
+                tip: Some("Sound & Media · Right-click to mute".into()),
+                ..Content::plain(glyph, label, text_only, Font::Ui, tint, tint, Some(HitAction::Sound))
+            }
         }
         BarModuleId::Keyboard => {
-            value("\u{E765}", "KB", snap.keyboard_layout.clone(), pal.text, HubTab::Productivity)
+            let lay = snap.keyboard_layout.clone();
+            let text_only = if lay.is_empty() { "KB".into() } else { format!("KB {lay}") };
+            Content {
+                tip: Some("Keyboard layout · Right-click to cycle".into()),
+                ..Content::plain("\u{E765}", lay, text_only, Font::Ui, pal.text, pal.muted, Some(HitAction::KeyboardLayout))
+            }
         }
         BarModuleId::AiUsage => {
             let best = ai_best(d.ai, d.now);
             let (label, tint) = match best {
+                None if !d.ai.accounts.is_empty() => ("AI —".into(), pal.muted),
                 None => (String::new(), pal.muted),
-                Some((_, left)) => (format!("{left:.0}% left"), left_color(pal, left)),
+                Some((_, left)) => (format!("AI {left:.0}%"), left_color(pal, left)),
             };
-            let base = value("\u{E99A}", "AI", label, tint, HubTab::AiUsage);
-            Content { tip: ai_tooltip(d.ai, d.now), ..base }
+            let text_only = if label.is_empty() { "AI".into() } else { label.clone() };
+            Content {
+                tip: ai_tooltip(d.ai, d.now),
+                ..Content::plain(
+                    "\u{E99A}",
+                    label,
+                    text_only,
+                    Font::Mono,
+                    tint,
+                    mix(pal.muted, tint, 0.5),
+                    Some(HitAction::Hub(HubTab::AiUsage)),
+                )
+            }
         }
         BarModuleId::Schedule => {
             let label = schedule_whisper(d).unwrap_or_default();
@@ -761,6 +807,8 @@ pub fn tooltip_for(d: &BarData<'_>, fx: &BarFx<'_>, action: HitAction) -> Option
         HitAction::Hub(HubTab::Obs) => BarModuleId::Obs,
         HitAction::Hub(HubTab::AiUsage) => BarModuleId::AiUsage,
         HitAction::QuickAction(_) => BarModuleId::QuickAction,
+        HitAction::Sound => BarModuleId::Audio,
+        HitAction::KeyboardLayout => BarModuleId::Keyboard,
         _ => return None,
     };
     let pal = d.cfg.theme.palette();
@@ -1150,15 +1198,7 @@ fn draw_cluster(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, ct: &Content
 
 fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &SolvedPill, ct: &Content, r: Rect) {
     let pal = c.pal;
-    let audio_split = pill.id == BarModuleId::Audio && pill.mode == BarDisplayMode::IconAndText;
-    let level = |f: &dyn Fn(HitAction) -> f32| {
-        let v = ct.action.map_or(0.0, f);
-        if audio_split {
-            v.max(f(HitAction::MuteMaster))
-        } else {
-            v
-        }
-    };
+    let level = |f: &dyn Fn(HitAction) -> f32| ct.action.map_or(0.0, f);
     // Active (its surface is open): a static wash. Hover is the shared backdrop drawn under all
     // pills; press adds a tint on top. Fills only, never a text scale.
     let active = level(d.glow).clamp(0.0, 1.0);
@@ -1240,30 +1280,29 @@ fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &Solved
         }
     }
 
-    if audio_split {
-        let mute_w = (PAD + column + INNER_GAP * 0.5).min(r.w * 0.5);
-        c.hit(Rect::new(r.x, r.y, mute_w, r.h), HitAction::MuteMaster);
-        c.hit(Rect::new(r.x + mute_w, r.y, r.w - mute_w, r.h), HitAction::Hub(HubTab::Audio));
-    } else if let Some(action) = ct.action {
+    if let Some(action) = ct.action {
         c.hit(r, action);
     }
 }
 
 /// Remaining quota per AI account: height and colour both mean "left".
+/// Accounts without live windows render an empty track rather than a fabricated full bar.
 fn micro_bars(c: &mut C, d: &View<'_, '_>, x: f32, r: Rect) {
     let pal = c.pal;
     let (_, _, lefts) = ai_ready_counts_at(d.ai, d.now);
     let full_h = 11.0;
     let top = r.y + (r.h - full_h) * 0.5;
-    for (i, left) in lefts.into_iter().take(MAX_MICRO_BARS).enumerate() {
-        let color = match left_color(&pal, left) {
-            crit if crit == pal.crit => ThemePalette::with_alpha(pal.crit, 0x85),
-            other => other,
-        };
-        let h = (left / 100.0 * full_h).clamp(2.5, full_h);
+    for (i, left_opt) in lefts.into_iter().take(MAX_MICRO_BARS).enumerate() {
         let bx = x + i as f32 * MICRO_BAR_W;
         c.fill(Rect::new(bx, top, 3.0, full_h), 1.0, ThemePalette::with_alpha(pal.border, 0x55));
-        c.fill(Rect::new(bx, top + full_h - h, 3.0, h), 1.0, color);
+        if let Some(left) = left_opt {
+            let color = match left_color(&pal, left) {
+                crit if crit == pal.crit => ThemePalette::with_alpha(pal.crit, 0x85),
+                other => other,
+            };
+            let h = (left / 100.0 * full_h).clamp(2.5, full_h);
+            c.fill(Rect::new(bx, top + full_h - h, 3.0, h), 1.0, color);
+        }
     }
 }
 
@@ -1660,10 +1699,10 @@ mod tests {
             HitAction::Launcher,
             HitAction::Lens,
             HitAction::Settings,
-            HitAction::MuteMaster,
+            HitAction::Sound,
+            HitAction::KeyboardLayout,
             HitAction::Hub(HubTab::Metrics),
             HitAction::Hub(HubTab::AiUsage),
-            HitAction::Hub(HubTab::Audio),
             HitAction::Hub(HubTab::Schedule),
             HitAction::Hub(HubTab::Network),
             HitAction::Hub(HubTab::Files),
@@ -1677,7 +1716,7 @@ mod tests {
             assert!(!has(&c, a), "{a:?} hidden at rest");
         }
         let t = texts(&c);
-        for want in ["144 FPS · 6.9ms · 68%", "76% left", "PL", "0%"] {
+        for want in ["144 FPS · 6.9ms · 68%", "AI 76%", "PL", "0%"] {
             assert!(t.iter().any(|x| x == want), "missing {want}: {t:?}");
         }
         for gone in ["Gaming", "OBS", "Focus"] {
@@ -1761,12 +1800,12 @@ mod tests {
     }
 
     #[test]
-    fn audio_splits_mute_and_mixer_only_with_text() {
+    fn audio_pill_has_single_uniform_sound_hit_target() {
         use BarDisplayMode::*;
-        for (mode, split) in [(IconAndText, true), (IconOnly, false), (TextOnly, false)] {
+        for mode in [IconAndText, IconOnly, TextOnly] {
             let c = Fix::with(vec![module(BarModuleId::Audio, BarZone::Right, 0, mode)]).build(900.0);
-            assert_eq!(has(&c, HitAction::MuteMaster), split, "{mode:?}");
-            assert!(has(&c, HitAction::Hub(HubTab::Audio)), "{mode:?}");
+            assert_eq!(c.hits.len(), 1, "{mode:?}: single uniform hit rect");
+            assert!(has(&c, HitAction::Sound), "{mode:?}");
         }
     }
 
@@ -2010,11 +2049,18 @@ mod tests {
         };
         let (ready, total, lefts) = ai_ready_counts(&ai);
         assert_eq!((ready, total), (2, 4));
-        assert_eq!(lefts, vec![0.0, 40.0, 88.0, 4.0], "values are % left");
+        assert_eq!(lefts, vec![Some(0.0), Some(40.0), Some(88.0), Some(4.0)], "values are % left");
         let mut err = ai.clone();
         err.accounts[2].error = Some("stale".into());
         assert_eq!(ai_ready_counts(&err).0, 1);
         assert_eq!(ai_best(&err, 0), Some((1, 40.0)), "best ready account wins over a fuller errored one");
+        // Windowless account never fabricates 100% left.
+        let empty_win = AiUsageSnapshot {
+            accounts: vec![AiAccountUsage { label: "NoQuota".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(ai_ready_counts(&empty_win), (0, 1, vec![None]));
+        assert_eq!(ai_best(&empty_win, 0), None);
     }
 
     #[test]
@@ -2022,7 +2068,7 @@ mod tests {
         let pal = pal();
         let f = Fix::with(vec![module(BarModuleId::AiUsage, BarZone::Right, 0, BarDisplayMode::IconAndText)]);
         let c = f.build(900.0);
-        assert_eq!(text_color(&c, "76% left"), pal.ok);
+        assert_eq!(text_color(&c, "AI 76%"), pal.ok);
         assert!(!texts(&c).iter().any(|t| t == "1/2" || t.contains("Gemini") || t.contains("Antigravity")));
         // Bars: track + fill per account, fill height = left share of 11 px.
         let fills: Vec<(Rect, u32)> = c.cmds.iter().filter_map(|c| match c {
@@ -2037,9 +2083,11 @@ mod tests {
 
         let mut one = Fix::with(vec![module(BarModuleId::AiUsage, BarZone::Right, 0, BarDisplayMode::IconAndText)]);
         one.ai.accounts = vec![account("Codex", 85.0)];
-        assert_eq!(text_color(&one.build(900.0), "15% left"), pal.warn);
+        assert_eq!(text_color(&one.build(900.0), "AI 15%"), pal.warn);
         one.ai.accounts = vec![account("Codex", 95.0)];
-        assert_eq!(text_color(&one.build(900.0), "5% left"), pal.crit);
+        assert_eq!(text_color(&one.build(900.0), "AI 5%"), pal.crit);
+        one.ai.accounts = vec![AiAccountUsage { label: "Codex".into(), ..Default::default() }];
+        assert_eq!(text_color(&one.build(900.0), "AI —"), pal.muted);
 
         let mut five = account("Claude", 22.0);
         five.windows[0].id = "five_hour".into();

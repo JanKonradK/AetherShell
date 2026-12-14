@@ -25,6 +25,7 @@ pub const DROP_TARGET_IGNORE: Duration = Duration::from_secs(2);
 
 /// Which surface a policy instance governs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Kind {
     Hub,
     Launcher,
@@ -63,6 +64,7 @@ impl Fg {
 
 /// Events fed into the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Signal {
     /// The surface became visible.
     Shown,

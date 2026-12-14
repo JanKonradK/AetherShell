@@ -19,12 +19,12 @@ use crate::control_center::pop::{self, Input, Pop};
 
 pub const WIDTH: f32 = 344.0;
 const PAD: f32 = 16.0;
-const GROUP_GAP: f32 = 12.0;
+const GROUP_GAP: f32 = 16.0;
 const ROW_H: f32 = 44.0;
 const IW: f32 = WIDTH - 2.0 * PAD;
 /// Events and notes shown at most.
-const MAX_EVENTS: usize = 4;
-const MAX_NOTES: usize = 5;
+const MAX_EVENTS: usize = 8;
+const MAX_NOTES: usize = 6;
 /// Longest note text accepted from the inline input.
 const MAX_NOTE_CHARS: usize = 200;
 /// 1 Hz focus-timer tick on the popover owner window (a clock, never an animation).
@@ -45,8 +45,11 @@ pub enum TodayAction {
     AddNote,
     DeleteNote(u64),
     ToggleNote(u64),
-    Schedule,
-    /// Connect a calendar (no feeds configured yet).
+    /// Select a day cell `0..7` in the week strip (0 = today / upcoming).
+    SelectDay(usize),
+    /// Refresh calendar feeds immediately.
+    SyncCalendars,
+    /// Connect a calendar (opens the calendars folder / settings).
     AddCalendar,
     Notifications,
 }
@@ -76,6 +79,9 @@ pub struct TodayView<'a> {
     pub input_focused: bool,
     /// At least one calendar feed is configured.
     pub has_calendars: bool,
+    /// Selected day offset (`0..7`); `0` shows today + upcoming.
+    pub selected_day: usize,
+    pub scroll: f32,
     pub press: &'a PressFeedback<u64>,
 }
 
@@ -104,10 +110,19 @@ fn week_strip(c: &mut Canvas<TodayAction>, v: &TodayView<'_>, y: f32) -> f32 {
     let gap = 4.0;
     let w = (IW - gap * 6.0) / 7.0;
     let p = c.pal;
+    let on_accent = c.tokens.on_accent;
+    let muted = p.readable_muted(p.pill_bg);
     for (i, (d, has)) in days.iter().enumerate() {
         let r = Rect::new(PAD + (w + gap) * i as f32, y, w, DAY_H);
         let today = i == 0;
-        let (fill, ink, sub) = if today { (p.accent, ink_on(p.accent), ink_on(p.accent)) } else { (p.pill_bg, p.text, p.muted) };
+        let selected = i == v.selected_day;
+        let (fill, ink, sub) = if today {
+            (p.accent, on_accent, on_accent)
+        } else if selected {
+            (c.tokens.selected_bg, p.text, p.text)
+        } else {
+            (p.pill_bg, p.text, muted)
+        };
         c.fill(r, 8.0, fill);
         let wd = d.format("%a").to_string();
         let wd: String = wd.chars().take(2).collect();
@@ -115,22 +130,51 @@ fn week_strip(c: &mut Canvas<TodayAction>, v: &TodayView<'_>, y: f32) -> f32 {
         c.text(Rect::new(r.x, r.y + 20.0, r.w, 20.0), d.day().to_string(), FontRole::Body, ink, Align::Center);
         if *has {
             let m = Rect::new(r.x + (r.w - MARKER_W) * 0.5, r.bottom() - 8.0, MARKER_W, MARKER_H);
-            let ink = if today { ink_on(p.accent) } else { p.accent };
-            c.fill(m, 0.4 * MARKER_H, ink);
+            let bar_ink = if today { on_accent } else { p.accent };
+            c.fill(m, 0.4 * MARKER_H, bar_ink);
         }
-        c.hit(r, TodayAction::Schedule);
+        c.hit(r, TodayAction::SelectDay(i));
     }
     y + DAY_H
 }
 
-/// Near-black or near-white ink, whichever reads better on `bg`.
-fn ink_on(bg: u32) -> u32 {
-    let (r, g, b, _) = aether_types::ThemePalette::to_rgba_f32(bg);
-    if 0.299 * r + 0.587 * g + 0.114 * b > 0.55 {
-        0x1012_16FF
+/// Trailing `max` characters with a leading ellipsis when longer.
+fn tail(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        s.to_string()
     } else {
-        0xFFFF_FFFF
+        let skip = n.saturating_sub(max.saturating_sub(1));
+        format!("…{}", s.chars().skip(skip).collect::<String>())
     }
+}
+
+/// Events for a specific day offset (`0..7`), or upcoming events when `day_offset == 0`.
+fn events_for_day(s: &ScheduleSnapshot, now: i64, day_offset: usize) -> Vec<&CalendarEvent> {
+    if day_offset == 0 {
+        return upcoming(s, now);
+    }
+    let today = Local.timestamp_opt(now, 0).single().map_or_else(|| Local::now().date_naive(), |d| d.date_naive());
+    let target = today + Duration::days(day_offset as i64);
+    let mut out: Vec<&CalendarEvent> = Vec::new();
+    let candidates = s.current_event.iter().chain(s.next_event.iter()).chain(s.today.iter()).chain(s.upcoming_7d.iter());
+    for ev in candidates {
+        let (Some(a), Some(b)) = (
+            Local.timestamp_opt(ev.start_epoch, 0).single(),
+            Local.timestamp_opt(ev.end_epoch.max(ev.start_epoch), 0).single(),
+        ) else {
+            continue;
+        };
+        let end = if ev.end_epoch > ev.start_epoch { (b - Duration::seconds(1)).date_naive() } else { b.date_naive() };
+        if target >= a.date_naive() && target <= end
+            && !out.iter().any(|e| e.id == ev.id && e.start_epoch == ev.start_epoch && e.title == ev.title)
+        {
+            out.push(ev);
+        }
+    }
+    out.sort_by_key(|e| e.start_epoch);
+    out.truncate(MAX_EVENTS);
+    out
 }
 
 /// Ghost icon button whose fill / icon (never text) follows press feedback.
@@ -195,25 +239,33 @@ fn group(c: &mut Canvas<TodayAction>, r: Rect) {
     c.fill(r, 12.0, fill);
 }
 
-/// Builds the Today content in card-local DIPs; returns the canvas and its height.
+/// Builds the Today content in card-local DIPs; returns the canvas and its total content height.
 pub fn build(v: &TodayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -> (Canvas<TodayAction>, f32) {
     let mut c: Canvas<TodayAction> = Canvas::new(tokens.clone(), mouse);
-    let (text, muted) = (c.pal.text, c.pal.muted);
+    let text = c.pal.text;
+    let muted = c.pal.readable_muted(c.pal.pill_bg);
     let dt = Local.timestamp_opt(v.now, 0).single().unwrap_or_else(Local::now);
     let title_h = (tokens.body_size * 1.38 * 1.4).ceil();
-    c.text(Rect::new(PAD, PAD, IW, title_h), dt.format("%A, %-d %B").to_string(), FontRole::Title, text, Align::Left);
-    let mut y = PAD + title_h;
+    let mut y = PAD - v.scroll;
+    c.text(Rect::new(PAD, y, IW, title_h), dt.format("%A, %-d %B").to_string(), FontRole::Title, text, Align::Left);
+    y += title_h;
 
-    // Week strip + schedule.
+    // Week strip + folded Schedule agenda.
     y = week_strip(&mut c, v, y + GROUP_GAP);
-    let action = if v.has_calendars { ("Open", TodayAction::Schedule) } else { ("Add", TodayAction::AddCalendar) };
+    let action = if v.has_calendars { ("Sync", TodayAction::SyncCalendars) } else { ("Add", TodayAction::AddCalendar) };
     y = header(&mut c, y + GROUP_GAP, "Schedule", Some(action));
-    let events = if v.has_calendars { upcoming(v.schedule, v.now) } else { Vec::new() };
+    let events = if v.has_calendars { events_for_day(v.schedule, v.now, v.selected_day) } else { Vec::new() };
     let rows = events.len().max(1) as f32;
     let g = Rect::new(PAD, y, IW, ROW_H * rows);
     group(&mut c, g);
     if events.is_empty() {
-        let empty = if v.has_calendars { "Nothing scheduled today" } else { "No calendars connected" };
+        let empty = if !v.has_calendars {
+            "No calendars connected"
+        } else if v.selected_day == 0 {
+            "Nothing scheduled today"
+        } else {
+            "Nothing scheduled for this day"
+        };
         c.text(Rect::new(PAD + 12.0, y, IW - 24.0, ROW_H), empty, FontRole::Body, muted, Align::Left);
     }
     for (i, ev) in events.iter().enumerate() {
@@ -221,7 +273,7 @@ pub fn build(v: &TodayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>
         let label = when(ev, v.now);
         let row = ListRow { label: &ev.title, ..Default::default() };
         let style = ListRowStyle { value: Some(&label), separator: i + 1 < events.len(), ..Default::default() };
-        row.draw(&mut c, r, style, Some(TodayAction::Schedule));
+        row.draw(&mut c, r, style, Some(TodayAction::SyncCalendars));
     }
     y = g.bottom();
 
@@ -261,8 +313,8 @@ pub fn build(v: &TodayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>
     let input = Rect::new(PAD, y, IW, ROW_H);
     let (label, ink) = match (v.input, v.input_focused) {
         ("", false) => ("New note".to_string(), muted),
-        (t, true) => (format!("{}\u{258F}", crate::hub_ui::tail(t, 38)), text),
-        (t, false) => (crate::hub_ui::tail(t, 38), text),
+        (t, true) => (format!("{}\u{258F}", tail(t, 38)), text),
+        (t, false) => (tail(t, 38), text),
     };
     if v.input_focused {
         let wash = aether_types::ThemePalette::with_alpha(c.pal.pill_hover, 0xC0);
@@ -291,7 +343,7 @@ pub fn build(v: &TodayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>
     group(&mut c, r);
     let row = ListRow { label: "Windows notifications", ..Default::default() };
     row.draw(&mut c, r, ListRowStyle { value: Some("›"), ..Default::default() }, Some(TodayAction::Notifications));
-    (c, (r.bottom() + PAD).ceil())
+    (c, (r.bottom() + v.scroll + PAD).ceil())
 }
 
 // ---- Window state ---------------------------------------------------------------------------
@@ -301,6 +353,9 @@ struct State {
     pop: Option<Pop<TodayAction>>,
     input: String,
     input_focused: bool,
+    selected_day: usize,
+    scroll: f32,
+    content_h: f32,
     ticking: bool,
     press: PressFeedback<u64>,
     /// Pending dirty rect for a hover-only frame (`None` = whole card).
@@ -355,11 +410,17 @@ fn open_at(anchor: aether_ui::Anchor, focus_note: bool) {
         return;
     }
     crate::control_center::hide();
+    crate::sound_flyout::hide();
+    crate::keyboard_flyout::hide();
     crate::quick_captures::hide();
     crate::background_apps::hide();
+    crate::gaming_flyout::hide();
+    crate::ai_flyout::hide();
     let animate = crate::app::animations();
     with_state(|s| {
         s.input_focused = focus_note;
+        s.selected_day = 0;
+        s.scroll = 0.0;
         s.dirty = None;
         s.press = PressFeedback::default();
         s.press.set_animate(animate);
@@ -377,6 +438,12 @@ pub fn hide() {
         }
     });
     sync_tick(false);
+}
+
+/// Drops Today popover UI state before OLE / COM teardown on process exit.
+pub fn teardown() {
+    sync_tick(false);
+    with_state(|s| *s = State::default());
 }
 
 /// 1 Hz tick from the owner window while the focus timer runs.
@@ -416,6 +483,7 @@ fn render() {
         if !p.is_visible() {
             return false;
         }
+        let max_h = p.max_height_dip().unwrap_or(640.0).max(240.0);
         let view = TodayView {
             now,
             schedule: &schedule,
@@ -425,11 +493,22 @@ fn render() {
             input: &s.input,
             input_focused: s.input_focused,
             has_calendars,
+            selected_day: s.selected_day,
+            scroll: s.scroll,
             press: &s.press,
         };
-        let (canvas, h) = build(&view, &tokens, p.mouse);
+        let (canvas, total_h) = build(&view, &tokens, p.mouse);
+        s.content_h = total_h;
+        let max_scroll = (total_h - max_h).max(0.0);
         let dirty = s.dirty.take();
-        p.present_dirty(&tokens, canvas, (WIDTH, h), dirty);
+        if s.scroll > max_scroll {
+            s.scroll = max_scroll;
+            let view = TodayView { scroll: s.scroll, ..view };
+            let (canvas, _) = build(&view, &tokens, p.mouse);
+            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
+        } else {
+            p.present_dirty(&tokens, canvas, (WIDTH, total_h.min(max_h)), dirty);
+        }
         p.set_frames(s.press.is_moving());
         true
     })
@@ -553,7 +632,22 @@ pub fn pump() {
                     }
                 }
             }
-            Input::Wheel(_) | Input::RightUp(..) | Input::Back => {}
+            Input::Wheel(delta) => {
+                redraw |= with_state(|s| {
+                    let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(640.0);
+                    let max_scroll = (s.content_h - max_h).max(0.0);
+                    if max_scroll <= 0.0 {
+                        return false;
+                    }
+                    let next = (s.scroll - (delta as f32 / 120.0) * ROW_H).clamp(0.0, max_scroll);
+                    let changed = (next - s.scroll).abs() > 0.5;
+                    s.scroll = next;
+                    s.dirty = None;
+                    changed
+                })
+                .unwrap_or(false);
+            }
+            Input::RightUp(..) | Input::Back => {}
         }
     }
     for a in run {
@@ -603,14 +697,19 @@ fn activate(a: TodayAction) -> bool {
         TodayAction::ToggleNote(id) => {
             crate::app::with_app(|a| a.notes.toggle_done(id));
         }
-        TodayAction::Schedule => {
-            hide();
-            crate::hub_window::show(aether_types::HubTab::Schedule);
-            return false;
+        TodayAction::SelectDay(day) => {
+            with_state(|s| {
+                s.selected_day = day.min(6);
+                s.dirty = None;
+            });
+        }
+        TodayAction::SyncCalendars => {
+            crate::app::shared().sync_calendars(true);
+            crate::app::set_bar_toast("Syncing calendars…".into(), true);
         }
         TodayAction::AddCalendar => {
             hide();
-            crate::hub_window::show(aether_types::HubTab::Schedule);
+            crate::app::open_calendars_folder();
             return false;
         }
         TodayAction::Notifications => {
@@ -652,6 +751,8 @@ mod tests {
             input,
             input_focused: !input.is_empty(),
             has_calendars: true,
+            selected_day: 0,
+            scroll: 0.0,
             press,
         }
     }

@@ -1,6 +1,7 @@
 //! AetherShell: native Win32 + Direct2D status bar, hubs and launcher.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_flyout;
 mod anchor;
 mod app;
 mod appbar;
@@ -17,13 +18,14 @@ mod deelevate;
 mod desktop_preset;
 mod dock;
 mod frame;
+mod gaming_flyout;
 mod guard_role;
 mod hot_corners;
 mod hotkeys;
-mod hub_ui;
-mod hub_window;
 mod input;
 mod island;
+mod keyboard_flyout;
+pub mod launcher_widgets;
 mod launcher_window;
 mod msg;
 mod ole_drag;
@@ -40,6 +42,7 @@ mod scene;
 mod settings_ui;
 mod settings_window;
 mod shell_guard;
+mod sound_flyout;
 mod start_deck;
 mod taskbar_ctl;
 mod today;
@@ -173,7 +176,6 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     d2d::apply_dwm_style(bar, false);
     let windows = Windows {
         bar,
-        hub: hub_window::create()?,
         launcher: launcher_window::create()?,
         overlay: overlay_window::create()?,
     };
@@ -191,7 +193,6 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
             gfx,
             tray: tray::Tray::add(bar),
             tray_menu: Default::default(),
-            hub_menu: Default::default(),
             hub_tooltip: Default::default(),
             bindings: Vec::new(),
             win_key: win_key::WinKeyGuard::start(bar, WM_APP_WIN_START, init_win_key, init_win_s),
@@ -201,7 +202,6 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
             capture_card,
             quiet_captures: Vec::new(),
             bar: Bar::new(bar),
-            hub: Default::default(),
             launcher: Default::default(),
             overlay: Default::default(),
             notes: sys::NotesStore::load(),
@@ -235,6 +235,9 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     app::register_hotkeys();
     app::arm_clock();
     app::sync_hot_corners();
+    // Start background worker lanes BEFORE syncing the Dock so initial window enumeration and
+    // Recycle Bin state jobs are never dropped before `shared.jobs` opens.
+    worker::start(&shared);
     app::sync_dock();
     app::sync_taskbar();
     // v6.0: hard lock / frozen hosts (only under Replace + Win key) and the window styler.
@@ -243,7 +246,6 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     if let Some(ref bad) = unparseable {
         app::warn_config_unparseable(bad);
     }
-    worker::start(&shared);
     overlay_window::sync();
     // Game focus pacing and power-plan changes, both delivered to this thread.
     let focus_hook = app::install_focus_hook();
@@ -283,10 +285,15 @@ thread_local! {
     static SHELL_HOOK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// `SHELLHOOK` message: window flashes go to the Dock.
+/// `SHELLHOOK` message: window creation, destruction, activation and flashes go to the Dock.
 fn on_shell_hook(wp: WPARAM, lp: LPARAM) {
-    if let Some(sys::shell_hook::ShellEvent::Flash(h)) = sys::shell_hook::decode(wp.0, lp.0) {
-        dock::on_shell_flash(h);
+    match sys::shell_hook::decode(wp.0, lp.0) {
+        Some(sys::shell_hook::ShellEvent::Flash(h)) => dock::on_shell_flash(h),
+        Some(sys::shell_hook::ShellEvent::Created(_) | sys::shell_hook::ShellEvent::Destroyed(_)) => {
+            dock::notify_windows_changed();
+        }
+        Some(sys::shell_hook::ShellEvent::Activated(h)) => dock::notify_foreground(h),
+        None => {}
     }
 }
 
@@ -309,15 +316,15 @@ fn on_hotkey(hwnd: HWND, id: i32) {
         Hotkey::SnapCenter => report_window_op(sys::snap_active_center(), "center"),
         Hotkey::OtherMonitor => report_window_op(sys::move_active_to_other_monitor(), "move"),
         Hotkey::Topmost => report_window_op(sys::toggle_active_topmost(), "pin"),
-        Hotkey::AiUsage => hub_window::toggle(HubTab::AiUsage),
-        Hotkey::Audio => hub_window::toggle(HubTab::Audio),
-        Hotkey::Gaming => hub_window::toggle(HubTab::Gaming),
-        Hotkey::Obs => hub_window::toggle(HubTab::Obs),
+        Hotkey::AiUsage => app::open_hub_tab(HubTab::AiUsage),
+        Hotkey::Audio => sound_flyout::toggle(),
+        Hotkey::Gaming => app::open_hub_tab(HubTab::Gaming),
+        Hotkey::Obs => app::open_hub_tab(HubTab::Obs),
         Hotkey::Overlay => overlay_window::toggle(),
-        Hotkey::Files => hub_window::toggle(HubTab::Files),
-        Hotkey::Schedule => hub_window::toggle(HubTab::Schedule),
-        Hotkey::Network => hub_window::toggle(HubTab::Network),
-        Hotkey::Captures => hub_window::toggle(HubTab::Captures),
+        Hotkey::Files => app::open_hub_tab(HubTab::Files),
+        Hotkey::Schedule => app::open_hub_tab(HubTab::Schedule),
+        Hotkey::Network => app::open_hub_tab(HubTab::Network),
+        Hotkey::Captures => app::open_hub_tab(HubTab::Captures),
         Hotkey::SaveReplay => app::obs_save_replay(true),
         Hotkey::Lens => app::launch_lens("--lens"),
         Hotkey::ColorPick => app::launch_lens("--pick"),
@@ -459,7 +466,7 @@ unsafe fn slot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
         WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
         WM_MOUSEMOVE => {
             if with_app(|a| a.bar_mouse_move(hwnd, lp)) == Some(true) {
-                hub_window::track_leave(hwnd);
+                app::track_leave(hwnd);
             }
             Some(LRESULT(0))
         }
@@ -559,12 +566,13 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 // changes unless `desktop.replace_osd` is on.
                 app::invalidate_bars();
                 control_center::refresh();
+                sound_flyout::refresh();
                 osd::on_message(wp.0);
             }
             WM_APP_METRICS => {
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::Metrics));
-                hub_window::refresh(Some(HubTab::Productivity));
+                control_center::refresh();
+                today::refresh();
                 app::drain_quick_signals();
             }
             // Tray UIA snapshot ready: the Background apps popover (no-op while closed).
@@ -573,44 +581,45 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_APP_WIFI | WM_APP_BT => control_center::refresh(),
             WM_APP_AI => {
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::AiUsage));
+                ai_flyout::refresh();
+                launcher_window::widget_data_changed();
             }
             WM_APP_SCHEDULE => {
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::Schedule));
+                today::refresh();
+                launcher_window::widget_data_changed();
             }
             WM_APP_OBS => {
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::Obs));
+                gaming_flyout::refresh();
                 overlay_window::sync();
             }
             WM_APP_NET => {
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::Network));
                 control_center::refresh();
+                sound_flyout::refresh();
+                launcher_window::widget_data_changed();
             }
-            WM_APP_FILES => hub_window::refresh(Some(HubTab::Files)),
+            WM_APP_FILES => {}
             WM_APP_AUDIO => {
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::Audio));
-                hub_window::refresh(Some(HubTab::Network));
                 control_center::refresh();
+                sound_flyout::refresh();
             }
             WM_APP_SEARCH => launcher_window::search_ready(),
             WM_APP_LAUNCHED => launcher_window::launched(),
             WM_APP_SHOTS => {
-                hub_window::refresh(Some(HubTab::Captures));
                 quick_captures::refresh();
                 app::drain_quick_signals();
             }
-            WM_APP_MEDIA | WM_APP_CLIPBOARD => hub_window::refresh(Some(HubTab::Captures)),
+            WM_APP_MEDIA | WM_APP_CLIPBOARD => quick_captures::refresh(),
             WM_APP_GAMES => {
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::Gaming));
+                gaming_flyout::refresh();
             }
             WM_APP_REPLAY_SAVED => {
-                hub_window::refresh(Some(HubTab::Obs));
-                hub_window::refresh(Some(HubTab::Captures));
+                gaming_flyout::refresh();
+                quick_captures::refresh();
                 app::on_replay_output_event();
             }
             WM_APP_SETTINGS => crate::settings_window::refresh_config(),
@@ -658,7 +667,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     dock::show();
                 }
             }
-            WM_APP_HUB_MENU => hub_window::pump_menu(),
+            WM_APP_HUB_MENU => {}
             WM_APP_DOCK_MENU => dock::pump_menu(),
             WM_APP_DOCK_ICONS => dock::drain_icons(),
             WM_APP_LAUNCHER_MENU => launcher_window::pump_menu(),
@@ -676,8 +685,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 app::sync_hot_corners();
                 app::retarget_replay_toasts();
                 app::invalidate_bars();
-                hub_window::refresh(Some(HubTab::Gaming));
-                hub_window::refresh(Some(HubTab::Obs));
+                gaming_flyout::refresh();
             }
             WM_APP_WIN_START => {
                 if wp.0 == win_key::NOTIFY_LAUNCHER_SEARCH {
@@ -688,16 +696,17 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     launcher_window::toggle_mode(aether_types::LauncherMode::Apps);
                 }
             }
-            WM_APP_ENGINE => launcher_window::engine_updated(),
+            WM_APP_ENGINE => {
+                launcher_window::engine_updated();
+                dock::on_engine_ready();
+            }
             WM_APP_POMODORO => app::pomodoro_phase_changed(),
             WM_APP_TASK_DONE => app::drain_results(),
             WM_DISPLAYCHANGE => {
                 app::shared().display_changed();
-                hub_window::hide();
-                launcher_window::hide();
+                launcher_window::hide_now();
                 dock::hide();
-                control_center::hide();
-                today::hide();
+                app::hide_all_popovers();
                 with_app(|a| {
                     a.tray_menu.dismiss();
                     a.capture_card.hide_now();
@@ -713,6 +722,9 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 app::sync_hot_corners();
                 app::retarget_replay_toasts();
                 taskbar_ctl::reassert();
+                if let Some(m) = sys::shell_hook::register(hwnd.0 as isize) {
+                    SHELL_HOOK.set(m);
+                }
                 dock::on_display_change();
             }
             WM_CLOSE => {
@@ -809,6 +821,9 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     app::sync_shell_guard();
                 } else {
                     taskbar_ctl::reassert();
+                }
+                if let Some(m) = sys::shell_hook::register(hwnd.0 as isize) {
+                    SHELL_HOOK.set(m);
                 }
                 dock::on_display_change();
             }

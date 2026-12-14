@@ -2,6 +2,7 @@
 //!
 //! - **Apps** (App Menu): search bar, `Pinned` · `All apps` segments ([`apps`], [`all_apps`]).
 //! - **Spotlight**: search bar over the Start Deck ([`start_deck`]).
+//!   An optional widget row ([`widgets`]) sits above the deck while the raw query is empty.
 //! - Typing anything in either mode shows ranked results grouped under sentence-case headers
 //!   ([`spotlight`]), an optional Answer Card and a detail pane for controls and text.
 //! - Footer ([`footer`]): avatar + name, `Windows ▾`, `Aether ⚙`, `Power ⏻`.
@@ -17,6 +18,7 @@ mod all_apps;
 mod apps;
 mod footer;
 mod spotlight;
+mod widgets;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -28,15 +30,17 @@ use aether_launcher::extras::format_quicklink;
 use aether_launcher::{actions_for, parse_mode, translate, AppsCatalog, CatalogApp, QueryMode};
 use aether_types::{
     ActionId, AnswerKind, Config, DesignTokens, DockPosition, HubTab, LauncherAction, LauncherAnswer,
-    LauncherCategory, LauncherItem, LauncherMode, PowerAction, SurfaceStyle, ThemePalette,
+    LauncherCategory, LauncherItem, LauncherMode, LauncherWidgetItem, PowerAction, SurfaceStyle, ThemePalette,
 };
 use aether_ui::icons::{CachedIcon, IconSource, IconStore};
-use aether_ui::motion::{AuraBloom, AuraFrame, FadeThrough, FlingTracker, SelectionPill, SmoothScroll, SurfaceReveal};
+#[cfg(test)]
+use aether_ui::motion::{AuraBloom, AuraFrame};
+use aether_ui::motion::{FadeThrough, FlingTracker, SelectionPill, SmoothScroll, SurfaceReveal};
 use aether_ui::overlay::menu::{ContextMenuHost, MenuEntry, MenuOutcome, MenuState};
 use aether_ui::pacer::{self, FrameToken, RateCap, WM_AETHER_FRAME};
-use aether_ui::present::{LayeredSurface, Presented};
+use aether_ui::present::{LayeredSurface, Presented, RectPx};
 use aether_ui::scene::{BitmapData, Cmd as UiCmd, Rect as UiRect};
-use aether_ui::shadow::ShadowHost;
+use aether_ui::shadow::{baked_margin_px, BakedShadow};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
@@ -47,11 +51,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetCursorPos, GetForegroundWindow, LoadCursorW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_SIZEALL, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WA_INACTIVE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW,
+    DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowLongW, LoadCursorW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_SIZEALL, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_TIMER,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 use crate::app::{self, with_app, Toast};
@@ -59,11 +64,12 @@ use crate::appbar::{self, Monitor};
 use crate::autohide::{AutoHide, Fg, FgClass, Kind, Signal, Verdict};
 use crate::d2d;
 use crate::input::TextInput;
+use crate::launcher_widgets::{self as lw, DeckNav, WidgetId, WidgetMenuCmd};
 use crate::power_ui;
 use crate::scene::{hit_test, mix, Align, Canvas, Cmd, Font, Rect};
 use crate::start_deck::{
-    self, action_glyph, build_into, button, hover_fill, icon_path, icon_slot, idle_entries, looks_like_path,
-    row_radius, step_idle, surface, token_canvas, Glance, IconMap, IdleEntry, IdleKey, StartDeckView, ROW_INSET,
+    self, action_glyph, build_into, build_into_shifted, button, hover_fill, icon_path, icon_slot, idle_entries, looks_like_path,
+    row_radius, surface, token_canvas, Glance, IconMap, IdleEntry, IdleKey, StartDeckView, ROW_INSET,
 };
 use crate::tray::{self, TrayCommand, TrayExtra};
 use crate::window_move::{self, MoveDrag, MoveStep, SavedPos, WindowState};
@@ -71,6 +77,8 @@ use crate::worker::{WM_APP_DISMISS, WM_APP_ENGINE, WM_APP_LAUNCHER_ICONS, WM_APP
 
 use self::all_apps::AzLayout;
 use self::apps::{PinTile, RecentTile};
+pub use self::widgets::data_changed as widget_data_changed;
+use self::widgets::{Row, WidgetData, WidgetsView};
 
 pub const CLIP_PREFIX: &str = ">clip ";
 
@@ -111,6 +119,8 @@ const TIMER_DISMISS: usize = 102;
 /// One-shot: a precision-touchpad gesture ended (no delta for [`FLING_IDLE_MS`]) → fling.
 const TIMER_FLING: usize = 103;
 const FLING_IDLE_MS: u32 = 60;
+/// Focus widget countdown: armed only while it is visible and running.
+const TIMER_WIDGET: usize = 104;
 const DISMISS_RETRY_MS: u32 = 50;
 /// Null-foreground retries (2 s) before the launcher is treated as blurred.
 const DISMISS_TRIES: u8 = 40;
@@ -138,6 +148,10 @@ pub enum LaunchHit {
     WebSearch,
     /// Entry of the Spotlight Start Deck.
     Idle(usize),
+    /// Card of the widget row.
+    Widget(WidgetId),
+    /// "1 / 2": the next page of the widget row.
+    WidgetPage,
     /// Pin of the Apps grid.
     Pin(usize),
     /// Recent app below the pins.
@@ -243,7 +257,10 @@ impl Default for Policy {
 #[derive(Default)]
 pub struct Launcher {
     pub layered: LayeredSurface,
-    pub shadow: ShadowHost,
+    /// Cached baked 9-slice shadow commands keyed by `(radius_px, dpi, strength_pct)`.
+    /// Baked inside the single Launcher ULW window so there is never a companion shadow HWND that
+    /// can desync or leave ghost artifacts on dismiss.
+    baked_shadow: Option<(i32, u32, u16, std::sync::Arc<[UiCmd]>)>,
     pub visible: bool,
     pub input: TextInput,
     pub items: Vec<LauncherItem>,
@@ -257,6 +274,22 @@ pub struct Launcher {
     fresh: bool,
     pub selected: usize,
     pub idle_selected: usize,
+    /// Deck selection: an ordinary entry (mirrored by `idle_selected`) or a widget.
+    pub deck_nav: DeckNav,
+    /// Page of the widget row.
+    pub widget_page: usize,
+    /// The selected widget was reached by keyboard and shows the outline.
+    pub widget_keyboard_focus: bool,
+    /// `items` before the last direct Remove.
+    pub widget_undo: Option<Vec<LauncherWidgetItem>>,
+    /// Text composition is active: the widget row is hidden.
+    pub ime_composing: bool,
+    /// Data behind the cards of the last frame.
+    widget_data: Option<WidgetData>,
+    /// Data the pending press or the open menu was made from.
+    widget_armed: Option<WidgetData>,
+    /// [`TIMER_WIDGET`] is armed.
+    widget_tick: bool,
     pub clip_mode: bool,
     pub hits: Vec<(Rect, LaunchHit)>,
     pub generation: u64,
@@ -281,8 +314,8 @@ pub struct Launcher {
     fade_old: Vec<Cmd>,
     /// Body of the last frame (un-faded), captured for a mode switch.
     last_body: Vec<Cmd>,
-    /// View the pill and scroll belong to.
-    shown_view: Option<View>,
+    /// View the pill and scroll belong to, and whether it had a widget row.
+    shown_view: Option<(View, bool)>,
     /// Paced frames while something moves; dropped at rest (0 Hz).
     frames: Option<FrameToken>,
     catalog: Option<AppsCatalog>,
@@ -331,10 +364,6 @@ pub struct Launcher {
     body_cache: BodyCache,
     /// Bumped whenever `home` or `catalog` is replaced.
     inputs_gen: u64,
-    /// Luminous boot sweep around the window on open / mode switch (off at rest).
-    aura: AuraBloom,
-    /// Search field aura: boot sweep, then a soft pulse per edit (dirty rect only).
-    search_aura: AuraBloom,
 }
 
 /// Body inputs derived from the config, the blank-query results and the app catalog. Paints reuse
@@ -397,49 +426,18 @@ impl Launcher {
         self.fade.set_animate(on);
         self.seg_pill.set_animate(on);
         self.tile_fx.set_animate(on);
-        self.aura.set_animate(on);
-        self.search_aura.set_animate(on);
     }
 
-    /// Steps every body spring; `true` while one moves. An aura that was moving at the start of
-    /// the frame counts, so the frame landing on rest still paints.
+    /// Steps every body spring; `true` while one moves.
     fn step_body(&mut self, dt: f32) -> bool {
-        let aura = self.aura.is_moving() | self.search_aura.is_moving();
-        self.aura.step(dt);
-        self.search_aura.step(dt);
-        [self.pill.step(dt), self.scroll.step(dt), self.fade.step(dt), self.seg_pill.step(dt), self.tile_fx.step(dt), aura]
+        [self.pill.step(dt), self.scroll.step(dt), self.fade.step(dt), self.seg_pill.step(dt), self.tile_fx.step(dt)]
             .contains(&true)
-    }
-
-    /// Boot sweep around the frame and the search field (open / mode switch).
-    fn boot_aura(&mut self) {
-        self.aura.set_rest(0.0);
-        self.search_aura.set_rest(0.0);
-        self.aura.trigger();
-        self.search_aura.trigger();
-    }
-
-    fn aura_moving(&self) -> bool {
-        self.aura.is_moving() || self.search_aura.is_moving()
     }
 
     /// Takes over search results, grouped by section. A `patch` completes the current list (an
     /// async answer arrived), so the selection stays where the user left it.
     fn apply_results(&mut self, items: Vec<LauncherItem>, answer: Option<LauncherAnswer>, patch: bool) {
         let items = spotlight::grouped(items, answer.is_some());
-        // A new result set replacing a shown one: the old list fades out while the new one rises
-        // in (`ContentSwap` timing; nothing scales). Patches and repeats never restart it.
-        let swap = !patch
-            && self.visible
-            && self.view() == View::Results
-            && !self.items.is_empty()
-            && !self.fade.is_moving()
-            && !self.last_body.is_empty()
-            && self.items != items;
-        if swap {
-            self.fade_old = std::mem::take(&mut self.last_body);
-            self.fade.start();
-        }
         self.answer = answer.filter(|_| !items.is_empty());
         self.items = items;
         self.fresh = true;
@@ -460,7 +458,9 @@ impl Launcher {
     fn current(&self, cfg: &Config) -> Option<LauncherItem> {
         let app = |title: &str, action: LauncherAction| plain_item(title, LauncherCategory::App, action);
         match self.view() {
-            View::Deck => idle_entries(cfg, &self.home).into_iter().nth(self.idle_selected).map(entry_item),
+            // Widgets have their own commands ([`widgets::activate`]).
+            View::Deck if self.selected_widget(cfg).is_some() => None,
+            View::Deck => self.deck(cfg).0.into_iter().nth(self.idle_selected).map(entry_item),
             View::Pinned => {
                 let (pins, recents) = self.grid(cfg);
                 match pins.get(self.grid_sel) {
@@ -541,12 +541,12 @@ fn segment_rect(tab: AppsTab) -> Rect {
     Rect::new(SEGMENTS.x + i as f32 * w, SEGMENTS.y, w, SEGMENTS.h)
 }
 
-/// `radius` clamped to `0.4 * min(w, h)` of `r`.
-/// Search field outline the search aura follows (DIPs).
+/// Search field outline used by dirty-rect aura tests.
+#[cfg(test)]
 pub(crate) const SEARCH_AURA_RECT: Rect = Rect::new(10.0, 8.0, WIDTH - 20.0, SEARCH_H - 16.0);
 
-/// Aura commands drawn over the composed frame: the window rim (boot sweep) and the search field
-/// (boot sweep, typing pulse). Nothing at rest, so an idle launcher draws none of it.
+/// Aura commands tested in isolation; runtime launcher stays calm (no decorative glows).
+#[cfg(test)]
 fn aura_cmds(tokens: &DesignTokens, frame: AuraFrame, search: AuraFrame) -> Vec<UiCmd> {
     if frame.intensity <= 0.0 && search.intensity <= 0.0 {
         return Vec::new();
@@ -604,6 +604,8 @@ pub struct LauncherView<'a> {
     pub pill: Option<Rect>,
     pub idle: &'a [IdleEntry],
     pub idle_selected: usize,
+    /// Widget row above the deck; `None` draws the plain deck.
+    pub widgets: Option<WidgetsView<'a>>,
     pub pins: &'a [PinTile],
     pub recents: &'a [RecentTile],
     pub grid_sel: usize,
@@ -696,6 +698,7 @@ pub fn shell_owned(action: &LauncherAction) -> bool {
             | LauncherAction::LensCapture
             | LauncherAction::LensColorPick
             | LauncherAction::OpenSettings
+            | LauncherAction::ManageWidgets
             | LauncherAction::ToggleDock
             | LauncherAction::FocusWindow(_)
     )
@@ -815,10 +818,21 @@ fn faded(cmds: &[Cmd], a: f32) -> Vec<Cmd> {
     out
 }
 
+/// Rectangle of ordinary deck entry `idx`, below `row` when it is visible.
+fn deck_rect(entries: &[IdleEntry], idx: usize, row: Option<&Row>) -> Rect {
+    match row {
+        Some(row) => lw::shifted_entry_rect(entries, idx, WIDTH, row.extra),
+        None => start_deck::entry_rect(entries, idx, WIDTH),
+    }
+}
+
 /// Content-space selection target of the current view (`None`: nothing highlighted by the pill).
 fn content_pill(v: &LauncherView<'_>) -> Option<Rect> {
     match v.view() {
-        View::Deck => (!v.idle.is_empty()).then(|| start_deck::entry_rect(v.idle, v.idle_selected, WIDTH)),
+        View::Deck => match &v.widgets {
+            Some(WidgetsView { row, selected: Some(id), .. }) => row.rect_of(*id),
+            w => (!v.idle.is_empty()).then(|| deck_rect(v.idle, v.idle_selected, w.as_ref().map(|w| w.row))),
+        },
         View::Pinned => (v.grid_sel < v.pins.len() + v.recents.len()).then(|| apps::grid_rect(v.grid_sel, v.pins.len())),
         View::AllApps => {
             let list = all_apps::list_rect();
@@ -879,7 +893,15 @@ fn build_full(v: &LauncherView<'_>, mouse: Option<(f32, f32)>) -> (Canvas<Launch
                 selected: v.idle_selected,
                 highlight: v.pill,
             };
-            build_into(&mut c, &deck, WIDTH, LaunchHit::Idle);
+            match &v.widgets {
+                Some(w) => {
+                    widgets::draw(&mut c, v, w);
+                    // One selection at a time: a selected widget leaves every entry plain.
+                    let selected = if w.selected.is_some() { usize::MAX } else { deck.selected };
+                    build_into_shifted(&mut c, &StartDeckView { selected, ..deck }, WIDTH, w.row.extra, LaunchHit::Idle);
+                }
+                None => build_into(&mut c, &deck, WIDTH, LaunchHit::Idle),
+            }
         }
         View::Pinned => {
             draw_segments(&mut c, v);
@@ -1425,9 +1447,32 @@ fn render_wrapped_lines(c: &mut Canvas<LaunchHit>, r: Rect, text: &str, cols: us
 
 /// Title and body of the confirm scrim for `action`.
 fn confirm_copy(item: &LauncherItem) -> (String, &'static str) {
+    if is_focus_reset(&item.action) {
+        return ("Reset the focus timer?".into(), "The current session ends and its progress is lost.");
+    }
     match power_ui::of_launcher_action(&item.action) {
         Some(p) => (power_ui::confirm_title(p).to_string(), power_ui::confirm_body(p)),
         None => (format!("Confirm: {}", item.title), "This ends a running process or changes system state."),
+    }
+}
+
+/// Explicit verb for the destructive confirm button.
+fn confirm_verb(item: &LauncherItem) -> &'static str {
+    if is_focus_reset(&item.action) {
+        return "Reset timer";
+    }
+    if let Some(p) = power_ui::of_launcher_action(&item.action) {
+        return match p {
+            PowerAction::Shutdown => "Shut down",
+            PowerAction::Restart => "Restart",
+            PowerAction::SignOut => "Sign out",
+            _ => "Confirm",
+        };
+    }
+    match item.action {
+        LauncherAction::KillProcess(_) => "End process",
+        LauncherAction::RunDebloat => "Run",
+        _ => "Confirm",
     }
 }
 
@@ -1445,14 +1490,19 @@ fn draw_confirm_modal(c: &mut Canvas<LaunchHit>, t: &DesignTokens, item: &Launch
     let (title, body) = confirm_copy(item);
     c.text(Rect::new(r.x + M, r.y + 16.0, w, 26.0), title, Font::Title, pal.text, Align::Left);
     c.text(Rect::new(r.x + M, r.y + 46.0, w, 22.0), body, Font::Small, pal.muted, Align::Left);
-    let bw = (w - 8.0) * 0.5;
-    let run = Rect::new(r.x + M, r.bottom() - 48.0, bw, 32.0);
-    let tint = ThemePalette::with_alpha(pal.crit, if c.hovered(&run) { 0x50 } else { 0x2E });
-    c.fill(run, clamp_radius(t.pill_radius, run), tint);
-    c.text(run, "Confirm (Enter)", Font::Ui, pal.crit, Align::Center);
+    // Right-aligned intrinsic buttons: secondary Cancel on the left, explicit destructive verb on the right.
+    let verb = confirm_verb(item);
+    let run_w = (verb.chars().count() as f32 * 8.0 + 36.0).clamp(96.0, 168.0);
+    let cancel_w = 88.0;
+    let btn_y = r.bottom() - 48.0;
+    let run = Rect::new(r.right() - M - run_w, btn_y, run_w, 32.0);
+    let cancel = Rect::new(run.x - 8.0 - cancel_w, btn_y, cancel_w, 32.0);
+    let run_bg = if c.hovered(&run) { mix(pal.crit | 0xFF, 0xFFFF_FFFF, 0.12) } else { pal.crit | 0xFF };
+    let run_ink = if lw::contrast_ratio(t.on_accent, run_bg) >= 4.5 { t.on_accent } else { pal.text };
+    c.fill(run, clamp_radius(t.pill_radius, run), run_bg);
+    c.text(run, verb, Font::Ui, run_ink, Align::Center);
     c.hit(run, LaunchHit::ConfirmRun);
-    let cancel = Rect::new(run.right() + 8.0, run.y, bw, 32.0);
-    button(c, t, cancel, "Cancel (Esc)", Font::Ui, pal.text, false, LaunchHit::ConfirmCancel);
+    button(c, t, cancel, "Cancel", Font::Ui, pal.text, false, LaunchHit::ConfirmCancel);
 }
 
 // ---------- Context menu model ----------
@@ -1478,6 +1528,10 @@ enum MenuCmd {
     WindowsStart,
     /// Window Picker: a per-window action on the `aether-wm` thread.
     Window(isize, aether_wm::WinAction),
+    /// Command of the selected widget.
+    Widget(WidgetMenuCmd),
+    /// Restores the layout from before the last "Remove widget".
+    WidgetUndo,
 }
 
 /// Menu rows plus the command behind each [`ActionId`].
@@ -1533,6 +1587,15 @@ impl MenuModel {
         if moved {
             self.separator();
             self.push("Reset position", None, "\u{E72C}", false, MenuCmd::ResetPosition);
+        }
+        self
+    }
+
+    /// Appends "Undo remove widget" while the removal can still be undone.
+    fn with_widget_undo(mut self, available: bool) -> Self {
+        if available {
+            self.separator();
+            self.push("Undo remove widget", Some("Ctrl+Z"), "\u{E7A7}", false, MenuCmd::WidgetUndo);
         }
         self
     }
@@ -1867,6 +1930,35 @@ fn shadow_radius(tokens: &DesignTokens, dpi: u32) -> i32 {
     (tokens.window_radius * dpi.max(96) as f32 / 96.0).round() as i32
 }
 
+/// Physical padding (px) around the `720×560` launcher card for the baked single-HWND shadow.
+fn shadow_margin_px(dpi: u32) -> i32 {
+    baked_margin_px(dpi.max(96))
+}
+
+/// Toggles `WS_EX_TRANSPARENT` on the launcher HWND so clicks pass through while fading out.
+fn set_click_through(hwnd: HWND, on: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    // SAFETY: toggling extended style on our own launcher window.
+    unsafe {
+        let cur = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as i32;
+        let next = if on { cur | flag } else { cur & !flag };
+        if next != cur {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+/// Stops every timer owned by the launcher window.
+fn stop_all_timers(hwnd: HWND) {
+    crate::frame::disarm_timer(hwnd, TIMER_CARET);
+    crate::frame::disarm_timer(hwnd, TIMER_FLING);
+    crate::frame::disarm_timer(hwnd, TIMER_WIDGET);
+    app::stop_timer(hwnd, TIMER_DISMISS);
+}
+
 /// Spotlight with `prefix` typed (`CLIP_PREFIX` opens Clipboard).
 pub fn show(prefix: &str) {
     if with_app(|a| a.launcher.visible && a.launcher.mode != LauncherMode::Spotlight) == Some(true) {
@@ -1881,7 +1973,10 @@ pub fn show(prefix: &str) {
 
 /// Copies the engine's app catalog (never blocks on a busy engine).
 fn refresh_catalog() {
-    let catalog = app::shared().engine.try_lock().and_then(|g| g.as_ref().map(|e| e.catalog()));
+    let catalog = app::shared()
+        .catalog_snapshot()
+        .map(|c| (*c).clone())
+        .or_else(|| app::shared().engine.try_lock().and_then(|g| g.as_ref().map(|e| e.catalog())));
     if let Some(catalog) = catalog {
         with_app(|a| {
             let l = &mut a.launcher;
@@ -1900,8 +1995,15 @@ fn rescan_if_stale() {
     let _ = std::thread::Builder::new().name("aether-app-rescan".into()).stack_size(512 * 1024).spawn(move || {
         let stale = shared.engine.lock().as_ref().is_some_and(|e| e.needs_rescan(Instant::now()));
         if stale {
-            if let Some(e) = shared.engine.lock().as_mut() {
-                e.refresh_apps();
+            let cat = {
+                let mut g = shared.engine.lock();
+                g.as_mut().map(|e| {
+                    e.refresh_apps();
+                    e.catalog()
+                })
+            };
+            if let Some(cat) = cat {
+                shared.publish_catalog(cat);
             }
             shared.post(WM_APP_ENGINE);
         }
@@ -1914,7 +2016,7 @@ fn show_mode(mode: LauncherMode, prefix: &str) {
     let foreground = unsafe { GetForegroundWindow() };
     let w_all = app::windows();
     let hwnd = w_all.launcher;
-    let is_own = [w_all.bar, w_all.hub, hwnd, w_all.overlay].contains(&foreground)
+    let is_own = [w_all.bar, hwnd, w_all.overlay].contains(&foreground)
         || app::fg_class(foreground, hwnd).class == FgClass::OwnMenu;
     let animate = app::animations();
     let phys_w = appbar::scale_px(WIDTH, mon.dpi);
@@ -1950,7 +2052,8 @@ fn show_mode(mode: LauncherMode, prefix: &str) {
         l.input.set(if l.clip_mode { "" } else { prefix });
         l.reset_selection();
         l.shown_view = None;
-        l.idle_selected = 0;
+        l.release_widgets();
+        l.reset_deck();
         l.grid_sel = 0;
         l.az_sel = 0;
         l.scroll_x = 0.0;
@@ -1961,21 +2064,24 @@ fn show_mode(mode: LauncherMode, prefix: &str) {
         l.tile_fx = apps::TileFx::default();
         l.set_animate(animate);
         l.fling.reset();
+        l.diff.invalidate();
         l.note_edit();
         l.reveal.show();
-        l.boot_aura();
         if animate {
             kick(l, hwnd);
         }
     });
 
+    set_click_through(hwnd, false);
     run_search();
+    widgets::refresh_media_on_open();
     let offset = with_app(|a| a.launcher.reveal.offset(RISE_DIP)).unwrap_or(0.0);
     let top = ry + appbar::scale_px(offset, mon.dpi);
+    let mp = shadow_margin_px(mon.dpi);
     paint();
     // SAFETY: own layered popup window positioned on cursor monitor.
     unsafe {
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), rx, top, phys_w, phys_h, SWP_NOACTIVATE);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), rx - mp, top - mp, phys_w + 2 * mp, phys_h + 2 * mp, SWP_NOACTIVATE);
         let _ = ShowWindow(hwnd, SW_SHOWNA);
     }
     if !claim_focus(hwnd) {
@@ -2002,7 +2108,7 @@ fn switch_mode(mode: LauncherMode) {
         l.input.set("");
         l.clip_mode = false;
         l.reset_selection();
-        l.idle_selected = 0;
+        l.reset_deck();
         l.grid_sel = 0;
         l.az_sel = 0;
         l.pending_click = None;
@@ -2011,12 +2117,12 @@ fn switch_mode(mode: LauncherMode) {
         l.scroll_x = 0.0;
         l.confirm = None;
         l.note_edit();
-        l.boot_aura();
-        if l.fade.is_moving() || l.aura_moving() {
+        if l.fade.is_moving() {
             kick(l, hwnd);
         }
     });
     run_search();
+    widgets::refresh_media_on_open();
     paint();
     claim_focus(hwnd);
 }
@@ -2045,13 +2151,16 @@ pub fn hide() {
         l.pending_click = None;
         l.pin_press = None;
         l.pin_drag = None;
-        l.confirm = None;
-        l.input.set("");
+        l.mouse = None;
+        l.fade_old.clear();
+        l.sync_widget_tick(hwnd, false);
+        // Keep `input`, `items`, `confirm`, and `widget_data` intact until `conceal(hwnd)` so the
+        // closing fade stays visually frozen and never flashes an empty shell mid-fade.
         std::mem::replace(&mut l.visible, false).then_some(l.previous)
     });
     let Some(previous) = previous.flatten() else { return };
-    app::stop_timer(hwnd, TIMER_CARET);
-    app::stop_timer(hwnd, TIMER_DISMISS);
+    stop_all_timers(hwnd);
+    set_click_through(hwnd, true);
     let animate = app::yield_focus(hwnd, previous) && app::animations();
     with_app(|a| {
         let l = &mut a.launcher;
@@ -2065,6 +2174,32 @@ pub fn hide() {
         conceal(hwnd);
     }
     app::invalidate(app::windows().bar);
+}
+
+/// Immediately hides and tears down the launcher without an exit fade (used for screen capture,
+/// display reconfiguration, or when already mid-fade).
+pub fn hide_now() {
+    let hwnd = app::windows().launcher;
+    let state = with_app(|a| {
+        let l = &mut a.launcher;
+        if !l.visible && l.reveal.is_hidden() {
+            return None;
+        }
+        if l.menu.is_open() {
+            l.menu.dismiss();
+        }
+        l.menu_cmds.clear();
+        l.policy.0.on(Signal::Hidden, Fg::SELF, Instant::now());
+        l.visible = false;
+        l.sync_widget_tick(hwnd, false);
+        Some(l.previous)
+    })
+    .flatten();
+    if let Some(previous) = state {
+        let _ = app::yield_focus(hwnd, previous);
+        conceal(hwnd);
+        app::invalidate(app::windows().bar);
+    }
 }
 
 /// Hides after running something, or clears the query and stays when locked.
@@ -2082,17 +2217,17 @@ fn leave() {
     }
 }
 
-/// Lens and Color Pick need the screen, so even a locked launcher hides.
+/// Lens and Color Pick need the screen immediately with zero fading ghost.
 pub fn hide_exclusive() {
-    if with_app(|a| a.launcher.visible) == Some(true) {
+    if with_app(|a| a.launcher.visible || !a.launcher.reveal.is_hidden()) == Some(true) {
         signal(Signal::RunExclusive);
-        hide();
+        hide_now();
     }
 }
 
 fn leave_exclusive() {
     signal(Signal::RunExclusive);
-    hide();
+    hide_now();
 }
 
 fn toggle_lock() {
@@ -2104,7 +2239,8 @@ fn toggle_lock() {
 }
 
 fn conceal(hwnd: HWND) {
-    app::stop_timer(hwnd, TIMER_CARET);
+    stop_all_timers(hwnd);
+    set_click_through(hwnd, false);
     // SAFETY: releases COM/GDI backing surface when hidden.
     unsafe {
         if GetCapture() == hwnd {
@@ -2114,11 +2250,24 @@ fn conceal(hwnd: HWND) {
     }
     with_app(|a| {
         let l = &mut a.launcher;
+        l.visible = false;
         l.frames = None;
         l.reveal.snap(false);
-        l.shadow.hide();
         l.layered.reset();
         l.diff.invalidate();
+        l.caret_on = false;
+        l.dragging_text = false;
+        l.move_drag = None;
+        l.pending_click = None;
+        l.pin_press = None;
+        l.pin_drag = None;
+        l.mouse = None;
+        l.confirm = None;
+        l.input.set("");
+        l.clip_mode = false;
+        l.fade_old.clear();
+        l.release_widgets();
+        l.widget_tick = false;
     });
 }
 
@@ -2206,7 +2355,7 @@ pub fn run_search() {
 /// Re-runs the search after the query changed.
 fn after_edit() {
     with_app(|a| {
-        a.launcher.idle_selected = 0;
+        a.launcher.reset_deck();
         a.launcher.reset_selection();
     });
     run_search();
@@ -2285,10 +2434,16 @@ fn open_menu_at_cursor(model: MenuModel) {
 /// Menu and anchor rect (window DIPs) of the highlighted entry, answer or row.
 fn current_menu(cfg: &Config) -> Option<(MenuModel, Rect)> {
     with_app(|a| {
+        if let Some(menu) = widgets::selected_menu(&mut a.launcher, cfg) {
+            return Some(menu);
+        }
         let l = &a.launcher;
         let item = l.current(cfg)?;
         let rect = match l.view() {
-            View::Deck => start_deck::entry_rect(&idle_entries(cfg, &l.home), l.idle_selected, WIDTH),
+            View::Deck => {
+                let (entries, row) = l.deck(cfg);
+                deck_rect(&entries, l.idle_selected, row.as_ref())
+            }
             View::Pinned => apps::grid_rect(l.grid_sel, apps::pins(cfg, l.catalog.as_ref()).len()),
             View::AllApps => {
                 let list = all_apps::list_rect();
@@ -2313,16 +2468,18 @@ fn current_menu(cfg: &Config) -> Option<(MenuModel, Rect)> {
 
 /// Ctrl+K / Menu / Shift+F10: the menu hangs below the highlighted item (or the search bar).
 fn open_actions() {
-    let Some((rest, scale, moved)) =
-        with_app(|a| (a.launcher.rest, a.launcher.monitor.scale(), a.launcher.saved_pos.is_some()))
-    else {
+    let cfg = app::config();
+    let Some((rest, scale, moved, undo)) = with_app(|a| {
+        let l = &a.launcher;
+        (l.rest, l.monitor.scale(), l.saved_pos.is_some(), l.pending_undo(&cfg).is_some())
+    }) else {
         return;
     };
-    let (model, r) = current_menu(&app::config())
+    let (model, r) = current_menu(&cfg)
         .unwrap_or_else(|| (MenuModel::default(), Rect::new(ROW_INSET, 0.0, WIDTH - 2.0 * ROW_INSET, SEARCH_H)));
     let x = rest.0 as f32 + (r.x + ROW_TEXT_X.min(r.w * 0.5)) * scale;
     let y = rest.1 as f32 + r.bottom() * scale;
-    open_menu(model.with_reset_position(moved), (x, y), true);
+    open_menu(model.with_widget_undo(undo).with_reset_position(moved), (x, y), true);
 }
 
 /// Forgets the remembered position and returns to the default spot on the current monitor.
@@ -2343,20 +2500,14 @@ fn reset_position() {
     });
 }
 
-/// Moves the last frame to `rest` (plus the reveal offset) without redrawing; the shadow follows.
-fn place_cached(l: &mut Launcher, hwnd: HWND, tokens: &DesignTokens) {
+/// Moves the last frame to `rest` (plus the reveal offset) without redrawing; the baked shadow
+/// moves atomically inside the single layered HWND.
+fn place_cached(l: &mut Launcher, hwnd: HWND, _tokens: &DesignTokens) {
     let dpi = l.monitor.dpi.max(96);
-    let (w, h) = (appbar::scale_px(WIDTH, dpi), appbar::scale_px(HEIGHT, dpi));
-    let (left, top) = (l.rest.0, l.rest.1 + appbar::scale_px(l.reveal.offset(RISE_DIP), dpi));
+    let mp = shadow_margin_px(dpi);
+    let (left, top) = (l.rest.0 - mp, l.rest.1 + appbar::scale_px(l.reveal.offset(RISE_DIP), dpi) - mp);
     let alpha = l.reveal.alpha();
     let _ = l.layered.transform(hwnd, Some((left, top)), alpha);
-    l.shadow.sync_behind_owner(
-        hwnd,
-        RECT { left, top, right: left + w, bottom: top + h },
-        shadow_radius(tokens, dpi),
-        tokens.shadow_strength,
-        alpha,
-    );
 }
 
 /// Physical window rect at rest (the same for both modes).
@@ -2548,6 +2699,10 @@ fn run_menu_cmd(cmd: MenuCmd) {
         MenuCmd::Window(raw, action) => {
             leave();
             app::wm_window_action(raw, action);
+        }
+        MenuCmd::Widget(cmd) => widgets::run_menu(cmd),
+        MenuCmd::WidgetUndo => {
+            widgets::undo_remove();
         }
         MenuCmd::TrayExtra(x) => {
             leave();
@@ -2779,7 +2934,8 @@ pub fn paint() {
     let companion = aether_types::OsSurfaceState::from_config(&cfg).all_off();
     with_app(|a| {
         let l = &mut a.launcher;
-        if !l.visible && l.reveal.is_hidden() {
+        // Never repaint once hiding has started: exit animation strictly transforms the frozen surface.
+        if !l.visible {
             return;
         }
         let (gfx, ui) = (&a.gfx, a.gfx.ui());
@@ -2787,13 +2943,18 @@ pub fn paint() {
         let measure_prefix = |s: &str, idx: usize, f: Font| gfx.measure_prefix(s, idx, f);
 
         let view_kind = l.view();
-        if l.shown_view != Some(view_kind) {
+        let row = l.widget_row(&cfg);
+        let shown_view = Some((view_kind, row.is_some()));
+        if l.shown_view != shown_view {
             // A new view: the pill snaps into place and the list starts at the top.
-            l.shown_view = Some(view_kind);
+            l.shown_view = shown_view;
             l.pill.clear();
             l.scroll.jump_to(0.0);
         }
-        let (idle, glance) = if view_kind == View::Deck {
+        let data = row.as_ref().map(|_| WidgetData::read(&cfg));
+        let (idle, glance) = if let (Some(row), Some(d)) = (&row, &data) {
+            (row.fit(l.idle_cached(&cfg).to_vec()).into(), d.glance(row))
+        } else if view_kind == View::Deck {
             let sh = app::shared();
             let now = chrono::Utc::now().timestamp();
             // One lock at a time (never both held).
@@ -2805,7 +2966,11 @@ pub fn paint() {
         };
         let grid = if view_kind == View::Pinned { l.grid_cached(&cfg) } else { std::sync::Arc::default() };
         let (pins, recents) = (&grid.0[..], &grid.1[..]);
-        l.idle_selected = l.idle_selected.min(idle.len().saturating_sub(1));
+        l.reconcile_deck(idle.len(), row.as_ref());
+        let cards = row.as_ref().zip(data.as_ref()).map(|(r, d)| d.cards(r)).unwrap_or_default();
+        let ticks = l.visible && row.as_ref().zip(data.as_ref()).is_some_and(|(r, d)| d.ticks(r));
+        l.sync_widget_tick(hwnd, ticks);
+        l.widget_data = data.filter(|_| l.visible);
         l.grid_sel = l.grid_sel.min((pins.len() + recents.len()).saturating_sub(1));
 
         let scale = l.monitor.scale();
@@ -2857,6 +3022,12 @@ pub fn paint() {
             pill: None,
             idle: &idle,
             idle_selected: l.idle_selected,
+            widgets: row.as_ref().map(|row| WidgetsView {
+                row,
+                cards: &cards,
+                selected: l.selected_widget(&cfg),
+                keyboard: l.widget_keyboard_focus,
+            }),
             pins,
             recents,
             grid_sel: l.grid_sel,
@@ -2932,25 +3103,55 @@ pub fn paint() {
         }
         let phys_w = appbar::scale_px(WIDTH, dpi);
         let phys_h = appbar::scale_px(HEIGHT, dpi);
+        let mp = shadow_margin_px(dpi);
+        let m_dip = mp as f32 / (dpi as f32 / 96.0);
+        let surf_w = phys_w + 2 * mp;
+        let surf_h = phys_h + 2 * mp;
         let top = l.rest.1 + appbar::scale_px(l.reveal.offset(RISE_DIP), dpi);
         let rx = l.rest.0;
         let alpha = l.reveal.alpha();
-        let mut ui_cmds = compose_ui_cmds(&canvas.cmds, &icons);
-        ui_cmds.extend(aura_cmds(&tokens, l.aura.frame(), l.search_aura.frame()));
-        let moving = moving || l.aura_moving();
-        if moving {
-            kick(l, hwnd);
-        }
+        let rad_px = shadow_radius(&tokens, dpi);
+        let strength_pct = (tokens.shadow_strength.clamp(0.0, 1.5) * 100.0).round() as u16;
+        let shadow_cmds: std::sync::Arc<[UiCmd]> = match &l.baked_shadow {
+            Some((rp, d, sp, cmds)) if *rp == rad_px && *d == dpi && *sp == strength_pct => cmds.clone(),
+            _ => {
+                let cmds: std::sync::Arc<[UiCmd]> = if tokens.shadow_strength > 0.01 {
+                    BakedShadow::new(rad_px, dpi, tokens.shadow_strength)
+                        .cmds(UiRect::new(m_dip, m_dip, WIDTH, HEIGHT))
+                        .into()
+                } else {
+                    std::sync::Arc::from([])
+                };
+                l.baked_shadow = Some((rad_px, dpi, strength_pct, cmds.clone()));
+                l.diff.invalidate();
+                cmds
+            }
+        };
+        let ui_cmds = compose_ui_cmds(&canvas.cmds, &icons);
         // Only what changed since the last frame is rendered and committed (caret, pill, hover).
-        let dirty = l.diff.diff(&ui_cmds, (WIDTH, HEIGHT), dpi as f32 / 96.0).as_present();
+        let dirty = match l.diff.diff(&ui_cmds, (WIDTH, HEIGHT), dpi as f32 / 96.0) {
+            aether_ui::dirty::Dirty::Full => None,
+            aether_ui::dirty::Dirty::None => Some(RectPx::new(0, 0, 0, 0)),
+            aether_ui::dirty::Dirty::Rect(r) => Some(RectPx::new(
+                (r.l + mp).max(0),
+                (r.t + mp).max(0),
+                (r.r + mp).min(surf_w),
+                (r.b + mp).min(surf_h),
+            )),
+        };
+        let mut final_cmds = Vec::with_capacity(shadow_cmds.len() + ui_cmds.len() + 2);
+        final_cmds.extend_from_slice(&shadow_cmds);
+        final_cmds.push(UiCmd::PushTransform { cx: 0.0, cy: 0.0, scale: 1.0, dx: m_dip, dy: m_dip });
+        final_cmds.extend(ui_cmds);
+        final_cmds.push(UiCmd::PopTransform);
         let frame = aether_ui::present::Frame {
-            phys_w,
-            phys_h,
+            phys_w: surf_w,
+            phys_h: surf_h,
             dpi,
             tokens: &tokens,
             bg_clear: 0x0000_0000,
-            cmds: &ui_cmds,
-            pos: Some((rx, top)),
+            cmds: &final_cmds,
+            pos: Some((rx - mp, top - mp)),
             alpha,
             dirty,
         };
@@ -2962,30 +3163,33 @@ pub fn paint() {
                 l.last_present = None;
             }
         }
-        l.shadow.sync_behind_owner(
-            hwnd,
-            RECT { left: rx, top, right: rx + phys_w, bottom: top + phys_h },
-            shadow_radius(&tokens, dpi),
-            tokens.shadow_strength,
-            alpha,
-        );
     });
 }
 
 /// One paced frame: steps reveal, pill, scroll and fade; drops the subscription at rest.
+/// While hiding (`!l.visible`), ONLY reveal transforms the frozen cached surface until `conceal`.
 fn on_frame(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
     let info = pacer::receive(wp.0, lp.0);
-    let Some((reveal, body, gone)) = with_app(|a| {
+    let Some((visible, reveal, body, gone)) = with_app(|a| {
         let l = &mut a.launcher;
         let dt = info.dt;
         let reveal = l.reveal.step(dt);
+        if !l.visible {
+            let gone = l.reveal.is_hidden() || !reveal;
+            return (false, reveal, false, gone);
+        }
         let body = l.step_body(dt);
-        (reveal, body, !l.visible && l.reveal.is_hidden())
+        (true, reveal, body, false)
     }) else {
         return;
     };
     if gone {
         conceal(hwnd);
+        return;
+    }
+    if !visible {
+        let tokens = app::tokens();
+        with_app(|a| place_cached(&mut a.launcher, hwnd, &tokens));
         return;
     }
     if body {
@@ -3001,6 +3205,11 @@ fn on_frame(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
 
 pub fn execute_selected() {
     let cfg = app::config();
+    let widget = with_app(|a| a.launcher.selected_widget(&cfg).filter(|_| a.launcher.confirm.is_none())).flatten();
+    if let Some(id) = widget {
+        widgets::activate_selected(id);
+        return;
+    }
     let item = with_app(|a| {
         let l = &mut a.launcher;
         if let Some(item) = l.confirm.take() {
@@ -3053,6 +3262,10 @@ fn dispatch_action(action: LauncherAction) {
             return;
         }
     }
+    if is_focus_reset(&action) {
+        widgets::reset_timer();
+        return;
+    }
     if let Some(p) = power_ui::of_launcher_action(&action) {
         leave();
         power_ui::run(p);
@@ -3081,22 +3294,30 @@ fn apply_preset(action: LauncherAction) {
     }
 }
 
+/// Reset of the Focus widget's timer, which keeps the launcher open.
+fn is_focus_reset(a: &LauncherAction) -> bool {
+    matches!(a, LauncherAction::RunCommand(id) if id == widgets::FOCUS_RESET)
+}
+
 /// Destructive actions go through the confirm scrim (Enter confirms, Esc cancels).
 fn needs_confirmation(a: &LauncherAction) -> bool {
     matches!(a, LauncherAction::KillProcess(_) | LauncherAction::RunDebloat)
+        || is_focus_reset(a)
         || power_ui::of_launcher_action(a).is_some_and(|p| p.needs_confirm())
 }
 
 pub fn run_shell_action(action: LauncherAction) {
     match action {
-        LauncherAction::OpenHub(tab) => crate::hub_window::show(tab),
+        LauncherAction::OpenHub(tab) => crate::app::open_hub_tab(tab),
         LauncherAction::OpenConfig => app::open_config(),
         LauncherAction::OpenSettings => crate::settings_window::open(),
+        LauncherAction::ManageWidgets => crate::settings_window::open_section("launcher"),
         LauncherAction::ReloadConfig => app::reload_config(),
         LauncherAction::RunDebloat => app::run_debloat_preview(),
         LauncherAction::OpenTerminal { terminal, cwd, admin } => {
             let cfg = app::config();
             let term = terminal.unwrap_or_else(|| cfg.preferred_terminal.clone());
+            app::shared().record_app_use(term.clone(), 2);
             app::shared().run_shell(move || {
                 aether_files::open_terminal(&term, cwd.as_deref(), admin).map(|_| "Terminal opened".into())
             });
@@ -3106,7 +3327,12 @@ pub fn run_shell_action(action: LauncherAction) {
         LauncherAction::OpenFileManager { manager: None, path } if app::config().apps.files_internal => {
             app::open_folder_or_files(std::path::Path::new(&path));
         }
-        LauncherAction::OpenFileManager { manager, path } => app::open_in_manager(manager, path, false),
+        LauncherAction::OpenFileManager { manager, path } => {
+            if let Some(m) = &manager {
+                app::shared().record_app_use(m.clone(), 2);
+            }
+            app::open_in_manager(manager, path, false);
+        }
         LauncherAction::ToggleWinKey => {
             app::toggle_win_key();
             // Honest state: wanted, but no hook took the key.
@@ -3122,20 +3348,22 @@ pub fn run_shell_action(action: LauncherAction) {
         LauncherAction::ObsToggleRecord => app::obs_toggle_record(true),
         LauncherAction::ObsToggleReplay => app::obs_toggle_replay(true),
         LauncherAction::ObsSaveReplay => app::obs_save_replay(true),
-        LauncherAction::ObsLaunch(prof) => app::obs_launch(prof, None, true),
+        LauncherAction::ObsLaunch(prof) => {
+            app::shared().record_app_use("obs64.exe".into(), 2);
+            app::obs_launch(prof, None, true);
+        }
         LauncherAction::VpnToggle(id) => app::toggle_vpn(id, true),
         LauncherAction::LaunchLocalSend => {
             let exe = app::config().localsend_exe.clone();
+            app::shared().record_app_use(exe.clone(), 2);
             app::shared().run_shell(move || aether_connectivity::launch_localsend(&exe).map(|_| "LocalSend opened".into()));
         }
         LauncherAction::RefreshAiUsage => app::shared().refresh_ai(),
         LauncherAction::RefreshCalendars => app::shared().sync_calendars(true),
         LauncherAction::SwitchAudioOutput(id) => app::switch_audio(id, true),
         LauncherAction::StartEverything => {
-            let exe = app::config().everything_exe.clone();
-            app::shared().files_lane.run(false, move |_, _| {
-                aether_files::start_everything(&exe).map(|_| "Everything is running".into())
-            });
+            app::shared().request_file_reindex();
+            app::set_bar_toast("Rebuilding native file index…".into(), true);
         }
         // Applied by the worker's launch lane.
         other => app::shared().launch(other),
@@ -3177,7 +3405,7 @@ fn step_grid(key: IdleKey) -> bool {
     let moved = with_app(|a| {
         let l = &mut a.launcher;
         match l.view() {
-            View::Deck => l.idle_selected = step_idle(&idle_entries(&cfg, &l.home), l.idle_selected, key),
+            View::Deck => l.step_deck(&cfg, key),
             View::Pinned => {
                 let (pins, recents) = l.grid(&cfg);
                 l.grid_sel = apps::step_grid(l.grid_sel, pins.len(), recents.len(), key);
@@ -3239,11 +3467,6 @@ fn edit(f: impl FnOnce(&mut TextInput) -> bool) {
         let changed = f(&mut a.launcher.input);
         if changed {
             a.launcher.note_edit();
-            // Typing pulses the search field aura (its rect only).
-            a.launcher.search_aura.pulse();
-            if a.launcher.search_aura.is_moving() {
-                kick(&mut a.launcher, app::windows().launcher);
-            }
         }
         changed
     });
@@ -3294,7 +3517,11 @@ fn ctrl_key(vk: u16, shift: bool) -> bool {
             }
         }
         x if x == VK_Z.0 && shift => edit(TextInput::redo),
-        x if x == VK_Z.0 => edit(TextInput::undo),
+        x if x == VK_Z.0 => {
+            if !widgets::undo_remove() {
+                edit(TextInput::undo);
+            }
+        }
         x if x == VK_Y.0 => edit(TextInput::redo),
         x if x == VK_K.0 => open_actions(),
         x if x == VK_L.0 => toggle_lock(),
@@ -3312,6 +3539,9 @@ fn ctrl_key(vk: u16, shift: bool) -> bool {
             if let Some((from, to)) = target {
                 reorder_pin(from, to);
             }
+        }
+        x if (x == VK_LEFT.0 || x == VK_RIGHT.0) && shift && view == View::Deck => {
+            return widgets::reorder_selected(x == VK_LEFT.0);
         }
         x if (x == VK_1.0 || x == VK_2.0) && matches!(view, View::Pinned | View::AllApps) => {
             set_tab(AppsTab::ALL[usize::from(x != VK_1.0)]);
@@ -3472,6 +3702,8 @@ fn arm_press(l: &mut Launcher, hit: Option<LaunchHit>, at: (f32, f32), double_cl
     if let Some(LaunchHit::Pin(i) | LaunchHit::App(i)) = hit {
         l.tile_fx.press.press(i);
     }
+    // The release runs a widget only if it still shows what was pressed.
+    l.widget_armed = l.widget_data.clone().filter(|_| matches!(hit, Some(LaunchHit::Widget(_))));
     l.pending_click = hit.map(|h| (h, at, double_click));
     l.move_drag = (!double_click).then_some(drag);
 }
@@ -3578,12 +3810,18 @@ fn dispatch_click(hwnd: HWND, hit: LaunchHit, x: f32, _y: f32, double_click: boo
             select_hit(&hit);
             execute_selected();
         }
+        LaunchHit::Widget(id) => {
+            select_hit(&hit);
+            let shown = with_app(|a| a.launcher.widget_armed.take()).flatten();
+            widgets::activate(id, shown, None);
+        }
+        LaunchHit::WidgetPage => widgets::flip(true),
         LaunchHit::Jump(i) => jump_to_section(i),
         LaunchHit::WebSearch | LaunchHit::ConfirmRun => execute_selected(),
         LaunchHit::Preset(action) => apply_preset(action),
         LaunchHit::Glance(tab) => {
             leave();
-            crate::hub_window::show(tab);
+            crate::app::open_hub_tab(tab);
         }
         LaunchHit::FooterWindows => open_menu_at_cursor(footer::windows_menu()),
         LaunchHit::FooterAether => dispatch_action(LauncherAction::OpenSettings),
@@ -3657,7 +3895,8 @@ fn select_hit(hit: &LaunchHit) {
         match hit {
             LaunchHit::Row(idx) => l.selected = *idx,
             LaunchHit::Answer => l.selected = 0,
-            LaunchHit::Idle(idx) => l.idle_selected = *idx,
+            LaunchHit::Idle(idx) => l.select_idle(*idx),
+            LaunchHit::Widget(id) => l.select_widget(*id),
             LaunchHit::Pin(idx) => l.grid_sel = *idx,
             LaunchHit::Recent(idx) => l.grid_sel = apps::pins(&cfg, l.catalog.as_ref()).len() + idx,
             LaunchHit::App(idx) => l.az_sel = *idx,
@@ -3667,28 +3906,30 @@ fn select_hit(hit: &LaunchHit) {
 }
 
 fn rbutton_down(x: f32, y: f32) {
+    let cfg = app::config();
     let state = with_app(|a| {
         let l = &a.launcher;
-        (l.confirm.is_some(), hit_test(&l.hits, (x, y)), l.saved_pos.is_some())
+        (l.confirm.is_some(), hit_test(&l.hits, (x, y)), l.saved_pos.is_some(), l.pending_undo(&cfg).is_some())
     });
-    let Some((false, hit, moved)) = state else { return };
+    let Some((false, hit, moved, undo)) = state else { return };
     let model = match hit {
         Some(
             hit @ (LaunchHit::Row(_)
             | LaunchHit::Answer
             | LaunchHit::Idle(_)
+            | LaunchHit::Widget(_)
             | LaunchHit::Pin(_)
             | LaunchHit::Recent(_)
             | LaunchHit::App(_)),
         ) => {
             select_hit(&hit);
             paint();
-            current_menu(&app::config()).map(|(model, _)| model)
+            current_menu(&cfg).map(|(model, _)| model)
         }
         Some(LaunchHit::FooterPower) => Some(footer::power_menu(power_ui::caps())),
         Some(LaunchHit::FooterWindows) => Some(footer::windows_menu()),
         Some(LaunchHit::InputBox) => None,
-        _ => Some(shell_menu(&app::config()).with_reset_position(moved)),
+        _ => Some(shell_menu(&cfg).with_widget_undo(undo).with_reset_position(moved)),
     };
     if let Some(model) = model {
         open_menu_at_cursor(model);
@@ -3785,6 +4026,10 @@ fn fling_end(hwnd: HWND) {
 }
 
 fn on_timer(hwnd: HWND, id: usize) {
+    if id == TIMER_WIDGET {
+        paint();
+        return;
+    }
     if id == TIMER_FLING {
         fling_end(hwnd);
         return;
@@ -3812,15 +4057,47 @@ fn on_timer(hwnd: HWND, id: usize) {
 }
 
 pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let dip = || app::mouse_dip(lp, with_app(|a| a.launcher.monitor.scale()).unwrap_or(1.0));
+    let is_visible = || with_app(|a| a.launcher.visible) == Some(true);
+    let dip = || {
+        let (dpi, scale) = with_app(|a| (a.launcher.monitor.dpi.max(96), a.launcher.monitor.scale())).unwrap_or((96, 1.0));
+        let m_dip = shadow_margin_px(dpi) as f32 / scale;
+        let (x, y) = app::mouse_dip(lp, scale);
+        (x - m_dip, y - m_dip)
+    };
     match msg {
         WM_AETHER_FRAME => {
             on_frame(hwnd, wp, lp);
             LRESULT(0)
         }
+        WM_NCHITTEST => {
+            let hit = with_app(|a| {
+                let l = &a.launcher;
+                if !l.visible {
+                    return HTTRANSPARENT as isize;
+                }
+                if l.moving() {
+                    return HTCLIENT as isize;
+                }
+                let dpi = l.monitor.dpi.max(96);
+                let phys_w = appbar::scale_px(WIDTH, dpi);
+                let phys_h = appbar::scale_px(HEIGHT, dpi);
+                let top = l.rest.1 + appbar::scale_px(l.reveal.offset(RISE_DIP), dpi);
+                let sx = i32::from((lp.0 & 0xFFFF) as i16);
+                let sy = i32::from(((lp.0 >> 16) & 0xFFFF) as i16);
+                if sx >= l.rest.0 && sx < l.rest.0 + phys_w && sy >= top && sy < top + phys_h {
+                    HTCLIENT as isize
+                } else {
+                    HTTRANSPARENT as isize
+                }
+            })
+            .unwrap_or(HTTRANSPARENT as isize);
+            LRESULT(hit)
+        }
         WM_PAINT => {
             app::ack_paint(hwnd);
-            paint();
+            if is_visible() {
+                paint();
+            }
             LRESULT(0)
         }
         WM_APP_DISMISS => {
@@ -3836,6 +4113,15 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            if !is_visible() {
+                return LRESULT(0);
+            }
+            // A held Enter runs a deck command once: in-place controls keep the launcher open, and
+            // the confirm scrim must not be answered by the key that opened it.
+            let repeat = lp.0 & (1 << 30) != 0;
+            if repeat && wp.0 as u16 == VK_RETURN.0 && with_app(|a| a.launcher.view()) == Some(View::Deck) {
+                return LRESULT(0);
+            }
             if key_down(wp.0 as u16) {
                 LRESULT(0)
             } else {
@@ -3844,20 +4130,43 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         // F10 is a system key: Shift+F10 opens the context menu.
         WM_SYSKEYDOWN if wp.0 as u16 == VK_F10.0 => {
-            open_actions();
+            if is_visible() {
+                open_actions();
+            }
             LRESULT(0)
         }
         WM_CHAR => {
-            char_input(wp.0 as u16);
+            if is_visible() {
+                char_input(wp.0 as u16);
+            }
             LRESULT(0)
         }
+        WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
+            let composing = msg == WM_IME_STARTCOMPOSITION;
+            with_app(|a| a.launcher.ime_composing = composing);
+            // SAFETY: default composition window handling of our own message.
+            let result = unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+            if is_visible() {
+                if composing {
+                    paint();
+                } else {
+                    // After the committed characters, so the row never flashes in between.
+                    app::invalidate(hwnd);
+                }
+            }
+            result
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let (x, y) = dip();
-            lbutton_down(hwnd, x, y, msg == WM_LBUTTONDBLCLK);
+            if is_visible() {
+                let (x, y) = dip();
+                lbutton_down(hwnd, x, y, msg == WM_LBUTTONDBLCLK);
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            lbutton_up(hwnd);
+            if is_visible() {
+                lbutton_up(hwnd);
+            }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
@@ -3870,7 +4179,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 l.pin_drag = None;
                 l.pending_click = None;
                 l.tile_fx.press.release_all();
-                if l.tile_fx.is_moving() {
+                if l.visible && l.tile_fx.is_moving() {
                     kick(l, hwnd);
                 }
             });
@@ -3878,17 +4187,23 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_RBUTTONDOWN => {
-            let (x, y) = dip();
-            rbutton_down(x, y);
+            if is_visible() {
+                let (x, y) = dip();
+                rbutton_down(x, y);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let (x, y) = dip();
-            mouse_move(hwnd, x, y);
+            if is_visible() {
+                let (x, y) = dip();
+                mouse_move(hwnd, x, y);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            on_wheel(i32::from((wp.0 >> 16) as i16));
+            if is_visible() {
+                on_wheel(i32::from((wp.0 >> 16) as i16));
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -3899,7 +4214,7 @@ pub unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             // Borrow-free: this re-enters from inside `with_app` (menu show/dismiss).
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
                 app::post(hwnd, WM_APP_DISMISS);
-            } else {
+            } else if is_visible() {
                 start_caret(hwnd);
             }
             LRESULT(0)
@@ -3991,7 +4306,7 @@ mod tests {
             .map(|i| {
                 let path = format!(r"C:\Recent\Tool {i}.lnk");
                 let action = LauncherAction::LaunchApp { path: path.clone(), args: None };
-                RecentTile { title: format!("Recent {i}"), action, icon: Some(path), when: "5 min ago".into() }
+                RecentTile { title: format!("Recent {i}"), action, icon: Some(path), when: "5 min ago".into(), frequent: false }
             })
             .collect()
     }
@@ -4001,7 +4316,7 @@ mod tests {
         let mut out: Vec<CatalogApp> = (0..n)
             .map(|i| {
                 let name = format!("{}app {i:02}", (b'A' + (i % 26) as u8) as char);
-                CatalogApp { target: format!(r"C:\Start\{name}.lnk"), name, packaged: false, last_used: None }
+                CatalogApp { target: format!(r"C:\Start\{name}.lnk"), name, packaged: false, last_used: None, uses: 0 }
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -4042,6 +4357,10 @@ mod tests {
         /// Window rim and search field aura frames.
         aura: AuraFrame,
         search_aura: AuraFrame,
+        /// Live data of the widget row (shown when `cfg` and `query` allow it).
+        widgets: WidgetData,
+        widget_sel: Option<WidgetId>,
+        composing: bool,
     }
 
     impl Fixture {
@@ -4065,9 +4384,17 @@ mod tests {
             }
         }
 
+        fn row(&self) -> Option<Row> {
+            let items = widgets::eligible(&self.cfg, view_of(self.mode, self.tab, self.query, false), self.query, self.composing);
+            Row::new(items, 0, self.widget_sel, 1.0, &DesignTokens::from_config(&self.cfg))
+        }
+
         fn build(&self) -> (Canvas<LaunchHit>, Rect) {
             let tokens = DesignTokens::from_config(&self.cfg);
-            let idle = idle_entries(&self.cfg, &self.items);
+            let row = self.row();
+            let entries = idle_entries(&self.cfg, &self.items);
+            let idle = row.as_ref().map_or(entries.clone(), |r| r.fit(entries));
+            let cards = row.as_ref().map(|r| self.widgets.cards(r)).unwrap_or_default();
             let az_layout = all_apps::layout(&self.az);
             let mut view = LauncherView {
                 cfg: &self.cfg,
@@ -4087,6 +4414,12 @@ mod tests {
                 pill: None,
                 idle: &idle,
                 idle_selected: 0,
+                widgets: row.as_ref().map(|row| WidgetsView {
+                    row,
+                    cards: &cards,
+                    selected: self.widget_sel,
+                    keyboard: self.widget_sel.is_some(),
+                }),
                 pins: &self.pins,
                 recents: &self.recents,
                 grid_sel: self.grid_sel,
@@ -4439,7 +4772,7 @@ mod tests {
                     if let Cmd::Text { text, font, .. } = cmd {
                         let caps = text.chars().count() > 3 && text.chars().all(|ch| ch.is_ascii_uppercase());
                         assert!(!caps, "ALL-CAPS {text:?}");
-                        if f.answer.is_none() {
+                        if f.answer.is_none() && f.row().is_none() {
                             assert_ne!(*font, Font::UiBold, "{theme:?}: bold {text:?}");
                         }
                     }
@@ -5048,9 +5381,6 @@ mod tests {
         l.tile_fx.hover(Some(2));
         l.tile_fx.press.press(2);
         l.tile_fx.press.release_all();
-        l.boot_aura();
-        l.search_aura.pulse();
-        assert!(l.aura_moving());
         l.frames = Some(pacer::subscribe(HWND::default(), RateCap::Monitor));
         let mut n = 0;
         loop {
@@ -5063,7 +5393,6 @@ mod tests {
             n += 1;
             assert!(n < 180, "settles within 3 s (fling + rubber band included)");
         }
-        assert!(!l.aura_moving() && l.aura.frame().intensity == 0.0 && l.search_aura.frame().intensity == 0.0);
         crate::control_center::pop::test_util::assert_zero_subscribers();
     }
 
@@ -5183,6 +5512,244 @@ mod tests {
         }
         assert!(all.contains(&"Suggested"));
         assert!(all.iter().all(|t| !t.contains(r":\") && !t.contains(".lnk")));
+    }
+
+    // ---------- Widget row ----------
+
+    /// The row with `ids` at equal widths, above seven pins.
+    fn widget_cfg(ids: &[WidgetId]) -> Config {
+        let items = ids.iter().map(|id| LauncherWidgetItem { id: id.id().into(), weight: 1 }).collect();
+        let launcher_widgets = aether_types::LauncherWidgetsConfig { enabled: true, items };
+        let mut cfg = Config { launcher_widgets, ..Default::default() };
+        cfg.app_menu.pinned = (0..7).map(|i| start_deck::key_ref(&format!(r"C:\Pins\Tool {i}.lnk"))).collect();
+        cfg
+    }
+
+    fn widget_launcher(cfg: &Config) -> Launcher {
+        let mut l = Launcher { home: apps(9), ..Default::default() };
+        l.monitor.dpi = 96;
+        l.reset_deck();
+        assert!(l.widget_row(cfg).is_some());
+        l
+    }
+
+    fn widget_hits(c: &Canvas<LaunchHit>) -> Vec<WidgetId> {
+        c.hits.iter().filter_map(|(_, h)| if let LaunchHit::Widget(id) = h { Some(*id) } else { None }).collect()
+    }
+
+    fn fills(c: &Canvas<LaunchHit>, want: u32) -> Vec<Rect> {
+        c.cmds.iter().filter_map(|x| if let Cmd::Fill { rect, color, .. } = x { (*color == want).then_some(*rect) } else { None }).collect()
+    }
+
+    #[test]
+    fn widget_row_shows_only_for_a_raw_empty_query_without_composition() {
+        let ids = [WidgetId::Schedule, WidgetId::Focus];
+        let mut f = Fixture { cfg: widget_cfg(&ids), items: apps(9), ..Default::default() };
+        assert_eq!(widget_hits(&f.build().0), ids);
+        // What the plain deck draws, with no trace of the row.
+        let mut off = Fixture { cfg: widget_cfg(&ids), items: apps(9), ..Default::default() };
+        off.cfg.launcher_widgets.enabled = false;
+        let plain = off.build().0;
+        assert!(widget_hits(&plain).is_empty());
+        let idle_rects = |c: &Canvas<LaunchHit>| {
+            c.hits.iter().filter(|(_, h)| matches!(h, LaunchHit::Idle(_))).map(|(r, _)| *r).collect::<Vec<_>>()
+        };
+        f.query = " ";
+        let c = f.build().0;
+        assert!(widget_hits(&c).is_empty(), "one space hides the row");
+        assert_eq!(idle_rects(&c), idle_rects(&plain));
+        f.query = "";
+        f.composing = true;
+        let c = f.build().0;
+        assert!(widget_hits(&c).is_empty(), "composition hides the row");
+        assert_eq!(idle_rects(&c), idle_rects(&plain));
+        f.composing = false;
+        f.cfg.launcher_widgets.items.clear();
+        assert!(f.row().is_none(), "enabled without items is no row");
+        for view in [View::Pinned, View::AllApps, View::Results] {
+            assert!(widgets::eligible(&widget_cfg(&ids), view, "", false).is_empty(), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn widgets_and_seven_pins_stay_calm_and_inside_the_body() {
+        for n in 1..=WidgetId::ALL.len() {
+            let ids = &WidgetId::ALL[..n];
+            for sel in [None, Some(ids[n - 1])] {
+                let f = Fixture { cfg: widget_cfg(ids), items: apps(20), widget_sel: sel, ..Default::default() };
+                let (c, _) = f.build();
+                assert_clean_hits(&c);
+                assert_geometry(&c);
+                let deck: Vec<_> = c
+                    .hits
+                    .iter()
+                    .filter(|(_, h)| matches!(h, LaunchHit::Idle(_) | LaunchHit::Widget(_) | LaunchHit::WidgetPage))
+                    .collect();
+                assert!(deck.len() <= 12, "{n} widgets: {} hits", deck.len());
+                assert!(deck.iter().all(|(r, _)| r.y >= SEARCH_H && r.bottom() <= BODY_BOTTOM + 0.5), "{deck:?}");
+                let pins = idle_entries(&f.cfg, &f.items).iter().filter(|e| e.pinned).count();
+                let idle = deck.iter().filter(|(_, h)| matches!(h, LaunchHit::Idle(_))).count();
+                assert!(pins == 7 && idle >= pins, "pins always stay: {idle}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_widget_is_the_only_highlight() {
+        let ids = [WidgetId::Schedule, WidgetId::Focus];
+        let mut f = Fixture { cfg: widget_cfg(&ids), items: apps(9), ..Default::default() };
+        assert!(strokes(&f.build().0).is_empty(), "no outline at rest");
+        f.widget_sel = Some(WidgetId::Focus);
+        let row = f.row().unwrap();
+        let rect = row.rect_of(WidgetId::Focus).unwrap();
+        let (c, _) = f.build();
+        assert_eq!(strokes(&c).len(), 1, "keyboard outline");
+        assert_eq!(fills(&c, c.pal.pill_hover), [rect], "the card and no ordinary entry");
+        // Between two cards the outline moves with the pill.
+        let from = row.rect_of(WidgetId::Schedule).unwrap();
+        f.pill = Some(Rect { x: (from.x + rect.x) * 0.5, ..rect });
+        let (c, _) = f.build();
+        assert_eq!(strokes(&c).len(), 1);
+        assert_geometry(&c);
+    }
+
+    #[test]
+    fn glance_never_repeats_a_visible_card() {
+        let now = 1_700_000_000;
+        let event = aether_types::CalendarEvent { title: "Standup".into(), start_epoch: now + 600, end_epoch: now + 1200, ..Default::default() };
+        let schedule = aether_types::ScheduleSnapshot { next_event: Some(event), ..Default::default() };
+        let data = WidgetData { schedule: schedule.into(), now, has_calendars: true, ..Default::default() };
+        let footer = |ids: &[WidgetId]| {
+            let mut f = Fixture { cfg: widget_cfg(ids), items: apps(9), widgets: data.clone(), ..Default::default() };
+            f.glance = data.glance(&f.row().unwrap());
+            f.build().0.hits.iter().any(|(_, h)| matches!(h, LaunchHit::Glance(HubTab::Schedule)))
+        };
+        assert!(!footer(&[WidgetId::Schedule, WidgetId::Focus]));
+        assert!(footer(&[WidgetId::Focus]), "kept while no card shows the event");
+    }
+
+    #[test]
+    fn enter_on_open_runs_the_first_entry_never_a_widget() {
+        let cfg = widget_cfg(&WidgetId::ALL);
+        let mut l = widget_launcher(&cfg);
+        let first = entry_item(idle_entries(&cfg, &l.home).remove(0));
+        assert_eq!(l.selected_widget(&cfg), None);
+        assert_eq!(l.current(&cfg).map(|i| i.action), Some(first.action.clone()));
+        // A widget never reaches the launch path (Enter and Ctrl+Shift+Enter).
+        l.step_deck(&cfg, IdleKey::Up);
+        assert_eq!(l.selected_widget(&cfg), Some(WidgetId::ALL[0]));
+        assert!(l.widget_keyboard_focus && l.current(&cfg).is_none());
+        // A query edit starts over at the first entry.
+        l.input.set(" ");
+        assert_eq!(l.selected_widget(&cfg), None, "hidden row, no widget");
+        l.input.set("");
+        l.reset_deck();
+        assert_eq!((l.idle_selected, l.widget_page, l.widget_keyboard_focus), (0, 0, false));
+        assert_eq!(l.current(&cfg).map(|i| i.action), Some(first.action));
+    }
+
+    #[test]
+    fn arrows_walk_the_row_and_return_to_the_same_pin() {
+        let cfg = widget_cfg(&WidgetId::ALL);
+        let mut l = widget_launcher(&cfg);
+        l.step_deck(&cfg, IdleKey::Right);
+        l.step_deck(&cfg, IdleKey::Right);
+        assert_eq!(l.idle_selected, 2);
+        l.step_deck(&cfg, IdleKey::Up);
+        for id in &WidgetId::ALL[1..] {
+            l.step_deck(&cfg, IdleKey::Right);
+            assert_eq!(l.selected_widget(&cfg), Some(*id));
+            let row = l.widget_row(&cfg).unwrap();
+            assert!(row.rect_of(*id).is_some() && row.layout.page == l.widget_page, "always on the shown page");
+        }
+        l.step_deck(&cfg, IdleKey::Down);
+        assert_eq!((l.selected_widget(&cfg), l.idle_selected), (None, 2));
+        assert!(!l.widget_keyboard_focus);
+        // A click selects without the keyboard outline.
+        l.select_widget(WidgetId::Focus);
+        assert!(l.selected_widget(&cfg) == Some(WidgetId::Focus) && !l.widget_keyboard_focus);
+    }
+
+    #[test]
+    fn a_flipped_page_never_leaves_the_selection_off_screen() {
+        let mut cfg = widget_cfg(&WidgetId::ALL);
+        cfg.typography.base_font_size = 20.0;
+        let mut l = widget_launcher(&cfg);
+        let row = l.widget_row(&cfg).unwrap();
+        assert!(row.layout.page_count > 1, "large text pages the row: {:?}", row.layout);
+        l.flip_page(&cfg, true);
+        assert_eq!((l.widget_page, l.selected_widget(&cfg)), (1, None), "the entry selection stays");
+        l.flip_page(&cfg, false);
+        l.select_widget(WidgetId::ALL[0]);
+        l.flip_page(&cfg, true);
+        let row = l.widget_row(&cfg).unwrap();
+        assert_eq!(row.layout.page, 1);
+        assert_eq!(l.selected_widget(&cfg), Some(row.shown()[0]));
+    }
+
+    #[test]
+    fn a_removed_widget_falls_back_to_an_entry_and_can_be_undone() {
+        let mut cfg = widget_cfg(&WidgetId::ALL);
+        let mut l = widget_launcher(&cfg);
+        l.select_widget(WidgetId::Focus);
+        let before = cfg.launcher_widgets.items.clone();
+        l.widget_undo = lw::remove_widget(&mut cfg.launcher_widgets, WidgetId::Focus);
+        let (entries, row) = l.deck(&cfg);
+        l.reconcile_deck(entries.len(), row.as_ref());
+        assert_eq!((l.selected_widget(&cfg), l.idle_selected), (None, 0));
+        assert_eq!(l.pending_undo(&cfg), Some(before));
+        // Typed text owns Ctrl+Z, and a later layout edit is never overwritten.
+        l.input.set("a");
+        assert_eq!(l.pending_undo(&cfg), None);
+        l.input.set("");
+        cfg.launcher_widgets.items.reverse();
+        assert_eq!(l.pending_undo(&cfg), None);
+    }
+
+    #[test]
+    fn stale_widget_commands_never_run() {
+        use aether_types::{ControlCenterSnapshot, MediaCmd, NowPlaying, PlaybackStatus, PomodoroPhase, PomodoroSnapshot};
+        use lw::WidgetAction as A;
+        let playing = |title: &str, status| {
+            let caps = aether_types::media_caps::PLAY_PAUSE | aether_types::media_caps::NEXT;
+            let np = NowPlaying { app: "Player".into(), title: title.into(), artist: "Band".into(), status, caps, art: None, gen: 1 };
+            WidgetData { cc: ControlCenterSnapshot { now_playing: Some(np), ..Default::default() }.into(), ..Default::default() }
+        };
+        let id = WidgetId::NowPlaying;
+        let a = playing("One", PlaybackStatus::Playing);
+        assert_eq!(a.resolve(&a, id, Some(A::Media(MediaCmd::Next))), Some(A::Media(MediaCmd::Next)));
+        assert!(a.resolve(&a, id, None).is_some());
+        for other in [playing("Two", PlaybackStatus::Playing), playing("One", PlaybackStatus::Paused), WidgetData::default()] {
+            assert_eq!(a.resolve(&other, id, None), None, "another track, verb or no player");
+        }
+        let focus = |running| {
+            let pomo = PomodoroSnapshot { phase: PomodoroPhase::Focus, remaining_secs: 60, total_secs: 1500, running };
+            WidgetData { pomo, ..Default::default() }
+        };
+        assert_eq!(focus(true).resolve(&focus(true), WidgetId::Focus, None), Some(A::FocusPauseResume));
+        assert_eq!(focus(true).resolve(&focus(false), WidgetId::Focus, None), None, "Pause never resumes");
+        assert_eq!(focus(true).resolve(&WidgetData::default(), WidgetId::Focus, Some(A::FocusReset)), None);
+        // 1 Hz only while the countdown runs on screen.
+        let row = |ids: &[WidgetId]| Fixture { cfg: widget_cfg(ids), ..Default::default() }.row().unwrap();
+        assert!(focus(true).ticks(&row(&[WidgetId::Focus])));
+        assert!(!focus(false).ticks(&row(&[WidgetId::Focus])) && !focus(true).ticks(&row(&[WidgetId::Schedule])));
+    }
+
+    #[test]
+    fn focus_reset_is_confirmed_and_widget_menus_split_actions_from_layout() {
+        let reset = LauncherAction::RunCommand(widgets::FOCUS_RESET.into());
+        assert!(needs_confirmation(&reset));
+        assert_eq!(confirm_copy(&plain_item("Reset timer", LauncherCategory::Command, reset)).0, "Reset the focus timer?");
+        let cfg = widget_cfg(&WidgetId::ALL);
+        let card = WidgetData::default().card(WidgetId::Focus, 200.0);
+        let actions = card.menu.len();
+        let m = widgets::menu_model(lw::widget_menu(&card, &cfg.launcher_widgets, 1));
+        assert!(matches!(m.entries[actions], MenuEntry::Separator));
+        assert_eq!(m.entries.iter().filter(|e| matches!(e, MenuEntry::Separator)).count(), 1);
+        assert!(m.cmds.iter().all(|c| matches!(c, MenuCmd::Widget(_))));
+        let undo = MenuModel::default().with_widget_undo(true);
+        assert_eq!(undo.cmds, [MenuCmd::WidgetUndo]);
+        assert!(MenuModel::default().with_widget_undo(false).cmds.is_empty());
     }
 
     #[test]

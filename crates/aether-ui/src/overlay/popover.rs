@@ -30,8 +30,8 @@ use crate::shadow::BakedShadow;
 
 /// Gap between the anchor and the popover, in physical pixels at 100% scale.
 const GAP_PX: i32 = 6;
-/// Reveal travel towards the resting position, in DIPs.
-const TRAVEL_DIP: f32 = 8.0;
+/// Reveal travel towards the resting position, in DIPs (`DESIGN.md` §8: at most 4 units).
+const TRAVEL_DIP: f32 = 4.0;
 const VK_ESCAPE: u16 = 0x1B;
 
 /// What a popover hangs from (physical virtual-screen pixels).
@@ -138,6 +138,8 @@ pub struct PopoverHost {
     closing: bool,
     /// The owner animates content: forward paced frames from [`Self::pump`].
     content_frames: bool,
+    /// When `false`, Esc is forwarded to the owner (e.g. to pop a drill-down page) instead of closing.
+    esc_closes: bool,
 }
 
 impl Default for PopoverHost {
@@ -153,6 +155,7 @@ impl Default for PopoverHost {
             placed: None,
             closing: false,
             content_frames: false,
+            esc_closes: true,
         }
     }
 }
@@ -232,6 +235,39 @@ impl PopoverHost {
         self.locked
     }
 
+    /// Controls whether Esc dismisses the popover (`true`, default) or forwards `OverlayEvent::Key(VK_ESCAPE)`
+    /// to the owner (for drill-down back navigation without raw `GWLP_WNDPROC` subclassing).
+    pub fn set_esc_closes(&mut self, closes: bool) {
+        self.esc_closes = closes;
+    }
+
+    /// Effective monitor DPI of the placed popover (`96` before first present).
+    pub fn dpi(&self) -> u32 {
+        self.placed.map_or(96, |p| p.dpi)
+    }
+
+    /// Monitor scale factor (`dpi / 96.0`) matching rendered DIPs.
+    pub fn scale(&self) -> f32 {
+        scale_of(self.dpi())
+    }
+
+    /// Clamped card dimensions in DIPs (may be smaller than requested on short screens).
+    pub fn card_size_dip(&self) -> Option<(f32, f32)> {
+        self.placed.map(|p| {
+            let s = scale_of(p.dpi);
+            ((p.card.right - p.card.left) as f32 / s, (p.card.bottom - p.card.top) as f32 / s)
+        })
+    }
+
+    /// Maximum card height (in DIPs) that fits inside the anchor's monitor work area.
+    pub fn max_height_dip(&self) -> Option<f32> {
+        let anchor = self.anchor?;
+        let (work, dpi) = monitor_of(anchor);
+        let s = scale_of(dpi);
+        let margin_dip = (crate::shadow::baked_margin_px(dpi) as f32 / s) * 2.0 + 16.0;
+        Some((((work.bottom - work.top) as f32 / s) - margin_dip).max(160.0))
+    }
+
     /// Card rect on screen (physical pixels), once presented.
     pub fn card_rect(&self) -> Option<RECT> {
         self.placed.map(|p| RECT {
@@ -247,8 +283,8 @@ impl PopoverHost {
     pub fn handle(&mut self, ev: OverlayEvent) -> bool {
         let close = match ev {
             OverlayEvent::Dismiss => !self.locked,
-            OverlayEvent::Key(VK_ESCAPE) => true,
-            OverlayEvent::LeftDown(x, y) => {
+            OverlayEvent::Key(VK_ESCAPE) => self.esc_closes,
+            OverlayEvent::LeftDown(x, y) | OverlayEvent::RightDown(x, y) => {
                 let padding = self.placed.is_some_and(|p| !contains(&p.card, (x, y)));
                 if padding && self.locked {
                     return true;
@@ -426,6 +462,8 @@ impl PopoverHost {
             OverlayEvent::MouseMove(x, y) => OverlayEvent::MouseMove(x - ox, y - oy),
             OverlayEvent::LeftDown(x, y) => OverlayEvent::LeftDown(x - ox, y - oy),
             OverlayEvent::LeftUp(x, y) => OverlayEvent::LeftUp(x - ox, y - oy),
+            OverlayEvent::RightDown(x, y) => OverlayEvent::RightDown(x - ox, y - oy),
+            OverlayEvent::RightUp(x, y) => OverlayEvent::RightUp(x - ox, y - oy),
             other => other,
         }
     }

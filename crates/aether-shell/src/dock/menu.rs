@@ -28,6 +28,9 @@ pub enum DockMenuAction {
     ForceQuitAsk(DockAppItem, String),
     ForceQuit(DockAppItem),
     SetAutoHide(bool),
+    SetShowLabels(bool),
+    SetPureMacOs(bool),
+    SetMultiMonitor(bool),
     Position(DockPosition),
     Settings,
     Group(usize),
@@ -149,12 +152,16 @@ pub fn force_quit_confirm(item: &DockAppItem, name: &str) -> DockMenu {
     m
 }
 
-/// Dock surface (and Apps tile) menu: visibility, edge, settings.
+/// Dock surface (and Apps tile) menu: visibility, mode, edge, settings.
 pub fn surface_menu(cfg: &DockConfig) -> DockMenu {
     let mut m = DockMenu::default();
     let on = |b: bool| b.then_some(CHECK);
     m.push("Always show", on(!cfg.auto_hide), DockMenuAction::SetAutoHide(false), false, false);
     m.push("Auto-hide", on(cfg.auto_hide), DockMenuAction::SetAutoHide(true), false, false);
+    m.sep();
+    m.push("Show app labels", on(cfg.show_labels && !cfg.pure_macos), DockMenuAction::SetShowLabels(!cfg.show_labels), false, cfg.pure_macos);
+    m.push("Pure macOS style", on(cfg.pure_macos), DockMenuAction::SetPureMacOs(!cfg.pure_macos), false, false);
+    m.push("Follow active monitor", on(cfg.multi_monitor), DockMenuAction::SetMultiMonitor(!cfg.multi_monitor), false, false);
     m.sep();
     for (name, p) in [("Bottom", DockPosition::Bottom), ("Left", DockPosition::Left), ("Right", DockPosition::Right)] {
         m.push(name, on(cfg.position == p), DockMenuAction::Position(p), false, false);
@@ -190,7 +197,7 @@ pub fn stack_menu(kind: StackKind, folder: Option<String>, unseen: u32) -> DockM
     if let Some(dir) = folder {
         m.push("Open folder", Some('\u{E838}'), DockMenuAction::OpenFolder(dir), false, false);
     }
-    m.push("Open in Hub", Some('\u{E8A7}'), DockMenuAction::OpenHub, false, false);
+    m.push("Open Captures", Some('\u{E8A7}'), DockMenuAction::OpenHub, false, false);
     if unseen > 0 {
         m.sep();
         m.push("Clear unseen", Some(CHECK), DockMenuAction::ClearUnseen(kind), false, false);
@@ -315,7 +322,20 @@ mod tests {
     fn surface_trash_stack_and_more_menus() {
         let mut cfg = DockConfig { position: DockPosition::Left, ..DockConfig::default() };
         let m = surface_menu(&cfg);
-        assert_eq!(m.labels(), ["Always show", "Auto-hide", "Bottom", "Left", "Right", "Dock settings\u{2026}"]);
+        assert_eq!(
+            m.labels(),
+            [
+                "Always show",
+                "Auto-hide",
+                "Show app labels",
+                "Pure macOS style",
+                "Follow active monitor",
+                "Bottom",
+                "Left",
+                "Right",
+                "Dock settings\u{2026}",
+            ]
+        );
         assert!(matches!(m.row("Auto-hide").unwrap().0, MenuEntry::Action { icon: Some(CHECK), .. }));
         assert!(matches!(m.row("Left").unwrap().0, MenuEntry::Action { icon: Some(CHECK), .. }));
         assert!(matches!(m.row("Bottom").unwrap().0, MenuEntry::Action { icon: None, .. }));
@@ -331,8 +351,8 @@ mod tests {
         assert_eq!(c.actions, vec![DockMenuAction::EmptyTrash, DockMenuAction::Cancel]);
         assert_eq!(c.labels()[0], "Empty Recycle Bin (3 items)");
 
-        assert_eq!(stack_menu(StackKind::Downloads, None, 0).labels(), ["Open in Hub"]);
-        assert_eq!(stack_menu(StackKind::Screenshots, Some("C:\\S".into()), 2).labels(), ["Open folder", "Open in Hub", "Clear unseen"]);
+        assert_eq!(stack_menu(StackKind::Downloads, None, 0).labels(), ["Open Captures"]);
+        assert_eq!(stack_menu(StackKind::Screenshots, Some("C:\\S".into()), 2).labels(), ["Open folder", "Open Captures", "Clear unseen"]);
         let item = stack_item_menu(StackKind::Downloads, r"C:\d\a.zip", "explorer.exe");
         assert_eq!(item.labels()[0], "Open");
         assert!(item.labels()[1].starts_with("Show in "));

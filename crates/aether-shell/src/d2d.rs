@@ -15,14 +15,15 @@ use crate::scene::{Align, Cmd, Font, Rect, VU_STOPS};
 
 pub use aether_ui::gfx::apply_dwm_style;
 
-/// Shared `aether-ui` Direct2D/DirectWrite core used by all windows.
+/// Shared `aether-ui` Direct2D/DirectWrite core used by all windows on the UI thread (reuses
+/// `aether_ui::overlay::thread_gfx()` so popovers, bar, dock, launcher and Settings share one factory).
 pub struct Gfx {
-    inner: UiGfx,
+    inner: std::rc::Rc<UiGfx>,
 }
 
 impl Gfx {
     pub fn new() -> Result<Self> {
-        Ok(Self { inner: UiGfx::new()? })
+        Ok(Self { inner: aether_ui::overlay::thread_gfx()? })
     }
 
     pub fn ui(&self) -> &UiGfx {
@@ -30,6 +31,7 @@ impl Gfx {
     }
 
     /// Width of `text` in DIPs with the live (cached) tokens.
+    #[allow(dead_code)]
     pub fn measure(&self, text: &str, font: Font) -> f32 {
         self.measure_with(&crate::app::tokens(), text, font)
     }
@@ -135,10 +137,12 @@ impl Retained {
 
 /// Software `LayeredSurface` adapter for shell popups: dirty-rect commits and zero-copy moves.
 #[derive(Default)]
+#[allow(dead_code)]
 pub struct Layered {
     inner: LayeredSurface,
 }
 
+#[allow(dead_code)]
 impl Layered {
     pub fn release(&mut self) {
         self.inner.reset();

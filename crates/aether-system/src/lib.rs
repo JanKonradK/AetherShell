@@ -33,8 +33,9 @@ pub mod windows_ctl;
 
 pub use aether_types::SystemSnapshot;
 pub use audio::{
-    cycle_keyboard_layout, get_audio, get_keyboard_layout, media_next, media_play_pause,
-    media_prev, set_volume, toggle_mute,
+    cycle_keyboard_layout, cycle_keyboard_layout_for, get_audio, get_keyboard_layout, get_keyboard_layout_for,
+    list_keyboard_layouts, media_next, media_play_pause, media_prev, set_keyboard_layout, set_volume, toggle_mute,
+    KeyboardLayoutInfo,
 };
 pub use census::{Census, ProcLite};
 pub use folder_watch::{CaptureEvent, DropKind, EntryChange, EntryEvent, FolderWatcher, WatchEvent, WatchMode};
@@ -55,7 +56,7 @@ pub use input_spi::{
 pub use metrics::{kill_process, snapshot_processes, MetricsCollector};
 pub use productivity::{NotesStore, PomodoroTimer};
 pub use screenshots::{
-    convert_to_jpg, copy_image_to_clipboard, copy_path_to_clipboard, load_folder_thumbs,
+    convert_to_jpg, copy_image_to_clipboard, copy_path_to_clipboard, launch_game, load_folder_thumbs,
     open_file, resolve_screenshots_dir, reveal_in_file_pilot, ScreenshotStore, ThumbSize,
 };
 pub use windows_ctl::{

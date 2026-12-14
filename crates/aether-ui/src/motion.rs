@@ -565,11 +565,15 @@ impl Default for SurfaceReveal {
 
 impl SurfaceReveal {
     pub fn show(&mut self) {
+        self.pos.retune(preset::WINDOW);
         self.pos.go(1.0, self.animate);
         self.fade.go(1.0, self.animate);
     }
 
     pub fn hide(&mut self) {
+        // Critically damped on exit so position and opacity settle together without leaving an
+        // invisible `WS_VISIBLE` tail or ghost shadow frame.
+        self.pos.retune(preset_v5::FADE);
         self.pos.go(0.0, self.animate);
         self.fade.go(0.0, self.animate);
     }

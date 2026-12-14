@@ -42,7 +42,7 @@ use super::layout::{self, DockGeom, Screen, LABEL_H, LABEL_PAD_X, LIFT};
 use super::menu::{self, DockMenu, DockMenuAction};
 use super::render::{self, LabelView, TileArt, TileView, GLYPH_APPS, GLYPH_MORE, GLYPH_TRASH};
 use super::stacks::{self, PopKind, Popover};
-use super::state::{build_groups, build_tiles, nth_app, CycleRing, DockGroup, DockStack, Launching, StackKind, Tile, TileKey};
+use super::state::{build_groups, build_groups_ordered, build_tiles, nth_app, CycleRing, DockGroup, DockStack, Launching, StackKind, Tile, TileKey};
 use super::drag::DragState;
 use crate::app;
 use crate::appbar::{self, Monitor};
@@ -66,9 +66,12 @@ const TIMER_LABEL: usize = 0xD0C3;
 const TIMER_ICON: usize = 0xD0C4;
 /// Polls the OLE drop session while a foreign drag may be over the Dock.
 const TIMER_DRAGWATCH: usize = 0xD0C5;
+/// Hover delay before opening a running app's Window Preview Card (`!pure_macos`).
+const TIMER_PREVIEW: usize = 0xD0C6;
 
 const REFRESH_MS: u32 = 60;
 const DRAGWATCH_MS: u32 = 100;
+const PREVIEW_DELAY_MS: u32 = 320;
 /// The label pill appears after this hover delay; within `LABEL_WARM` of the last one it
 /// follows the pointer at once.
 const LABEL_DELAY_MS: u32 = 250;
@@ -91,6 +94,9 @@ const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const EVENT_OBJECT_DESTROY: u32 = 0x8001;
 const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const ABN_POSCHANGED: u32 = 1;
@@ -99,6 +105,7 @@ const ABN_FULLSCREENAPP: u32 = 2;
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(false);
 static WINDOWS_PENDING: AtomicBool = AtomicBool::new(false);
+static WINDOWS_DIRTY: AtomicBool = AtomicBool::new(false);
 static EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 static FRAMES_ON: AtomicBool = AtomicBool::new(false);
 static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -183,6 +190,8 @@ pub(super) struct DockState {
     appbar: bool,
     /// Shared snapshot: paint clones the `Arc`, never the groups.
     pub groups: Arc<Vec<DockGroup>>,
+    /// Stable first-seen horizontal order of unpinned running apps (`app_id`s).
+    pub open_order: Vec<String>,
     pub geom: Option<Arc<DockGeom>>,
     /// Presented canvas origin (screen px, including the reveal offset).
     pub origin: (i32, i32),
@@ -190,6 +199,8 @@ pub(super) struct DockState {
     pos: Option<DockPosition>,
     pub hits: Vec<(Rect, TileKey)>,
     pub hover: Option<TileKey>,
+    /// Running app tile waiting for the hover preview delay.
+    preview_pending: Option<TileKey>,
     pub pressed: Option<(TileKey, POINT)>,
     pub tracking: bool,
     pub motion: Motion<(TileKey, u8)>,
@@ -233,12 +244,14 @@ impl Default for DockState {
             reserved: None,
             appbar: false,
             groups: Arc::default(),
+            open_order: Vec::new(),
             geom: None,
             origin: (0, 0),
             cap: 0,
             pos: None,
             hits: Vec::new(),
             hover: None,
+            preview_pending: None,
             pressed: None,
             tracking: false,
             motion: Motion::new(),
@@ -273,6 +286,18 @@ impl Default for DockState {
 impl DockState {
     pub fn group(&self, key: TileKey) -> Option<&DockGroup> {
         self.groups.iter().find(|g| g.key() == key)
+    }
+
+    /// Updates `open_order` to preserve first-seen positions of active unpinned apps while pruning
+    /// exited ones and appending newly launched apps at the right end.
+    fn sync_open_order(&mut self, groups: &[DockGroup]) {
+        let live: Vec<&str> = groups.iter().filter(|g| !g.pinned && g.is_running()).map(|g| g.app_id.as_str()).collect();
+        self.open_order.retain(|id| live.iter().any(|l| *l == id.as_str()));
+        for id in live {
+            if !self.open_order.iter().any(|cur| cur == id) {
+                self.open_order.push(id.to_string());
+            }
+        }
     }
 }
 
@@ -369,13 +394,28 @@ pub fn toggle() {
     }
 }
 
-fn pick_monitor(locked: bool) -> Monitor {
-    if locked {
+fn pick_monitor(locked: bool, multi_monitor: bool) -> Monitor {
+    if locked && !multi_monitor {
         if let Some(m) = appbar::enumerate().into_iter().find(|m| m.primary) {
             return m;
         }
     }
-    appbar::under_cursor().unwrap_or_default()
+    appbar::under_cursor()
+        .or_else(|| appbar::enumerate().into_iter().find(|m| m.primary))
+        .unwrap_or_default()
+}
+
+fn monitor_for_window(hwnd: HWND) -> Option<Monitor> {
+    let mut rc = RECT::default();
+    // SAFETY: stateless window rect query.
+    if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+        return None;
+    }
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    appbar::enumerate()
+        .into_iter()
+        .find(|m| cx >= m.rect.left && cx < m.rect.right && cy >= m.rect.top && cy < m.rect.bottom)
 }
 
 pub fn show() {
@@ -391,7 +431,7 @@ pub fn show() {
     let locked = !cfg.dock.auto_hide;
     let animate = animate();
     let cached = window_cache().lock().clone();
-    let mon = pick_monitor(locked);
+    let mon = pick_monitor(locked, cfg.dock.multi_monitor);
     DOCK_VISIBLE.store(true, Ordering::Release);
     with_dock(|s| {
         let was_visible = s.visible;
@@ -409,9 +449,11 @@ pub fn show() {
         s.label.pill.set_animate(animate);
         s.policy.locked = locked;
         s.fs_hidden = false;
-        // Always merge the live windows: pinned and unpinned running apps both show, even when
-        // the groups were built earlier (Win+1..9 while hidden, or a pins-only first show).
-        let mut groups = merged_groups(&cfg.dock.pin_apps, cached.map(mru_sorted), &s.groups);
+        // Always merge the live windows: pinned and unpinned running apps both show, keeping
+        // unpinned apps in stable first-seen horizontal order.
+        let running = cached.map(mru_sorted).unwrap_or_else(|| s.groups.iter().flat_map(|g| g.windows.clone()).collect());
+        let mut groups = build_groups_ordered(&cfg.dock.pin_apps, running, &s.open_order);
+        s.sync_open_order(&groups);
         apply_names(&mut groups);
         s.groups = Arc::new(groups);
         sync_auras(&mut s.auras, &s.groups, animate);
@@ -438,6 +480,30 @@ pub fn show() {
     request_windows();
 }
 
+/// Destroys Dock windows (running `WM_DESTROY` / `ole_drop::revoke`) and drops all Dock Direct2D
+/// surfaces and context menus before `OleUninitialize()`.
+pub fn teardown() {
+    stacks::destroy_window();
+    let hwnd = dock_hwnd();
+    if !hwnd.is_invalid() {
+        // SAFETY: own layered Dock window on the UI thread; triggers `WM_DESTROY` synchronously.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    DOCK_MENU.with(|m| {
+        if let Ok(mut g) = m.try_borrow_mut() {
+            g.dismiss();
+            *g = ContextMenuHost::default();
+        }
+    });
+    DOCK.with(|d| {
+        if let Ok(mut g) = d.try_borrow_mut() {
+            *g = DockState::default();
+        }
+    });
+}
+
 pub fn hide() {
     let hwnd = dock_hwnd();
     dismiss_menu();
@@ -450,6 +516,7 @@ pub fn hide() {
         let was = s.visible;
         s.visible = false;
         s.hover = None;
+        s.preview_pending = None;
         s.pressed = None;
         s.drag = None;
         s.tracking = false;
@@ -466,7 +533,7 @@ pub fn hide() {
     if hwnd.is_invalid() {
         return;
     }
-    for t in [TIMER_AUTOHIDE, TIMER_LABEL, TIMER_DRAGWATCH] {
+    for t in [TIMER_AUTOHIDE, TIMER_LABEL, TIMER_DRAGWATCH, TIMER_PREVIEW] {
         app::stop_timer(hwnd, t);
     }
     if !app::config().dock.enabled {
@@ -519,7 +586,8 @@ pub fn refresh_config() {
             Some(v) => v.clone(),
             None => s.groups.iter().flat_map(|g| g.windows.clone()).collect(),
         };
-        let mut groups = build_groups(&cfg.dock.pin_apps, mru_sorted(running));
+        let mut groups = build_groups_ordered(&cfg.dock.pin_apps, mru_sorted(running), &s.open_order);
+        s.sync_open_order(&groups);
         apply_names(&mut groups);
         s.groups = Arc::new(groups);
         s.paint_cache.full = true;
@@ -581,7 +649,8 @@ fn reserve() {
     }
     let Some((mon, registered)) = with_dock(|s| (s.monitor.clone(), s.appbar)) else { return };
     let icon = layout::snap_icon(cfg.dock.icon_size as f32);
-    let thick = layout::reserve_thickness(icon, mon.dpi);
+    let inline_labels = cfg.dock.show_labels && !cfg.dock.pure_macos && !layout::is_vertical(cfg.dock.position);
+    let thick = layout::reserve_thickness_with_labels(icon, mon.dpi, inline_labels);
     let mut d = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() };
     d.uCallbackMessage = WM_DOCK_APPBAR;
     let edge_rect = |rc: RECT| match cfg.dock.position {
@@ -671,6 +740,8 @@ fn sync_hooks(on: bool) {
                 (EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND),
                 (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
                 (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+                (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             ];
             for (a, b) in ranges {
                 // SAFETY: out-of-context hooks delivered on this (UI) thread; removed below.
@@ -707,14 +778,22 @@ unsafe extern "system" fn win_event_proc(_hook: HWINEVENTHOOK, event: u32, hwnd:
         }
         EVENT_SYSTEM_CAPTUREEND => {}
         _ => {
-            if id_object != 0 || id_child != 0 || hwnd.is_invalid() || GetParent(hwnd).ok().is_some_and(|p| !p.is_invalid()) {
+            if id_object != 0 || id_child != 0 || hwnd.is_invalid() {
+                return;
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if style & WS_CHILD.0 != 0 {
                 return;
             }
             // Tooltips, menus and owned popups come and go constantly and are never Dock apps.
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
             let app_window = ex & WS_EX_APPWINDOW.0 != 0;
-            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-            if event != EVENT_OBJECT_DESTROY && !app_window && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned) {
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            let visible_owner = !owner.is_invalid() && IsWindowVisible(owner).as_bool();
+            if event != EVENT_OBJECT_DESTROY && !app_window && (ex & WS_EX_TOOLWINDOW.0 != 0 || visible_owner) {
+                return;
+            }
+            if event == EVENT_OBJECT_NAMECHANGE && !IsWindowVisible(hwnd).as_bool() {
                 return;
             }
             if !EVENT_PENDING.swap(true, Ordering::AcqRel) && PostMessageW(Some(target), WM_APP_DOCK_EVENT, WPARAM(EV_WINDOWS), LPARAM(0)).is_err() {
@@ -738,14 +817,17 @@ fn aumid_fn() -> Option<GetAumidFn> {
 
 pub(crate) fn query_exe(pid: u32) -> Option<String> {
     // SAFETY: transient handle closed before returning.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 260];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(h);
-        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
-    }
+    let direct = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().and_then(|h| {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+            let _ = CloseHandle(h);
+            ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        })
+    };
+    // Handle-free fallback (NtQuerySystemInformation(88) + QueryDosDeviceW) for anti-cheat / PPL / elevated apps.
+    direct.or_else(|| aether_system::app_identity::image_path_no_handle(pid))
 }
 
 fn query_aumid(pid: u32) -> Option<String> {
@@ -777,45 +859,114 @@ pub fn is_excluded_class(class: &str) -> bool {
 }
 
 /// Worker-side enumeration: Alt-Tab windows (`windows_ctl` resolves the hosted app pid of
-/// ApplicationFrameHost frames) with their exe and AUMID. Z-order, topmost first.
+/// ApplicationFrameHost frames) with their exe and AUMID (per-window `SHGetPropertyStoreForWindow`
+/// first so PWAs / Chrome profiles stay distinct, then per-process AUMID). Z-order, topmost first.
 fn enumerate_windows() -> Vec<DockAppItem> {
     windows_ctl::top_level_windows()
         .into_iter()
-        .filter(|w| {
+        .filter_map(|w| {
             let h = HWND(w.hwnd as *mut _);
-            !is_excluded_class(&class_of(h)) && w.title.trim() != "Program Manager"
-        })
-        .map(|w| DockAppItem {
-            hwnd: w.hwnd,
-            pid: w.pid,
-            exe_path: query_exe(w.pid).unwrap_or_default(),
-            aumid: query_aumid(w.pid),
-            title: w.title,
-            is_active: false,
-            is_minimized: w.minimized,
-            is_cloaked: false,
-            app_id: String::new(),
-            display_name: String::new(),
+            let cls = class_of(h);
+            if is_excluded_class(&cls) || w.title.trim() == "Program Manager" {
+                return None;
+            }
+            let exe_path = query_exe(w.pid).unwrap_or_default();
+            let aumid = aether_system::app_identity::window_aumid(h)
+                .map(|s| s.to_string())
+                .or_else(|| query_aumid(w.pid));
+            // Standalone AetherShell role windows (separate processes) get distinct Dock tiles.
+            let (app_id, display_name) = match cls.as_str() {
+                "AetherExplorer" => ("aether:files".to_string(), "Aether Files".to_string()),
+                "AetherPhotos" => ("aether:photos".to_string(), "Aether Photos".to_string()),
+                "AetherVideo" => ("aether:video".to_string(), "Aether Video".to_string()),
+                _ => (String::new(), String::new()),
+            };
+            Some(DockAppItem {
+                hwnd: w.hwnd,
+                pid: w.pid,
+                exe_path,
+                aumid,
+                title: w.title,
+                is_active: false,
+                is_minimized: w.minimized,
+                is_cloaked: false,
+                app_id,
+                display_name,
+            })
         })
         .collect()
 }
 
-/// Queues one enumeration on the worker (coalesced).
-fn request_windows() {
-    let hwnd = DOCK_HWND.load(Ordering::Acquire);
-    if hwnd == 0 || WINDOWS_PENDING.swap(true, Ordering::AcqRel) {
+/// Triggers a debounced Dock window re-enumeration (used by SHELLHOOK and preview close/minimize).
+pub fn notify_windows_changed() {
+    let dock = DOCK_HWND.load(Ordering::Acquire);
+    if dock == 0 {
         return;
     }
-    app::shared().run_quiet(move || {
-        let items = enumerate_windows();
-        *window_cache().lock() = Some(items);
-        WINDOWS_PENDING.store(false, Ordering::Release);
-        // SAFETY: posting to the Dock window (a stale handle just fails).
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_DOCK_WINDOWS, WPARAM(0), LPARAM(0));
+    if !EVENT_PENDING.swap(true, Ordering::AcqRel) {
+        // SAFETY: posting to own Dock window.
+        if unsafe { PostMessageW(Some(HWND(dock as *mut _)), WM_APP_DOCK_EVENT, WPARAM(EV_WINDOWS), LPARAM(0)) }.is_err() {
+            EVENT_PENDING.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Forwards a SHELLHOOK activation event to the Dock.
+pub fn notify_foreground(raw: isize) {
+    let dock = DOCK_HWND.load(Ordering::Acquire);
+    if dock == 0 || raw == 0 {
+        return;
+    }
+    // SAFETY: posting to own Dock window.
+    unsafe {
+        let _ = PostMessageW(Some(HWND(dock as *mut _)), WM_APP_DOCK_EVENT, WPARAM(EV_FOREGROUND), LPARAM(raw));
+    }
+}
+
+/// Called on `WM_APP_ENGINE`: invalidates cached stem/monogram names so Dock tiles pick up clean
+/// Start Menu / app-index display names once indexing completes.
+pub fn on_engine_ready() {
+    dock_icons::clear_resolved_names();
+    with_dock(|s| {
+        s.paint_cache.full = true;
+    });
+    if is_visible() {
+        request_windows();
+    }
+}
+
+/// Queues one enumeration on the worker (coalesced with a dirty rerun latch so no event is lost).
+fn request_windows() {
+    let hwnd = DOCK_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    if WINDOWS_PENDING.swap(true, Ordering::AcqRel) {
+        WINDOWS_DIRTY.store(true, Ordering::Release);
+        return;
+    }
+    let queued = app::shared().run_quiet(move || {
+        loop {
+            WINDOWS_DIRTY.store(false, Ordering::Release);
+            let items = enumerate_windows();
+            *window_cache().lock() = Some(items);
+            // SAFETY: posting to the Dock window (a stale handle just fails).
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_DOCK_WINDOWS, WPARAM(0), LPARAM(0));
+            }
+            if !WINDOWS_DIRTY.swap(false, Ordering::AcqRel) {
+                WINDOWS_PENDING.store(false, Ordering::Release);
+                // Re-check once after releasing PENDING in case a dirty signal raced right before store.
+                if !WINDOWS_DIRTY.swap(false, Ordering::AcqRel) || WINDOWS_PENDING.swap(true, Ordering::AcqRel) {
+                    break;
+                }
+            }
         }
         Ok(())
     });
+    if !queued {
+        WINDOWS_PENDING.store(false, Ordering::Release);
+    }
 }
 
 /// Sorts `windows` most-recently-used first with the Dock's MRU (shared with the Win+W picker);
@@ -873,7 +1024,8 @@ fn on_windows_ready() {
     let now = Instant::now();
     let changed = with_dock(|s| {
         let groups = {
-            let mut g = build_groups(&cfg.dock.pin_apps, items);
+            let mut g = build_groups_ordered(&cfg.dock.pin_apps, items, &s.open_order);
+            s.sync_open_order(&g);
             apply_names(&mut g);
             g
         };
@@ -893,8 +1045,8 @@ fn on_windows_ready() {
     if changed {
         relayout();
         paint();
-        if stacks::open_kind().is_some_and(|k| matches!(k, PopKind::Windows(_))) {
-            stacks::close(true);
+        if let Some(PopKind::Windows(k)) = stacks::open_kind() {
+            stacks::refresh_windows(k);
         }
     } else if moving {
         paint();
@@ -921,6 +1073,7 @@ pub(super) const AURA_REST: f32 = 0.35;
 
 /// Pinned apps plus every live window: `cached` (fresh enumeration) when present, else the
 /// windows the current groups already know. Pure.
+#[cfg(test)]
 pub(super) fn merged_groups(pins: &[String], cached: Option<Vec<DockAppItem>>, current: &[DockGroup]) -> Vec<DockGroup> {
     let running = cached.unwrap_or_else(|| current.iter().flat_map(|g| g.windows.clone()).collect());
     build_groups(pins, running)
@@ -986,9 +1139,16 @@ fn on_foreground(fg: HWND) {
     if fg.is_invalid() {
         return;
     }
-    // SAFETY: stateless query.
-    let root = unsafe { GetAncestor(fg, GA_ROOT) };
-    let root = if root.is_invalid() { fg } else { root };
+    // SAFETY: stateless query. Prefer GA_ROOTOWNER so modal dialogs keep their parent app active.
+    let root = unsafe {
+        let ro = GetAncestor(fg, GA_ROOTOWNER);
+        if !ro.is_invalid() {
+            ro
+        } else {
+            let r = GetAncestor(fg, GA_ROOT);
+            if r.is_invalid() { fg } else { r }
+        }
+    };
     let raw = root.0 as isize;
     let own = app::fg_class(fg, dock_hwnd());
     if own.class == autohide::FgClass::Foreign {
@@ -1025,6 +1185,32 @@ fn on_foreground(fg: HWND) {
         (changed || ind || aura, known)
     });
     let (changed, known) = changed.unwrap_or((false, true));
+    // Multi-monitor follow: when `dock.multi_monitor` is enabled and the user switches to a foreign
+    // app on another monitor, smoothly re-home the visible Dock onto that monitor.
+    let cfg = app::config();
+    if cfg.dock.multi_monitor && is_visible() && own.class == autohide::FgClass::Foreign {
+        if let Some(target_mon) = monitor_for_window(root) {
+            let switch = with_dock(|s| {
+                if s.monitor.name != target_mon.name && !s.menu_open && !stacks::popover_open() && s.drag.is_none() {
+                    s.monitor = target_mon;
+                    s.cap = 0;
+                    s.paint_cache.full = true;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if switch {
+                if !cfg.dock.auto_hide {
+                    unreserve();
+                    reserve();
+                }
+                relayout();
+                paint();
+            }
+        }
+    }
     if changed && is_visible() {
         paint();
         request_frames();
@@ -1097,8 +1283,9 @@ pub(super) fn relayout() {
     let zones = with_dock(|s| {
         let tiles: Vec<Tile> = build_tiles(&s.groups, &cfg.dock, shots || s.stacks[StackKind::Screenshots.index()].latest.is_some());
         let pos = cfg.dock.position;
+        let inline_labels = cfg.dock.show_labels && !cfg.dock.pure_macos && !layout::is_vertical(pos);
         let screen = Screen { work: effective_work(&s.monitor, s.reserved, pos), dpi: s.monitor.dpi.max(96), seam: has_seam(&s.monitor, pos) };
-        let g = layout::compute(&tiles, screen, pos, cfg.dock.icon_size as f32, s.cap);
+        let g = layout::compute_with_labels(&tiles, screen, pos, cfg.dock.icon_size as f32, s.cap, inline_labels);
         s.cap = g.cap;
         s.pos = Some(pos);
         if s.geom.as_ref().is_none_or(|o| o.phys != g.phys || o.dpi != g.dpi || o.pos != g.pos) {
@@ -1362,27 +1549,39 @@ pub(super) fn paint() {
                     main = d.main;
                     magnify = 1.0;
                 }
-                let (art, plate) = match k {
+                let (art, plate, window_count, inline_label) = match k {
                     TileKey::App(_) => {
                         let grp = t.group.and_then(|gi| groups.get(gi)).filter(|x| x.key() == k).or_else(|| groups.iter().find(|x| x.key() == k));
                         match grp {
                             Some(grp) => {
                                 let (art, plate, w) = app_art(s, grp, px, &pal, now);
                                 waiting |= w;
-                                (art, plate)
+                                let wc = grp.windows.len().min(255) as u8;
+                                let lbl = g.show_labels.then(|| {
+                                    let name = grp.display_name.trim();
+                                    let short = if name.chars().count() <= 10 {
+                                        name.to_string()
+                                    } else {
+                                        let mut out: String = name.chars().take(9).collect();
+                                        out.push('\u{2026}');
+                                        out
+                                    };
+                                    Arc::<str>::from(short)
+                                });
+                                (art, plate, wc, lbl)
                             }
-                            None => (TileArt::Placeholder, false),
+                            None => (TileArt::Placeholder, false, 0, None),
                         }
                     }
-                    TileKey::Apps => (TileArt::Glyph { glyph: GLYPH_APPS, ink: pal.text }, false),
-                    TileKey::More => (TileArt::Glyph { glyph: GLYPH_MORE, ink: pal.text }, false),
-                    TileKey::Trash => (TileArt::Glyph { glyph: GLYPH_TRASH, ink: if s.trash_items > 0 { pal.text } else { pal.muted } }, false),
+                    TileKey::Apps => (TileArt::Glyph { glyph: GLYPH_APPS, ink: pal.text }, false, 0, g.show_labels.then(|| Arc::from("Apps"))),
+                    TileKey::More => (TileArt::Glyph { glyph: GLYPH_MORE, ink: pal.text }, false, 0, g.show_labels.then(|| Arc::from("More"))),
+                    TileKey::Trash => (TileArt::Glyph { glyph: GLYPH_TRASH, ink: if s.trash_items > 0 { pal.text } else { pal.muted } }, false, 0, g.show_labels.then(|| Arc::from("Trash"))),
                     TileKey::Stack(StackKind::Screenshots) => {
                         let thumb = match &s.stack_art.shot {
                             Some((p, ident)) => cached_icon(&mut s.icons, ident, px, || dock_icons::thumb_job(p.clone())),
                             None => None,
                         };
-                        (TileArt::Pile(thumb), false)
+                        (TileArt::Pile(thumb), false, 0, g.show_labels.then(|| Arc::from("Shots")))
                     }
                     TileKey::Stack(StackKind::Downloads) => {
                         let mut files: Vec<CachedIcon> = Vec::with_capacity(s.stack_art.files.len());
@@ -1391,7 +1590,7 @@ pub(super) fn paint() {
                                 files.push(ic);
                             }
                         }
-                        (TileArt::Files(files), false)
+                        (TileArt::Files(files), false, 0, g.show_labels.then(|| Arc::from("Files")))
                     }
                 };
                 let indicator = indicator_target(s, k).map(|(_, c)| (s.motion.get((k, CH_IND)), c)).filter(|(w, _)| *w > 0.5);
@@ -1410,6 +1609,8 @@ pub(super) fn paint() {
                     art,
                     plate,
                     indicator,
+                    window_count,
+                    inline_label,
                     badge,
                     selected: kb_sel == Some(k),
                     aura: s.auras.get(&k).map(AuraBloom::frame).unwrap_or_default(),
@@ -1534,13 +1735,24 @@ pub(super) fn paint() {
 
 // ---- Hover / label ---------------------------------------------------------------------------
 
-/// Pointer hover moved to `key`: lift springs and the label pill.
+/// Pointer hover moved to `key`: lift springs, hover Window Preview Cards (`!pure_macos`),
+/// and the gliding label pill.
 pub(super) fn set_hover(key: Option<TileKey>) {
     let hwnd = dock_hwnd();
+    let cfg = app::config();
     let now = Instant::now();
-    let warm_or_cold = with_dock(|s| {
+    let allow_preview = !cfg.dock.pure_macos;
+
+    enum PreviewPlan {
+        None,
+        Immediate(TileKey),
+        Delay,
+        ScheduleClose,
+    }
+
+    let (warm_or_cold, preview_plan) = with_dock(|s| {
         if s.hover == key {
-            return None;
+            return (None, PreviewPlan::None);
         }
         if let Some(old) = s.hover {
             s.motion.to((old, CH_HOVER), 0.0, preset::HOVER);
@@ -1549,8 +1761,39 @@ pub(super) fn set_hover(key: Option<TileKey>) {
         if let Some(k) = key {
             s.motion.to((k, CH_HOVER), 1.0, preset::HOVER);
         }
-        let blocked = s.pop.open.is_some() || s.menu_open || (s.drag.is_some() && !s.drag.as_ref().is_some_and(|d| d.removing));
-        match key.filter(|_| !blocked) {
+        let drag_or_menu = s.menu_open || (s.drag.is_some() && !s.drag.as_ref().is_some_and(|d| d.removing));
+        let stack_open = matches!(s.pop.open, Some(PopKind::Stack(_)));
+        let win_pop_open = matches!(s.pop.open, Some(PopKind::Windows(_)));
+        let is_running_app = key.is_some_and(|k| k.is_app() && s.group(k).is_some_and(|g| g.is_running()));
+
+        let preview = if allow_preview && !drag_or_menu && !stack_open {
+            match key {
+                Some(k) if is_running_app => {
+                    if win_pop_open {
+                        s.preview_pending = None;
+                        PreviewPlan::Immediate(k)
+                    } else {
+                        s.preview_pending = Some(k);
+                        PreviewPlan::Delay
+                    }
+                }
+                _ => {
+                    s.preview_pending = None;
+                    if win_pop_open && s.pop.hover_opened {
+                        PreviewPlan::ScheduleClose
+                    } else {
+                        PreviewPlan::None
+                    }
+                }
+            }
+        } else {
+            s.preview_pending = None;
+            PreviewPlan::None
+        };
+
+        // Suppress floating label pill when a popover is open (especially Window Preview Cards).
+        let label_blocked = s.pop.open.is_some() || drag_or_menu || matches!(preview, PreviewPlan::Immediate(_));
+        let label = match key.filter(|_| !label_blocked) {
             Some(k) => {
                 let warm = s.label.fade.value() > 0.05 || s.label.last_shown.is_some_and(|t| now.saturating_duration_since(t) < LABEL_WARM);
                 if warm {
@@ -1570,9 +1813,33 @@ pub(super) fn set_hover(key: Option<TileKey>) {
                 fade_label(s, 0.0);
                 Some(None)
             }
-        }
+        };
+        (label, preview)
     })
-    .flatten();
+    .unwrap_or((None, PreviewPlan::None));
+
+    match preview_plan {
+        PreviewPlan::Immediate(k) => {
+            app::stop_timer(hwnd, TIMER_PREVIEW);
+            hide_label();
+            stacks::open_windows_hover(k);
+        }
+        PreviewPlan::Delay => {
+            stacks::cancel_hover_close();
+            // SAFETY: one-shot hover preview timer on own window.
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_PREVIEW, PREVIEW_DELAY_MS, None);
+            }
+        }
+        PreviewPlan::ScheduleClose => {
+            app::stop_timer(hwnd, TIMER_PREVIEW);
+            stacks::schedule_hover_close();
+        }
+        PreviewPlan::None => {
+            app::stop_timer(hwnd, TIMER_PREVIEW);
+        }
+    }
+
     match warm_or_cold {
         Some(Some((k, true))) => show_label(k, false),
         Some(Some((_, false))) => {
@@ -1871,6 +2138,19 @@ fn run_action(action: DockMenuAction) {
             app::sync_hot_corners();
             refresh_config();
         }
+        DockMenuAction::SetShowLabels(on) => {
+            app::edit_config(|c| c.dock.show_labels = on);
+            refresh_config();
+        }
+        DockMenuAction::SetPureMacOs(on) => {
+            app::edit_config(|c| c.dock.pure_macos = on);
+            stacks::close(true);
+            refresh_config();
+        }
+        DockMenuAction::SetMultiMonitor(on) => {
+            app::edit_config(|c| c.dock.multi_monitor = on);
+            refresh_config();
+        }
         DockMenuAction::Position(p) => {
             app::edit_config(|c| c.dock.position = p);
             app::sync_hot_corners();
@@ -1884,7 +2164,7 @@ fn run_action(action: DockMenuAction) {
         }
         DockMenuAction::OpenFolder(dir) => app::open_folder_or_files(std::path::Path::new(&dir)),
         DockMenuAction::OpenPath(path) => open_item(path),
-        DockMenuAction::OpenHub => crate::hub_window::show(HubTab::Captures),
+        DockMenuAction::OpenHub => crate::app::open_hub_tab(HubTab::Captures),
         DockMenuAction::ClearUnseen(kind) => {
             with_dock(|s| s.stacks[kind.index()].unseen = 0);
             repaint();
@@ -1903,22 +2183,30 @@ fn run_action(action: DockMenuAction) {
 
 pub(crate) fn activate_window(raw: isize) {
     let target = HWND(raw as *mut _);
-    // SAFETY: activating an existing user window.
+    // SAFETY: activating an existing user window asynchronously so a hung window never blocks UI.
     unsafe {
         if IsWindow(Some(target)).as_bool() {
             if IsIconic(target).as_bool() {
-                let _ = ShowWindow(target, SW_RESTORE);
+                let _ = ShowWindowAsync(target, SW_RESTORE);
             }
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
             let _ = SetForegroundWindow(target);
         }
     }
     MRU.with(|m| m.borrow_mut().touch(raw));
 }
 
-fn minimize_window(raw: isize) {
+pub(super) fn minimize_window(raw: isize) {
     // SAFETY: asynchronous show-state change of a user window.
     unsafe {
         let _ = ShowWindowAsync(HWND(raw as *mut _), SW_MINIMIZE);
+    }
+}
+
+pub(super) fn close_window(raw: isize) {
+    // SAFETY: posting WM_CLOSE to a user window.
+    unsafe {
+        let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -1976,6 +2264,7 @@ fn launch(key: TileKey, target: String, ident: String) {
     })
     .unwrap_or(false);
     if ok {
+        app::shared().record_app_use(target.clone(), 2);
         shell_open(target, None);
         request_frames();
         repaint();
@@ -2061,16 +2350,22 @@ pub fn activate_index(index: u8) {
     .flatten();
     let Some(key) = key else { return };
     let Some(g) = with_dock(|s| s.group(key).cloned()).flatten() else { return };
-    with_dock(|s| s.cycle.reset());
     match (g.windows.len(), g.is_active()) {
         (0, _) => {
+            with_dock(|s| s.cycle.reset());
             if let Some(t) = g.launch_target() {
                 launch(key, t, g.identity());
             }
         }
-        (1, true) if !g.windows[0].is_minimized => minimize_window(g.windows[0].hwnd),
+        (1, true) if !g.windows[0].is_minimized => {
+            with_dock(|s| s.cycle.reset());
+            minimize_window(g.windows[0].hwnd);
+        }
         (n, true) if n > 1 => cycle(key, true),
-        _ => activate_window(g.windows[0].hwnd),
+        _ => {
+            with_dock(|s| s.cycle.reset());
+            activate_window(g.windows[0].hwnd);
+        }
     }
 }
 
@@ -2284,6 +2579,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return r;
     }
     match msg {
+        WM_NCHITTEST => {
+            let sx = (lp.0 & 0xFFFF) as u16 as i16 as i32;
+            let sy = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let hit_body = with_dock(|s| {
+                if s.drag.is_some() || s.pressed.is_some() || input::kb_active() {
+                    return true;
+                }
+                let Some(g) = s.geom.as_ref() else { return false };
+                let scale = g.scale().max(0.5);
+                let pt = ((sx - s.origin.0) as f32 / scale, (sy - s.origin.1) as f32 / scale);
+                let in_body = g.body.inset(-2.0, -2.0).contains(pt);
+                let in_label = s.label.fade.value() > 0.05 && s.label.pill.rect().is_some_and(|r| r.contains(pt));
+                in_body || in_label
+            })
+            .unwrap_or(false);
+            LRESULT(if hit_body { HTCLIENT as isize } else { HTTRANSPARENT as isize })
+        }
         WM_MOUSEACTIVATE => {
             if input::kb_active() {
                 LRESULT(MA_ACTIVATE as isize)
@@ -2330,7 +2642,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         paint();
                     }
                 }
-                ABN_FULLSCREENAPP => set_fullscreen_hidden(lp.0 != 0),
+                ABN_FULLSCREENAPP => {
+                    // Scope fullscreen hiding strictly to the monitor hosting this Dock so a
+                    // fullscreen app on Monitor 1 never conceals a Dock on Monitor 2.
+                    check_fullscreen(GetForegroundWindow());
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -2362,6 +2678,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let k = with_dock(|s| s.label.pending.filter(|k| s.hover == Some(*k))).flatten();
                     if let Some(k) = k {
                         show_label(k, true);
+                    }
+                }
+                TIMER_PREVIEW => {
+                    app::stop_timer(hwnd, TIMER_PREVIEW);
+                    let k = with_dock(|s| s.preview_pending.take().filter(|k| s.hover == Some(*k))).flatten();
+                    if let Some(k) = k {
+                        if !app::config().dock.pure_macos && !stacks::popover_open() {
+                            hide_label();
+                            stacks::open_windows_hover(k);
+                        }
                     }
                 }
                 TIMER_ICON => {

@@ -147,6 +147,8 @@ impl ComApartment {
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
+        // Release any thread-local Direct2D / DirectWrite factory before leaving COM.
+        crate::overlay::clear_thread_gfx();
         if self.owns_init() {
             // SAFETY: balances the successful (S_OK / S_FALSE) CoInitializeEx on this same thread.
             unsafe { CoUninitialize() };

@@ -2,10 +2,10 @@
 
 use crate::accounts::{accounts_file_path, load_accounts};
 use crate::aggregate::build_snapshot;
-use crate::http::{self, HttpGet};
+use crate::http::{self, HttpGet, HttpPost};
 use crate::sources::{self, expand_path};
 use crate::t3::{self, Registry, T3Reader};
-use crate::timefmt::to_iso;
+use crate::timefmt::{parse_iso, to_iso};
 use aether_types::{
     AiAccountConfig, AiAccountUsage, AiProviderKind, AiSourceKind, AiUsageSnapshot, Config,
 };
@@ -14,7 +14,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const REMOTE_COOLDOWN: Duration = Duration::from_secs(300);
+const REMOTE_COOLDOWN: Duration = Duration::from_secs(90);
+const RESET_RECHECK_COOLDOWN: Duration = Duration::from_secs(60);
+const FAILURE_BACKOFF_SECS: [u64; 4] = [30, 60, 180, 300];
 
 /// In-memory identity of a configured account. May contain a private URL, so it is never
 /// exposed through snapshots.
@@ -22,7 +24,24 @@ type AccountKey = (u8, String);
 
 struct RemoteEntry {
     attempted: Instant,
+    consecutive_failures: u32,
     usage: AiAccountUsage,
+}
+
+impl RemoteEntry {
+    fn cooldown(&self, now: DateTime<Utc>) -> Duration {
+        if self.consecutive_failures > 0 {
+            let idx = (self.consecutive_failures as usize - 1).min(FAILURE_BACKOFF_SECS.len() - 1);
+            return Duration::from_secs(FAILURE_BACKOFF_SECS[idx]);
+        }
+        let now_ts = now.timestamp();
+        let any_expired = self.usage.windows.iter().any(|w| w.is_expired(now_ts));
+        if any_expired {
+            RESET_RECHECK_COOLDOWN
+        } else {
+            REMOTE_COOLDOWN
+        }
+    }
 }
 
 /// Collects AI quota usage across all known accounts.
@@ -32,6 +51,7 @@ pub struct AiUsageCollector {
     remote: HashMap<AccountKey, RemoteEntry>,
     force: bool,
     get: HttpGet,
+    post: HttpPost,
 }
 
 impl Default for AiUsageCollector {
@@ -48,6 +68,7 @@ impl AiUsageCollector {
             remote: HashMap::new(),
             force: false,
             get: http::get,
+            post: http::post,
         }
     }
 
@@ -58,8 +79,15 @@ impl AiUsageCollector {
 
     /// Collect a fresh snapshot. May block for a few seconds when remote accounts are due.
     pub fn collect(&mut self, cfg: &Config) -> AiUsageSnapshot {
-        let t3_root = dirs::home_dir().map(|h| h.join(".t3"));
-        self.collect_from(cfg, t3_root.as_deref(), &accounts_file_path(), Utc::now())
+        let home = dirs::home_dir();
+        let t3_root = home.as_ref().map(|h| h.join(".t3"));
+        self.collect_from_with_home(
+            cfg,
+            t3_root.as_deref(),
+            home.as_deref(),
+            &accounts_file_path(),
+            Utc::now(),
+        )
     }
 
     /// [`collect`](Self::collect) with explicit inputs. `t3_root` is the T3 Code data folder
@@ -68,6 +96,19 @@ impl AiUsageCollector {
         &mut self,
         cfg: &Config,
         t3_root: Option<&Path>,
+        accounts_file: &Path,
+        now: DateTime<Utc>,
+    ) -> AiUsageSnapshot {
+        self.collect_from_with_home(cfg, t3_root, None, accounts_file, now)
+    }
+
+    /// Full test/runtime entrypoint allowing explicit `home_dir` for CLI credential auto-discovery
+    /// (`~/.claude/.credentials.json` and `~/.codex/auth.json`).
+    pub fn collect_from_with_home(
+        &mut self,
+        cfg: &Config,
+        t3_root: Option<&Path>,
+        home_dir: Option<&Path>,
         accounts_file: &Path,
         now: DateTime<Utc>,
     ) -> AiUsageSnapshot {
@@ -91,6 +132,46 @@ impl AiUsageCollector {
                 && seen.insert(account_key(a))
         });
 
+        // Auto-discover local Claude Code and Codex CLI credentials so live OAuth polling works
+        // out of the box without manual `ai_accounts.toml` edits (skipped if explicitly listed,
+        // even with `enabled = false`, so the user can always opt out).
+        let mut auto_cli: Vec<AiAccountConfig> = Vec::new();
+        if let Some(home) = home_dir {
+            let candidates = [
+                (
+                    AiSourceKind::ClaudeOAuth,
+                    AiProviderKind::Claude,
+                    "Claude",
+                    home.join(".claude").join(".credentials.json"),
+                ),
+                (
+                    AiSourceKind::CodexAuth,
+                    AiProviderKind::ChatGpt,
+                    "ChatGPT",
+                    home.join(".codex").join("auth.json"),
+                ),
+            ];
+            for (source, provider, label, path) in candidates {
+                if !path.is_file() {
+                    continue;
+                }
+                let entry = AiAccountConfig {
+                    label: label.into(),
+                    provider,
+                    source,
+                    path_or_url: path.to_string_lossy().into_owned(),
+                    enabled: true,
+                };
+                // Also recognize explicit entries using default blank `path_or_url`.
+                let explicit_default = configured
+                    .iter()
+                    .any(|c| c.source == source && c.path_or_url.trim().is_empty());
+                if !explicit_default && seen.insert(account_key(&entry)) {
+                    auto_cli.push(entry);
+                }
+            }
+        }
+
         // Explicit T3 entries (enabled or not) replace their auto-discovered counterpart.
         let mut claimed: HashSet<String> = HashSet::new();
         let mut live: Vec<PathBuf> = Vec::new();
@@ -109,26 +190,82 @@ impl AiUsageCollector {
                 live.push(path);
             }
         }
+        let mut discovered_t3 = Vec::new();
         if let Some(root) = t3_root.filter(|_| cfg.auto_discover_t3_caches) {
             let skip = |p: &Path| claimed.contains(&path_key(p));
-            out.extend(t3::discover(&mut self.t3, &mut self.registry, root, skip, now, &mut live));
+            discovered_t3 = t3::discover(&mut self.t3, &mut self.registry, root, skip, now, &mut live);
         }
         self.t3.retain(&live);
 
-        let (remote, local): (Vec<_>, Vec<_>) = configured
+        let (explicit_remote, local): (Vec<_>, Vec<_>) = configured
             .iter()
             .filter(|a| a.enabled && a.source != AiSourceKind::T3Cache)
             .partition(|a| sources::is_remote(a));
         for a in local {
-            let usage = sources::fetch(a, self.get, now).unwrap_or_else(|e| failed(None, e, now));
+            let usage = sources::fetch(a, self.get, self.post, now)
+                .unwrap_or_else(|e| failed(None, e, now));
             out.push(present(a, usage, now));
         }
-        self.refresh_remote(&remote, force, now);
-        for a in remote {
+
+        let all_remote: Vec<&AiAccountConfig> =
+            explicit_remote.iter().copied().chain(auto_cli.iter()).collect();
+        self.refresh_remote(&all_remote, force, now);
+
+        for a in explicit_remote {
             if let Some(entry) = self.remote.get(&account_key(a)) {
                 out.push(present(a, entry.usage.clone(), now));
             }
         }
+
+        // Merge auto-discovered live CLI accounts with discovered T3 caches:
+        // - Live OAuth always supersedes a matching stale T3 cache for the same account
+        //   (matched by shared window reset timestamp within 60 s, or when only 1 T3 cache
+        //   exists for that provider).
+        // - If auto-discovered CLI failed while T3 already covers that provider, suppress the
+        //   noisy duplicate error card.
+        let mut auto_out = Vec::new();
+        for a in &auto_cli {
+            let Some(entry) = self.remote.get(&account_key(a)) else {
+                continue;
+            };
+            let live_usage = present(a, entry.usage.clone(), now);
+            let prov = live_usage.provider;
+            let t3_for_prov: Vec<usize> = discovered_t3
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| u.provider == prov)
+                .map(|(i, _)| i)
+                .collect();
+            let live_ok = live_usage.error.is_none() && !live_usage.windows.is_empty();
+            if live_ok {
+                let matched_idx = t3_for_prov
+                    .iter()
+                    .copied()
+                    .find(|&i| shares_window_reset(&live_usage, &discovered_t3[i]))
+                    .or_else(|| (t3_for_prov.len() == 1).then_some(t3_for_prov[0]));
+                if let Some(idx) = matched_idx {
+                    // Keep the user's friendly T3 label if they named it (e.g. "Claude Personal").
+                    let mut merged = live_usage;
+                    if !discovered_t3[idx].label.is_empty() {
+                        merged.label = discovered_t3[idx].label.clone();
+                    }
+                    if merged.plan_label.is_empty() {
+                        merged.plan_label = discovered_t3[idx].plan_label.clone();
+                    }
+                    if merged.reset_credits == 0 {
+                        merged.reset_credits = discovered_t3[idx].reset_credits;
+                    }
+                    discovered_t3.remove(idx);
+                    auto_out.push(merged);
+                } else {
+                    auto_out.push(live_usage);
+                }
+            } else if t3_for_prov.is_empty() {
+                auto_out.push(live_usage);
+            }
+        }
+        out.extend(discovered_t3);
+        out.extend(auto_out);
 
         // Ids derive from labels, so make them unique.
         let mut counts: HashMap<String, u32> = HashMap::new();
@@ -142,8 +279,8 @@ impl AiUsageCollector {
         build_snapshot(out, now)
     }
 
-    /// Fetch every due remote account in parallel. Failures also start the cooldown and keep
-    /// the last good windows.
+    /// Fetch every due remote account in parallel. Failures apply exponential backoff
+    /// (30s -> 60s -> 180s -> 300s) and keep the last good windows.
     fn refresh_remote(&mut self, accounts: &[&AiAccountConfig], force: bool, now: DateTime<Utc>) {
         let keys: HashSet<AccountKey> = accounts.iter().map(|a| account_key(a)).collect();
         self.remote.retain(|k, _| keys.contains(k));
@@ -155,14 +292,15 @@ impl AiUsageCollector {
                     || self
                         .remote
                         .get(&account_key(a))
-                        .is_none_or(|e| e.attempted.elapsed() >= REMOTE_COOLDOWN)
+                        .is_none_or(|e| e.attempted.elapsed() >= e.cooldown(now))
             })
             .collect();
         let get = self.get;
+        let post = self.post;
         let results: Vec<_> = std::thread::scope(|scope| {
             let workers: Vec<_> = due
                 .into_iter()
-                .map(|a| (a, scope.spawn(move || sources::fetch(a, get, now))))
+                .map(|a| (a, scope.spawn(move || sources::fetch(a, get, post, now))))
                 .collect();
             workers
                 .into_iter()
@@ -174,24 +312,50 @@ impl AiUsageCollector {
         });
         for (a, result) in results {
             let key = account_key(a);
-            let usage = match result {
+            let prev = self.remote.remove(&key);
+            let (usage, consecutive_failures) = match result {
                 Ok(mut usage) => {
                     if usage.checked_at_iso.is_empty() {
                         usage.checked_at_iso = to_iso(now);
                     }
-                    usage
+                    (usage, 0)
                 }
-                Err(e) => failed(self.remote.remove(&key).map(|r| r.usage), e, now),
+                Err(e) => {
+                    let fails = prev.as_ref().map_or(0, |r| r.consecutive_failures).saturating_add(1);
+                    (failed(prev.map(|r| r.usage), e, now), fails)
+                }
             };
             self.remote.insert(
                 key,
                 RemoteEntry {
                     attempted: Instant::now(),
+                    consecutive_failures,
                     usage,
                 },
             );
         }
     }
+}
+
+/// True when two accounts share a window with matching reset timestamp (within 60 s), proving
+/// they represent the exact same underlying login.
+fn shares_window_reset(a: &AiAccountUsage, b: &AiAccountUsage) -> bool {
+    for wa in &a.windows {
+        let Some(ta) = wa.resets_at_iso.as_deref().and_then(parse_iso) else {
+            continue;
+        };
+        for wb in &b.windows {
+            if wa.span() != wb.span() && wa.id != wb.id {
+                continue;
+            }
+            if let Some(tb) = wb.resets_at_iso.as_deref().and_then(parse_iso) {
+                if (ta - tb).num_seconds().abs() <= 60 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn account_key(a: &AiAccountConfig) -> AccountKey {
@@ -422,10 +586,63 @@ mod tests {
         assert_eq!(calls(), 2, "failures must also cool down");
 
         for e in c.remote.values_mut() {
-            e.attempted = Instant::now().checked_sub(REMOTE_COOLDOWN).unwrap();
+            e.attempted = Instant::now().checked_sub(Duration::from_secs(300)).unwrap();
         }
         run(&mut c, &dir, &cfg);
         assert_eq!(calls(), 3);
+    }
+
+    #[test]
+    fn auto_discovers_cli_credentials_refreshes_expired_token_and_dedupes_t3() {
+        static REFRESH_CALLS: AtomicU32 = AtomicU32::new(0);
+        fn mock_post(url: &str, _headers: &[(&str, &str)], body: &[u8]) -> Result<Vec<u8>, String> {
+            assert_eq!(url, sources::CLAUDE_TOKEN_URL);
+            let text = std::str::from_utf8(body).unwrap();
+            assert!(text.contains("OLD-REF"));
+            REFRESH_CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(br#"{"access_token":"FRESH-ACCESS","refresh_token":"NEW-REF","expires_in":3600}"#.to_vec())
+        }
+        fn mock_get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+            assert_eq!(url, sources::CLAUDE_USAGE_URL);
+            assert!(headers.contains(&("Authorization", "Bearer FRESH-ACCESS")));
+            Ok(br#"{"five_hour":{"utilization":25,"resets_at":"2026-12-02T05:00:00Z"},"seven_day_sonnet":{"utilization":70,"resets_at":"2026-12-08T00:00:00Z"}}"#.to_vec())
+        }
+
+        let dir = setup();
+        let home = TempDir::new();
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        let creds_path = home.write(
+            ".claude/.credentials.json",
+            r#"{"claudeAiOauth":{"accessToken":"EXPIRED","refreshToken":"OLD-REF","expiresAt":1000,"subscriptionType":"max"}}"#,
+        );
+        // Stale T3 cache for the same account (matching reset time, older utilization).
+        dir.write(
+            "caches/claudeAgent.json",
+            r#"{"driver":"claudeAgent","instanceId":"claudeAgent","displayName":"Claude Personal","enabled":true,"status":"ready","checkedAt":"2026-12-01T20:00:00Z","usageLimits":{"windows":[{"id":"five_hour","usedPercent":90,"resetsAt":"2026-12-02T05:00:00Z"}]}}"#,
+        );
+        let now = parse_iso("2026-12-02T01:00:00Z").unwrap();
+        let mut c = AiUsageCollector {
+            get: mock_get,
+            post: mock_post,
+            ..AiUsageCollector::new()
+        };
+        let s = c.collect_from_with_home(
+            &config(vec![]),
+            Some(dir.path()),
+            Some(home.path()),
+            &dir.path().join("none.toml"),
+            now,
+        );
+        assert_eq!(REFRESH_CALLS.load(Ordering::SeqCst), 1);
+        // Deduplicated: 1 account keeping friendly T3 label but live OAuth numbers (75% session, 30% Sonnet).
+        assert_eq!(s.accounts.len(), 1);
+        assert_eq!(s.accounts[0].label, "Claude Personal");
+        assert_eq!(s.accounts[0].plan_label, "Claude Max");
+        assert_eq!(s.accounts[0].windows.len(), 2);
+        assert_eq!((s.min_left_pct, s.tightest_label.as_str()), (30.0, "Claude Personal · Sonnet"));
+        // Rotated refresh token persisted back to credentials file.
+        let disk = std::fs::read_to_string(&creds_path).unwrap();
+        assert!(disk.contains("FRESH-ACCESS") && disk.contains("NEW-REF"));
     }
 
     fn codex_get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {

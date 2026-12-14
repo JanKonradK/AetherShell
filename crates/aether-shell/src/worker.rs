@@ -124,20 +124,21 @@ impl<T: 'static> Lane<T> {
         self.0.lock().take();
     }
 
-    fn send(&self, f: impl FnOnce(&mut T, &Arc<Shared>) -> Option<Outcome> + Send + 'static) {
+    fn send(&self, f: impl FnOnce(&mut T, &Arc<Shared>) -> Option<Outcome> + Send + 'static) -> bool {
         if let Some(tx) = self.0.lock().as_ref() {
-            let _ = tx.send(Box::new(f));
+            return tx.send(Box::new(f)).is_ok();
         }
+        false
     }
 
     /// Runs `f` on the lane; its result becomes a toast.
     pub fn run(&self, loud: bool, f: impl FnOnce(&mut T, &Arc<Shared>) -> Result<String, String> + Send + 'static) {
-        self.send(move |t, s| Some(Outcome { result: f(t, s), loud }));
+        let _ = self.send(move |t, s| Some(Outcome { result: f(t, s), loud }));
     }
 
-    /// Runs `f` without reporting success; failures still surface.
-    pub fn quiet(&self, f: impl FnOnce(&mut T, &Arc<Shared>) -> Result<(), String> + Send + 'static) {
-        self.send(move |t, s| f(t, s).err().map(|e| Outcome { result: Err(e), loud: false }));
+    /// Runs `f` without reporting success; failures still surface. Returns `false` if the lane is closed.
+    pub fn quiet(&self, f: impl FnOnce(&mut T, &Arc<Shared>) -> Result<(), String> + Send + 'static) -> bool {
+        self.send(move |t, s| f(t, s).err().map(|e| Outcome { result: Err(e), loud: false }))
     }
 }
 
@@ -218,6 +219,7 @@ fn page_of(code: u8) -> CcPage {
 /// `wParam` codes of [`crate::control_center::pop::MSG_DATA`] (popover data wakeups).
 pub const POP_DATA_QUICK_THUMBS: usize = 1;
 pub const POP_DATA_TRAY: usize = 2;
+pub const POP_DATA_SOUND: usize = 3;
 
 /// Launcher results tagged with the query generation that produced them.
 pub struct SearchResults {
@@ -313,9 +315,6 @@ pub struct Shared {
     pub snapshot: Mutex<Arc<SystemSnapshot>>,
     pub shots: Mutex<Arc<Vec<ScreenshotItem>>>,
     pub media: Mutex<Arc<Vec<MediaItem>>>,
-    pub media_preview_item: Mutex<Option<ScreenshotItem>>,
-    /// Captures hero thumbnails at [`ThumbSize::Hero`], keyed by [`crate::hub_ui::hero_key`].
-    pub hero_thumbs: Mutex<Arc<Vec<ScreenshotItem>>>,
     pub clipboard: Mutex<Arc<Vec<ClipboardEntry>>>,
     pub game: Mutex<Arc<GameStatus>>,
     pub game_state: Mutex<Arc<GameState>>,
@@ -330,6 +329,8 @@ pub struct Shared {
     pub foreground: Mutex<Option<Arc<ForegroundApp>>>,
     /// v5: the Control Center is open (brightness is sampled only then).
     cc_open: AtomicBool,
+    /// Dedicated Sound & Media popover is open (live VU meters & mixer refresh while open).
+    sound_open: AtomicBool,
     /// v5: AetherShell quiet: island cards, toasts and capture cards are held back.
     aether_quiet: AtomicBool,
     /// v5: `(hwnd, msg)` woken when [`Self::control`] changes while the Control Center is open.
@@ -376,14 +377,15 @@ pub struct Shared {
     pub devices: Mutex<Arc<DevicesSnapshot>>,
     pub localsend: Mutex<Arc<LocalSendSnapshot>>,
     pub files: Mutex<Arc<FilesHubSnapshot>>,
-    pub browse_dir: Mutex<Option<String>>,
-    pub browse_entries: Mutex<Arc<Vec<aether_types::FileEntry>>>,
-    pub browse_thumbs: Mutex<Arc<Vec<ScreenshotItem>>>,
     pub mixer: Mutex<Arc<AudioMixerSnapshot>>,
     /// Changes wake `aether-fast`, which ticks only while the timer runs.
     pub pomodoro: Kicked<PomodoroTimer>,
     /// `None` until the first app scan finishes.
     pub engine: Mutex<Option<LauncherEngine>>,
+    /// Lock-free published snapshot of the installed-app catalog so the UI never misses updates on `try_lock`.
+    pub catalog: Mutex<Option<Arc<aether_launcher::AppsCatalog>>>,
+    /// Native file indexer handle replacing Voidtools Everything (`None` in unit tests).
+    file_index: OnceLock<aether_files::FileIndexHandle>,
     /// Newest query generation; older search requests are skipped.
     pub search_generation: AtomicU64,
     pub search_results: Mutex<Option<SearchResults>>,
@@ -446,8 +448,6 @@ impl Shared {
             snapshot: Mutex::default(),
             shots: Mutex::default(),
             media: Mutex::default(),
-            media_preview_item: Mutex::new(None),
-            hero_thumbs: Mutex::default(),
             clipboard: Mutex::default(),
             game: Mutex::default(),
             game_state: Mutex::default(),
@@ -457,6 +457,7 @@ impl Shared {
             control: Mutex::default(),
             foreground: Mutex::default(),
             cc_open: AtomicBool::new(false),
+            sound_open: AtomicBool::new(false),
             aether_quiet: AtomicBool::new(false),
             cc_notify: Mutex::new(None),
             v5_lane: Lane::default(),
@@ -485,12 +486,11 @@ impl Shared {
             devices: Mutex::default(),
             localsend: Mutex::default(),
             files: Mutex::default(),
-            browse_dir: Mutex::default(),
-            browse_entries: Mutex::default(),
-            browse_thumbs: Mutex::default(),
             mixer: Mutex::default(),
             pomodoro: Kicked::new(pomodoro, me.clone(), |s, _| s.kick_fast()),
             engine: Mutex::new(None),
+            catalog: Mutex::new(None),
+            file_index: OnceLock::new(),
             search_generation: AtomicU64::new(0),
             search_results: Mutex::new(None),
             last_items: Mutex::new((0, Vec::new(), None)),
@@ -560,19 +560,25 @@ impl Shared {
         self.post(WM_APP_TASK_DONE);
     }
 
-    /// Surfaces a background job outcome globally even if the originating popup has hidden.
-    pub fn finish_loud(&self, result: Result<String, String>) {
-        self.finish(Outcome { result, loud: true });
-    }
-
     /// Runs `job` on the background job thread; its result is shown as a toast.
     pub fn run(&self, job: impl FnOnce() -> Result<String, String> + Send + 'static) {
         self.jobs.run(false, move |_, _| job());
     }
 
     /// Like [`run`](Self::run) but only failures are shown, even with no hub open.
-    pub fn run_quiet(&self, job: impl FnOnce() -> Result<(), String> + Send + 'static) {
-        self.jobs.quiet(move |_, _| job());
+    /// Returns `false` if the jobs lane is not yet open (so callers never wedge pending flags).
+    pub fn run_quiet(&self, job: impl FnOnce() -> Result<(), String> + Send + 'static) -> bool {
+        self.jobs.quiet(move |_, _| job())
+    }
+
+    /// Latest installed-app catalog snapshot (cheap `Arc` clone, never blocks on indexing/search).
+    pub fn catalog_snapshot(&self) -> Option<Arc<aether_launcher::AppsCatalog>> {
+        self.catalog.lock().clone()
+    }
+
+    /// Publishes `cat` for instant lock-free UI reads.
+    pub fn publish_catalog(&self, cat: aether_launcher::AppsCatalog) {
+        *self.catalog.lock() = Some(Arc::new(cat));
     }
 
     pub fn set_game_focus(&self, focus: u8) {
@@ -603,6 +609,30 @@ impl Shared {
 
     pub fn cc_is_open(&self) -> bool {
         self.cc_open.load(Ordering::Acquire)
+    }
+
+    pub fn sound_is_open(&self) -> bool {
+        self.sound_open.load(Ordering::Acquire)
+    }
+
+    /// Dedicated Sound & Media popover opened or closed. While open, the audio lane samples live
+    /// devices, per-app sessions and VU peaks at `METER_EVERY` and drops back to 0 Hz on close.
+    pub fn set_sound_open(&self, open: bool) {
+        if self.sound_open.swap(open, Ordering::AcqRel) != open && open {
+            self.audio_lane.send(|_, _| None);
+            self.refresh_media();
+        }
+    }
+
+    /// Immediately updates `snapshot.keyboard_layout` after the user switches layout in the bar.
+    pub fn set_keyboard_layout_hint(&self, label: Option<String>, target_hwnd: Option<isize>) {
+        let next = label.unwrap_or_else(|| aether_system::get_keyboard_layout_for(target_hwnd));
+        let mut snap = self.snapshot.lock();
+        if snap.keyboard_layout != next {
+            Arc::make_mut(&mut *snap).keyboard_layout = next;
+            drop(snap);
+            self.post(WM_APP_METRICS);
+        }
     }
 
     /// The Control Center opened (`notify` is woken on data changes) or closed. Opening samples
@@ -735,19 +765,33 @@ impl Shared {
         match cmd {
             ControlCommand::SetAetherQuiet(on) => self.set_aether_quiet(on),
             // Input device writes run on the audio lane (tagged with `AETHER_AUDIO_CONTEXT`).
-            ControlCommand::SetDefaultInput(id) => self.audio_lane.quiet(move |m, _| m.set_default_input(&id)),
+            ControlCommand::SetDefaultInput(id) => {
+                self.audio_lane.quiet(move |m, _| m.set_default_input(&id));
+            }
             ControlCommand::InputVolume(pct) => {
                 self.set_volume(VolTarget::Device { id: String::new(), flow: aether_types::AudioFlow::Capture }, pct)
             }
-            ControlCommand::InputMute(want) => self.audio_lane.quiet(move |m, s| {
-                let muted = s.mixer.lock().inputs.iter().find(|d| d.is_default).map(|d| d.muted);
-                if muted == Some(want) {
-                    return Ok(());
-                }
-                m.toggle_device_mute("", aether_types::AudioFlow::Capture).map(drop)
-            }),
-            cmd => self.v5_lane.send(move |v, s| run_control(v, s, cmd)),
+            ControlCommand::InputMute(want) => {
+                self.audio_lane.quiet(move |m, s| {
+                    let muted = s.mixer.lock().inputs.iter().find(|d| d.is_default).map(|d| d.muted);
+                    if muted == Some(want) {
+                        return Ok(());
+                    }
+                    m.toggle_device_mute("", aether_types::AudioFlow::Capture).map(drop)
+                });
+            }
+            cmd => {
+                self.v5_lane.send(move |v, s| run_control(v, s, cmd));
+            }
         }
+    }
+
+    /// Re-reads the current player on the v5 lane; a change wakes the UI with `WM_APP_NET`.
+    pub fn refresh_media(&self) {
+        self.v5_lane.send(|_, s| {
+            refresh_control(s, |cc| cc.now_playing = aether_audio::smtc::now_playing());
+            None
+        });
     }
 
     /// Latest foreground app identity.
@@ -762,6 +806,8 @@ impl Shared {
     /// Wakes `aether-slow` now instead of at its next deadline.
     pub fn kick_slow(&self) {
         self.slow_kick.store(true, Ordering::Release);
+        // Taking the stop lock orders the flag with a waiter about to enter `wait_until`.
+        drop(self.stop.lock());
         self.wake.notify_all();
     }
 
@@ -798,66 +844,83 @@ impl Shared {
         let cfg = self.config.lock().clone();
         spawn("aether-launch", self, move |s| {
             let _com = Com::new(COINIT_APARTMENTTHREADED);
+            let mut updated_catalog = None;
             let result = execute_host_launcher_action(&s, &action).unwrap_or_else(|| {
                 match s.engine.lock().as_mut() {
-                    Some(e) => e.execute_with_config(&action, &cfg),
+                    Some(e) => {
+                        let r = e.execute_with_config(&action, &cfg);
+                        if r.is_ok()
+                            && matches!(
+                                action,
+                                LauncherAction::LaunchApp { .. }
+                                    | LauncherAction::LaunchAppAdmin { .. }
+                                    | LauncherAction::LaunchGame(_)
+                            )
+                        {
+                            updated_catalog = Some(e.catalog());
+                        }
+                        r
+                    }
                     None => Err("App index is busy, try again".into()),
                 }
             });
+            if let Some(cat) = updated_catalog {
+                s.publish_catalog(cat);
+                s.post(WM_APP_ENGINE);
+            }
             *s.launched.lock() = Some(result);
             s.post(WM_APP_LAUNCHED);
         });
     }
 
-    pub fn request_media_preview(&self, path: String) {
-        self.run(move || {
-            let decoded = aether_media::load_preview_bgra(std::path::Path::new(&path), 960, 540)
-                .ok_or_else(|| "Preview unavailable".to_string())?;
-            let item = ScreenshotItem {
-                path: crate::hub_ui::preview_key(&path),
-                name: path.clone(),
-                modified_epoch: 1,
-                size_bytes: decoded.2.len() as u64,
-                thumb_width: decoded.0,
-                thumb_height: decoded.1,
-                thumb_bgra: decoded.2,
-            };
-            crate::app::shared().set_media_preview_item(Some(item));
-            Ok(String::new())
-        });
-    }
-
-    pub fn set_media_preview_item(&self, item: Option<ScreenshotItem>) {
-        *self.media_preview_item.lock() = item;
-        self.post(WM_APP_MEDIA);
-    }
-
-    pub fn clear_clipboard(&self) {
-        if let Some(e) = self.engine.lock().as_mut() {
-            *e.clipboard_mut() = aether_launcher::clipboard::ClipboardStore::new();
+    /// Records app usage (from Dock, shell actions, or throttled foreground switches) on the jobs
+    /// lane and republishes the catalog so Most Used Apps reflects real usage across the shell.
+    pub fn record_app_use(&self, ident: String, weight: u32) {
+        if ident.trim().is_empty() || weight == 0 {
+            return;
         }
-        *self.clipboard.lock() = Arc::new(Vec::new());
-        self.post(WM_APP_CLIPBOARD);
-        self.post(WM_APP_ENGINE);
+        self.jobs.send(move |_, s| {
+            let cat = {
+                let mut g = s.engine.lock();
+                g.as_mut().and_then(|e| e.record_use(&ident, weight).then(|| e.catalog()))
+            };
+            if let Some(cat) = cat {
+                s.publish_catalog(cat);
+                s.post(WM_APP_ENGINE);
+            }
+            None
+        });
     }
 
-    pub fn copy_clipboard_entry(&self, id: u64) {
-        let entry = self.clipboard.lock().iter().find(|e| e.id == id).cloned();
-        let Some(entry) = entry else { return };
-        self.run(move || match entry.kind {
-            aether_types::ClipboardContentKind::Text => {
-                let txt = entry.text.as_deref().unwrap_or(&entry.preview);
-                aether_launcher::clipboard::copy_text(txt).map(|_| "Copied text".into())
+    /// Native file index status (Settings UI & diagnostics).
+    pub fn file_index_status(&self) -> Option<aether_files::FileIndexStatus> {
+        self.file_index.get().map(aether_files::FileIndexHandle::status)
+    }
+
+    /// Triggers a background rebuild of the native file index.
+    pub fn request_file_reindex(&self) {
+        if let Some(idx) = self.file_index.get() {
+            idx.request_rescan();
+        }
+    }
+
+    /// Queries the native file index snapshot (cloned lock-free before acquiring `engine`).
+    fn search_with_native_files(&self, query: &str, cfg: &Config) -> Option<(Vec<LauncherItem>, Option<LauncherAnswer>)> {
+        let snap = self.file_index.get().map(aether_files::FileIndexHandle::snapshot);
+        let ready = snap.as_ref().is_some_and(|s| !s.is_empty());
+        let find = |q: &str, max: u32| -> Vec<aether_types::EverythingResult> {
+            snap.as_ref()
+                .map(|s| s.search(q, None, max as usize).into_iter().map(Into::into).collect())
+                .unwrap_or_default()
+        };
+        let files: Option<aether_launcher::FileQuery> = ready.then_some(&find as aether_launcher::FileQuery);
+        self.engine.lock().as_ref().map(|e| {
+            if query.trim().is_empty() {
+                (e.top_apps(32), None)
+            } else {
+                e.search_full_with_files(query, cfg, files)
             }
-            aether_types::ClipboardContentKind::Files => {
-                crate::ole_drag::copy_files_to_clipboard(None, &entry.files)
-                    .map(|_| format!("Copied {} file(s)", entry.files.len()))
-            }
-            aether_types::ClipboardContentKind::Image => {
-                let payload = image_clip_payload(&entry.image_png).ok_or("Image is no longer in history")?;
-                crate::ole_drag::write_clipboard(None, &payload).map(|_| "Copied image".into())
-            }
-        });
+        })
     }
 
     /// Queues a launcher query; answers with [`WM_APP_SEARCH`]. Returns its generation.
@@ -877,7 +940,7 @@ impl Shared {
             if fx_query {
                 s.load_fx_cache_once();
             }
-            let found = s.engine.lock().as_ref().map(|e| e.search_full(&query, &cfg));
+            let found = s.search_with_native_files(&query, &cfg);
             let (items, answer) = match found {
                 Some((mut items, answer)) => {
                     blend_connected(s, &query, &mut items);
@@ -951,7 +1014,7 @@ impl Shared {
         if self.search_generation.load(Ordering::Acquire) != generation {
             return;
         }
-        let Some((mut items, answer)) = self.engine.lock().as_ref().map(|e| e.search_full(query, cfg)) else {
+        let Some((mut items, answer)) = self.search_with_native_files(query, cfg) else {
             return;
         };
         blend_connected(self, query, &mut items);
@@ -1058,16 +1121,15 @@ impl Shared {
             };
             match crate::clipboard_watch::read_clipboard_once(owner) {
                 crate::clipboard_watch::ClipboardReadResult::Text { text, meta } => {
-                    let updated = s.engine.try_lock().and_then(|mut g| {
-                        g.as_mut().map(|e| {
+                    let updated = s
+                        .engine
+                        .lock()
+                        .as_mut()
+                        .and_then(|e| {
                             limits(e);
-                            if e.push_clipboard_checked(text, &meta) {
-                                Some(e.clipboard().rich_entries().to_vec())
-                            } else {
-                                None
-                            }
-                        })
-                    }).flatten();
+                            e.push_clipboard_checked(text, &meta)
+                                .then(|| e.clipboard().rich_entries().to_vec())
+                        });
                     if let Some(entries) = updated {
                         *s.clipboard.lock() = Arc::new(entries);
                         s.post(WM_APP_CLIPBOARD);
@@ -1081,16 +1143,16 @@ impl Shared {
                         .and_then(|p| p.rsplit(['\\', '/']).next())
                         .unwrap_or("")
                         .to_string();
-                    let updated = s.engine.try_lock().and_then(|mut g| {
-                        g.as_mut().map(|e| {
+                    let updated = s
+                        .engine
+                        .lock()
+                        .as_mut()
+                        .and_then(|e| {
                             limits(e);
-                            if e.clipboard_mut().record_files(files, &source, &meta) {
-                                Some(e.clipboard().rich_entries().to_vec())
-                            } else {
-                                None
-                            }
-                        })
-                    }).flatten();
+                            e.clipboard_mut()
+                                .record_files(files, &source, &meta)
+                                .then(|| e.clipboard().rich_entries().to_vec())
+                        });
                     if let Some(entries) = updated {
                         *s.clipboard.lock() = Arc::new(entries);
                         s.post(WM_APP_CLIPBOARD);
@@ -1098,15 +1160,11 @@ impl Shared {
                     }
                 }
                 crate::clipboard_watch::ClipboardReadResult::Cleared => {
-                    let updated = s.engine.try_lock().and_then(|mut g| {
-                        g.as_mut().map(|e| {
-                            if e.on_clipboard_cleared() {
-                                Some(e.clipboard().rich_entries().to_vec())
-                            } else {
-                                None
-                            }
-                        })
-                    }).flatten();
+                    let updated = s
+                        .engine
+                        .lock()
+                        .as_mut()
+                        .and_then(|e| e.on_clipboard_cleared().then(|| e.clipboard().rich_entries().to_vec()));
                     if let Some(entries) = updated {
                         *s.clipboard.lock() = Arc::new(entries);
                         s.post(WM_APP_CLIPBOARD);
@@ -1130,15 +1188,23 @@ impl Shared {
     pub fn set_open_hub(&self, tab: Option<HubTab>) {
         self.open_hub.store(hub_code(tab), Ordering::Release);
         match tab {
-            Some(HubTab::Audio) => self.audio_lane.send(|_, _| None),
+            Some(HubTab::Audio) => {
+                self.audio_lane.send(|_, _| None);
+            }
             Some(HubTab::Gaming) => {
                 self.obs_lane.send(|_, _| None);
                 self.kick_slow();
             }
-            Some(HubTab::Obs) => self.obs_lane.send(|_, _| None),
-            Some(HubTab::Schedule) => self.schedule_lane.send(|_, _| None),
+            Some(HubTab::Obs) => {
+                self.obs_lane.send(|_, _| None);
+            }
+            Some(HubTab::Schedule) => {
+                self.schedule_lane.send(|_, _| None);
+            }
             Some(HubTab::Network) => self.rescan_network(),
-            Some(HubTab::Files) => self.files_lane.send(|_, _| None),
+            Some(HubTab::Files) => {
+                self.files_lane.send(|_, _| None);
+            }
             // Full-rate metrics (and the process list) start now, not at the idle deadline.
             Some(HubTab::Metrics | HubTab::Productivity) => self.kick_fast(),
             _ => {}
@@ -1150,31 +1216,6 @@ impl Shared {
             (n.vpn_at, n.devices_at) = (Instant::now(), Instant::now());
             None
         });
-    }
-
-    /// Loads entries and inline image thumbnails for `dir` off the UI thread.
-    pub fn browse_folder(&self, dir: Option<String>) {
-        match dir {
-            None => {
-                *self.browse_dir.lock() = None;
-                *self.browse_entries.lock() = Arc::new(Vec::new());
-                *self.browse_thumbs.lock() = Arc::new(Vec::new());
-                self.post(WM_APP_FILES);
-            }
-            Some(path) => {
-                *self.browse_dir.lock() = Some(path.clone());
-                self.files_lane.send(move |_, s| {
-                    let entries = aether_files::scan_recent_dir(std::path::Path::new(&path), 80);
-                    let thumbs = aether_system::load_folder_thumbs(&entries, 36);
-                    if s.browse_dir.lock().as_deref() == Some(path.as_str()) {
-                        *s.browse_entries.lock() = Arc::new(entries);
-                        *s.browse_thumbs.lock() = Arc::new(thumbs);
-                        s.post(WM_APP_FILES);
-                    }
-                    None
-                });
-            }
-        }
     }
 
     /// Re-reads calendars on the calendar lane.
@@ -1227,7 +1268,11 @@ impl Shared {
 
     pub fn shutdown(&self) {
         *self.stop.lock() = true;
+        if let Some(idx) = self.file_index.get() {
+            idx.shutdown();
+        }
         self.flush_config_now(false);
+        self.v5_lane.close();
         self.clip_lane.close();
         self.audio_lane.close();
         self.obs_lane.close();
@@ -1366,7 +1411,7 @@ fn apply_translation(
     }
 }
 
-/// History image → `"PNG"` + `CF_DIBV5`, self-tagged so the watcher does not re-capture it.
+#[cfg(test)]
 fn image_clip_payload(png: &[u8]) -> Option<crate::ole_drag::ClipPayload> {
     if png.is_empty() {
         return None;
@@ -1399,6 +1444,8 @@ impl Drop for Com {
 /// Starts all background threads. They end after [`Shared::shutdown`] or with the process.
 pub fn start(shared: &Arc<Shared>) {
     let _ = LIVE.set(shared.clone());
+    let favs: Vec<String> = shared.config.lock().favorite_folders.iter().map(|f| f.path.clone()).collect();
+    let _ = shared.file_index.set(aether_files::init_global_index(favs).clone());
     spawn("aether-fast", shared, fast_loop);
     spawn("aether-slow", shared, slow_loop);
     spawn("aether-index", shared, |s| {
@@ -1411,7 +1458,9 @@ pub fn start(shared: &Arc<Shared>) {
         if !media.is_empty() {
             engine.set_media(media);
         }
+        let cat = engine.catalog();
         *s.engine.lock() = Some(engine);
+        s.publish_catalog(cat);
         s.post(WM_APP_ENGINE);
     });
     start_lane("aether-jobs", shared, &shared.jobs, |_| (), |_, _| None);
@@ -1435,8 +1484,17 @@ pub fn start(shared: &Arc<Shared>) {
 /// Rescans installed apps without blocking the UI.
 pub fn refresh_apps(shared: &Arc<Shared>) {
     spawn("aether-index", shared, |s| {
-        if let Some(e) = s.engine.lock().as_mut() {
-            e.refresh_apps();
+        let cat = {
+            let mut g = s.engine.lock();
+            if let Some(e) = g.as_mut() {
+                e.refresh_apps();
+                Some(e.catalog())
+            } else {
+                None
+            }
+        };
+        if let Some(cat) = cat {
+            s.publish_catalog(cat);
         }
         s.post(WM_APP_ENGINE);
     });
@@ -1502,15 +1560,20 @@ fn without_peaks(m: &AudioMixerSnapshot) -> AudioMixerSnapshot {
 }
 
 fn audio_tick(mixer: &mut AudioMixer, s: &Arc<Shared>) -> Option<Duration> {
-    let visible = s.hub_is(HubTab::Audio);
+    let sound = s.sound_is_open();
+    let visible = s.hub_is(HubTab::Audio) || sound;
     // The Control Center's Sound group shows devices and per-app volumes, without meters.
     let cc = s.cc_is_open();
     let mut changed = false;
+    let mut peaks_moved = false;
     let summary = if visible || cc {
         let snap = mixer.snapshot();
         let summary = snap.default_output.clone();
         let mut slot = s.mixer.lock();
         changed = without_peaks(&slot) != without_peaks(&snap);
+        if sound {
+            peaks_moved = *slot.as_ref() != snap;
+        }
         *slot = Arc::new(snap);
         summary
     } else {
@@ -1519,7 +1582,9 @@ fn audio_tick(mixer: &mut AudioMixer, s: &Arc<Shared>) -> Option<Duration> {
     {
         let mut snap = s.snapshot.lock();
         let a = &snap.audio;
-        if (a.volume_pct, a.muted) != (summary.volume_pct, summary.muted) {
+        if (a.volume_pct, a.muted) != (summary.volume_pct, summary.muted)
+            || (a.device_name != summary.device_name && !summary.device_name.is_empty())
+        {
             Arc::make_mut(&mut *snap).audio = summary;
             changed = true;
         }
@@ -1529,6 +1594,9 @@ fn audio_tick(mixer: &mut AudioMixer, s: &Arc<Shared>) -> Option<Duration> {
         if cc {
             s.notify_cc();
         }
+    }
+    if sound && (changed || peaks_moved) {
+        s.notify_pop(POP_DATA_SOUND);
     }
     if visible {
         Some(METER_EVERY)
@@ -1566,8 +1634,28 @@ fn execute_host_launcher_action(s: &Arc<Shared>, action: &LauncherAction) -> Opt
             sys::set_display_refresh((!device.is_empty()).then_some(device.as_str()), *hz)
                 .map(|applied| format!("Display refresh: {applied} Hz")),
         ),
-        LauncherAction::LaunchGame(uri) => {
-            Some(sys::open_file(uri).map(|_| "Game launched".into()))
+        LauncherAction::LaunchGame(target) => {
+            let overrides = s.config.lock().gaming.direct_launch_overrides.clone();
+            let matched = s.game_state.lock().discovered.iter().find(|g| {
+                g.id.eq_ignore_ascii_case(target)
+                    || (!g.exe_path.is_empty() && g.exe_path.eq_ignore_ascii_case(target))
+                    || (!g.launch_uri.is_empty() && g.launch_uri.eq_ignore_ascii_case(target))
+            }).cloned();
+            let (resolved, cwd, args, label) = match matched {
+                Some(g) => {
+                    let (t, c, a) = aether_games::resolve_launch_target(&g, &overrides);
+                    (t, c, a, g.name)
+                }
+                None => (target.clone(), None, None, String::new()),
+            };
+            let res = sys::launch_game(&resolved, cwd.as_deref(), args.as_deref());
+            if res.is_ok() {
+                let ident = if !label.is_empty() { label.clone() } else { resolved.clone() };
+                s.record_app_use(ident, 2);
+            }
+            Some(res.map(|_| {
+                if label.is_empty() { "Game launched".into() } else { format!("Launched {label}") }
+            }))
         }
         // v6.0-M2/M3: with `apps.files_internal`, folders and "Open file location" go to Aether
         // Files, image files to Aether Photos and video files to Aether Video (`path_route`); a
@@ -1876,7 +1964,9 @@ fn load_page(s: &Arc<Shared>, page: CcPage) {
         CcPage::Bluetooth => load_bt(s),
         CcPage::Display => update_detail(s, |d| d.ethernet = aether_connectivity::ethernet::details()),
         CcPage::Power => load_power(s),
-        CcPage::Sound => s.audio_lane.send(|_, _| None),
+        CcPage::Sound => {
+            s.audio_lane.send(|_, _| None);
+        }
         CcPage::Main => {}
     }
 }
@@ -1913,6 +2003,9 @@ fn refresh_control(s: &Shared, f: impl FnOnce(&mut ControlCenterSnapshot)) {
     if publish(&s.control, cc) {
         s.post(WM_APP_NET);
         s.notify_cc();
+        if s.sound_is_open() {
+            s.notify_pop(POP_DATA_SOUND);
+        }
     }
 }
 
@@ -2070,15 +2163,19 @@ thread_local! {
     static QUICK_STORE: std::cell::RefCell<ScreenshotStore> = std::cell::RefCell::new(ScreenshotStore::new());
 }
 
-/// `ThumbSize::Quick` thumbnails of `(path, mtime)` items, decoded on the files lane.
+/// Aspect-preserved thumbnails of `(path, mtime)` items for Captures (`BitmapCover`), decoded on
+/// the files lane without baked 16:9 letterboxing.
 fn quick_thumbs(items: &[(String, u64)], dpi_scale: f32) -> Vec<ScreenshotItem> {
+    let s = if dpi_scale.is_finite() { dpi_scale.clamp(1.0, 3.0) } else { 1.0 };
+    let max_w = (368.0 * s).round() as u32;
+    let max_h = (208.0 * s).round() as u32;
     QUICK_STORE.with(|st| {
         let mut st = st.borrow_mut();
         items
             .iter()
             .filter_map(|(path, mtime)| {
                 let p = Path::new(path);
-                let (w, h, bgra) = st.thumbnail(p, *mtime, ThumbSize::Quick, dpi_scale)?;
+                let (w, h, bgra) = st.thumbnail_natural(p, *mtime, max_w, max_h)?;
                 Some(ScreenshotItem {
                     path: path.clone(),
                     name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -2282,6 +2379,12 @@ fn game_exes(s: &Shared) -> Vec<String> {
     exes
 }
 
+thread_local! {
+    /// Per-app throttle for foreground-activation Most Used tracking (once per 120 s per app).
+    static FG_USE_LAST: std::cell::RefCell<std::collections::HashMap<String, Instant>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 fn resolve_foreground(s: &Shared, hwnd: isize) {
     let app = aether_system::app_identity::foreground_app(hwnd, &game_exes(s)).map(Arc::new);
     // Our own windows and the desktop keep the last app.
@@ -2289,8 +2392,34 @@ fn resolve_foreground(s: &Shared, hwnd: isize) {
     let mut slot = s.foreground.lock();
     let same = slot.as_ref().is_some_and(|old| old.pid == app.pid && old.display_name == app.display_name);
     if !same {
+        let ident = if !app.exe.trim().is_empty() {
+            app.exe.to_string()
+        } else {
+            app.display_name.to_string()
+        };
         *slot = Some(app);
         drop(slot);
+        // Throttled usage tracking so everyday app usage feeds Most Used Apps.
+        let key = ident.to_ascii_lowercase();
+        if !key.is_empty() {
+            let now = Instant::now();
+            let should_record = FG_USE_LAST.with(|m| {
+                let mut map = m.borrow_mut();
+                if map.len() > 256 {
+                    map.retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(300));
+                }
+                match map.get(&key) {
+                    Some(last) if now.saturating_duration_since(*last) < Duration::from_secs(120) => false,
+                    _ => {
+                        map.insert(key, now);
+                        true
+                    }
+                }
+            });
+            if should_record {
+                s.record_app_use(ident, 1);
+            }
+        }
         s.post(WM_APP_METRICS);
         // A newly focused game is detected now rather than at the idle census deadline.
         s.census_now.store(true, Ordering::Release);
@@ -2640,6 +2769,7 @@ const HELPER_TASK: &str = r"\AetherShell\ElevatedHelper";
 const PIPE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const TASK_START_TIMEOUT: Duration = Duration::from_secs(3);
 const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
+#[allow(dead_code)]
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -2656,6 +2786,7 @@ pub fn request_elevated_rtss_cap(fps_limit: u32) -> Result<String, String> {
 
 /// Points `exe`'s own RTSS profile at the Global cap (so it no longer overrides it) and keeps our
 /// own processes unhooked.
+#[allow(dead_code)]
 pub fn request_use_global_cap(exe: String, fps_limit: u32) -> Result<String, String> {
     request_elevated_rtss_profile(Some(exe), fps_limit, None, false, Vec::new())?;
     helper_self_exclude();
@@ -2887,6 +3018,7 @@ pub fn request_elevated_rtss_profile(
 
 /// Ensures RTSS is running: through the helper when up (no prompt), else `ShellExecuteW` (UAC) of
 /// the configured `RTSS.exe` first.
+#[allow(dead_code)]
 pub fn ensure_rtss_running_or_launch(rtss_exe: &str) -> Result<String, String> {
     if probe_elevated_helper() {
         if let Ok(msg) = pipe_request(&serde_json::json!({ "op": "ensure_rtss_running" })) {
@@ -2897,12 +3029,14 @@ pub fn ensure_rtss_running_or_launch(rtss_exe: &str) -> Result<String, String> {
 }
 
 /// `launch_rtss_at` with the configured path (empty = auto-detect).
+#[allow(dead_code)]
 pub fn launch_rtss_configured(rtss_exe: &str) -> Result<(), String> {
     let exe = rtss_exe.trim();
     aether_system::launch_rtss_at((!exe.is_empty()).then(|| Path::new(exe)))
 }
 
 /// `scripts\Install-AetherShell.ps1` next to (or above) the running exe, else the default checkout.
+#[allow(dead_code)]
 fn installer_script() -> Option<std::path::PathBuf> {
     let rel = std::path::Path::new("scripts").join("Install-AetherShell.ps1");
     let exe = std::env::current_exe().ok();
@@ -2915,6 +3049,7 @@ fn installer_script() -> Option<std::path::PathBuf> {
 
 /// Runs the installer with `-NoLaunch -IncludeElevated -RegisterElevatedTask` through UAC, then
 /// waits briefly for the helper pipe.
+#[allow(dead_code)]
 pub fn install_elevated_helper_uac() -> Result<String, String> {
     let script = installer_script().ok_or("Install-AetherShell.ps1 not found")?;
     let mut params = format!(
@@ -3121,7 +3256,6 @@ struct MediaScan {
     dirty_since: Option<Instant>,
     shots_sig: Option<Vec<(String, u64, u64)>>,
     media_sig: Option<Vec<(String, u64, u64)>>,
-    hero_sig: Option<Vec<(String, u64, u32)>>,
 }
 
 impl MediaScan {
@@ -3136,7 +3270,6 @@ impl MediaScan {
             dirty_since: None,
             shots_sig: None,
             media_sig: None,
-            hero_sig: None,
         }
     }
 
@@ -3216,34 +3349,6 @@ impl MediaScan {
             self.media_sig = Some(msig);
             s.post(WM_APP_MEDIA);
         }
-        self.refresh_heroes(s, scale);
-    }
-
-    /// Decodes every possible Captures hero at [`ThumbSize::Hero`] so the 16:9 hero never
-    /// upscales its card-size bitmap.
-    fn refresh_heroes(&mut self, s: &Arc<Shared>, scale: f32) {
-        let shots = s.shots.lock().clone();
-        let heroes: Vec<ScreenshotItem> = crate::hub_ui::hero_candidates(self.lib.items(), &shots)
-            .into_iter()
-            .filter_map(|(path, mtime)| {
-                let (w, h, px) = self.store.thumbnail(Path::new(&path), mtime, ThumbSize::Hero, scale)?;
-                Some(ScreenshotItem {
-                    path: crate::hub_ui::hero_key(&path),
-                    name: String::new(),
-                    modified_epoch: mtime,
-                    size_bytes: 0,
-                    thumb_width: w,
-                    thumb_height: h,
-                    thumb_bgra: px,
-                })
-            })
-            .collect();
-        let sig: Vec<_> = heroes.iter().map(|i| (i.path.clone(), i.modified_epoch, i.thumb_width)).collect();
-        if self.hero_sig.as_ref() != Some(&sig) {
-            *s.hero_thumbs.lock() = Arc::new(heroes);
-            self.hero_sig = Some(sig);
-            s.post(WM_APP_SHOTS);
-        }
     }
 }
 
@@ -3279,15 +3384,25 @@ fn slow_loop(s: Arc<Shared>) {
 
         if !playing && games_due(games_at, gaming_opened, launcher_used) {
             let found = aether_games::discover_games(&cfg.gaming);
-            games_changed |= *cached_games != found;
+            let updated_games = *cached_games != found;
+            games_changed |= updated_games;
+            let first_scan = games_at.is_none();
             cached_games = Arc::new(found);
             games_at = Some(now);
             // Games in focus are named from discovery, never by opening their process.
             aether_system::app_identity::set_game_names(cached_games.iter().map(|g| (g.exe_name.as_str(), g.name.as_str())));
+            let mut cat_to_publish = None;
             if let Some(mut e) = s.engine.try_lock() {
                 if let Some(eng) = e.as_mut() {
                     eng.set_games((*cached_games).clone());
+                    if updated_games || first_scan {
+                        cat_to_publish = Some(eng.catalog());
+                    }
                 }
+            }
+            if let Some(cat) = cat_to_publish {
+                s.publish_catalog(cat);
+                s.post(WM_APP_ENGINE);
             }
         }
         if s.helper_stale.swap(false, Ordering::AcqRel) {

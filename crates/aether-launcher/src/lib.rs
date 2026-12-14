@@ -25,18 +25,16 @@ pub use extras::{actions_for, parse_mode, web_mode, QueryMode};
 pub use fuzzy::score_match;
 pub use indexer::AppEntry;
 
-use aether_types::{Config, DiscoveredGame, EverythingResult, GameLauncherKind, MediaItem, PowerAction, PowerCaps};
+use aether_types::{Config, DiscoveredGame, EverythingResult, MediaItem, PowerAction, PowerCaps};
 
 /// Maximum results returned by [`LauncherEngine::search`].
 pub const MAX_RESULTS: usize = 12;
 
-/// `EVERYTHING_IPC_SORT_DATE_MODIFIED_DESCENDING`: most recently modified first.
-const EVERYTHING_SORT: u32 = 14;
 /// Result cap for the dedicated `f ` / `/` file search.
 const FILE_SEARCH_RESULTS: u32 = 12;
 /// Result cap for file hits blended into a regular search.
 const BLENDED_RESULTS: u32 = 5;
-/// Minimum query length before paths and Everything are consulted.
+/// Minimum query length before paths and the native file index are blended into general search.
 const MIN_DEEP_QUERY: usize = 3;
 /// Top score of blended file hits: below implicit commands (>= 100) and substring app hits (>= 200),
 /// above scattered fuzzy app matches.
@@ -51,8 +49,8 @@ const RESCAN_DEBOUNCE: Duration = Duration::from_secs(2);
 /// `#<query>` searches Windows settings pages only.
 pub const SETTINGS_PREFIX: char = '#';
 
-/// Everything query function: `(query, max_results)`.
-type FileQuery<'a> = &'a dyn Fn(&str, u32) -> Vec<EverythingResult>;
+/// Native file-index query function: `(query, max_results)`.
+pub type FileQuery<'a> = &'a dyn Fn(&str, u32) -> Vec<EverythingResult>;
 
 /// Stateful launcher backend owned by the UI thread.
 pub struct LauncherEngine {
@@ -113,10 +111,62 @@ impl LauncherEngine {
         rescan_due(now.saturating_duration_since(self.scanned_at), self.menu_stamp, start_menu_stamp())
     }
 
-    /// Installed apps (Start Menu shortcuts + `shell:AppsFolder`, including Store / MSIX apps)
-    /// for the App Menu: A–Z plus launch history.
+    /// Installed apps (Start Menu shortcuts, Registry App Paths / Uninstall, Program dirs,
+    /// `shell:AppsFolder`, plus discovered games) for the App Menu: A–Z plus launch history.
     pub fn catalog(&self) -> AppsCatalog {
-        catalog_from(&self.apps, &self.last_used, self.generation)
+        catalog_from_with_games(&self.apps, &self.games, &self.frecency, &self.last_used, self.generation)
+    }
+
+    /// Top apps sorted by genuine frecency (`uses` + recency), uncapped by `MAX_RESULTS` so
+    /// Start Deck can filter out pinned apps and setup noise without running out of Most Used apps.
+    pub fn top_apps(&self, limit: usize) -> Vec<LauncherItem> {
+        let mut items = self.app_items("");
+        items.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
+        items.truncate(limit);
+        items
+    }
+
+    /// Records usage of an app by path, exe filename, display name, or alias (used for Dock
+    /// launches, game launches, and throttled foreground activations so Most Used Apps is accurate).
+    pub fn record_use(&mut self, ident: &str, weight: u32) -> bool {
+        let raw = ident.trim().trim_matches('"');
+        if raw.is_empty() || weight == 0 {
+            return false;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let base = lower.rsplit(['\\', '/']).next().unwrap_or(&lower);
+        let stem = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".lnk")).unwrap_or(base);
+        let found = self.apps.iter_mut().find(|a| {
+            a.path.eq_ignore_ascii_case(raw)
+                || a.subtitle.eq_ignore_ascii_case(raw)
+                || (!a.exe_name.is_empty() && a.exe_name == base)
+                || indexer::normalize(&a.name) == lower
+                || (!stem.is_empty() && indexer::normalize(&a.name) == stem)
+                || a.aliases.iter().any(|al| al == base || al == &lower)
+        });
+        let key = match found {
+            Some(app) => {
+                app.uses = app.uses.saturating_add(weight);
+                let key = indexer::normalize(&app.name);
+                self.frecency.insert(key.clone(), app.uses);
+                key
+            }
+            None => {
+                // Also track discovered games by name/exe so Most Used includes games.
+                let game_name = self.games.iter().find(|g| {
+                    g.name.eq_ignore_ascii_case(raw)
+                        || (!g.exe_name.is_empty() && g.exe_name.eq_ignore_ascii_case(base))
+                        || g.launch_uri.eq_ignore_ascii_case(raw)
+                }).map(|g| indexer::normalize(&g.name));
+                let Some(key) = game_name else { return false };
+                let next = self.frecency.get(&key).copied().unwrap_or(0).saturating_add(weight);
+                self.frecency.insert(key.clone(), next);
+                key
+            }
+        };
+        self.last_used.insert(key, unix_now());
+        let _ = indexer::save_frecency(&self.frecency);
+        true
     }
 
     /// Every installed app, A–Z (installers and uninstallers left out).
@@ -180,9 +230,9 @@ impl LauncherEngine {
         self.clipboard.entries()
     }
 
-    /// Ranked results for `query` with live config context (Everything/favorites), capped at [`MAX_RESULTS`].
+    /// Ranked results for `query` with live config context (native file index / favorites), capped at [`MAX_RESULTS`].
     ///
-    /// `f <query>` or `/<query>` searches files only, through Everything.
+    /// `f <query>` or `/<query>` searches files only, through AetherShell's native file index.
     pub fn search_with_config(&self, query: &str, cfg: &Config) -> Vec<LauncherItem> {
         self.search_full(query, cfg).0
     }
@@ -190,14 +240,16 @@ impl LauncherEngine {
     /// [`Self::search_with_config`] plus the inline answer card (calculation, currency, or a
     /// pending translation the host completes) that mirrors `items[0]`.
     pub fn search_full(&self, query: &str, cfg: &Config) -> (Vec<LauncherItem>, Option<LauncherAnswer>) {
-        let query_everything =
-            |q: &str, max: u32| aether_files::query_everything_sorted(q, max, EVERYTHING_SORT).unwrap_or_default();
-        let files: Option<FileQuery> =
-            if aether_files::is_everything_running() { Some(&query_everything) } else { None };
-        self.search_full_deep(query, cfg, files)
+        let snap = aether_files::global_index().snapshot();
+        let query_native = |q: &str, max: u32| -> Vec<EverythingResult> {
+            snap.search(q, None, max as usize).into_iter().map(Into::into).collect()
+        };
+        let files: Option<FileQuery> = (!snap.is_empty()).then_some(&query_native as FileQuery);
+        self.search_full_with_files(query, cfg, files)
     }
 
-    fn search_full_deep(
+    /// [`Self::search_full`] with a caller-supplied lock-free file backend (`None` while warming up).
+    pub fn search_full_with_files(
         &self,
         query: &str,
         cfg: &Config,
@@ -241,7 +293,7 @@ impl LauncherEngine {
         (Vec::new(), None)
     }
 
-    /// [`Self::search_with_config`] with an injectable file backend; `None` means Everything is not running.
+    /// [`Self::search_with_config`] with an injectable file backend; `None` means the native index is warming up.
     fn search_deep(&self, query: &str, cfg: &Config, files: Option<FileQuery>) -> Vec<LauncherItem> {
         let query = query.trim();
         if let Some(rest) = query.strip_prefix(':') {
@@ -257,7 +309,7 @@ impl LauncherEngine {
             return truncate(system_settings::search_or_quick(rest));
         }
         if let Some(rest) = file_query(query) {
-            let Some(find) = files else { return vec![start_everything_item()] };
+            let Some(find) = files else { return vec![indexing_files_item()] };
             return truncate(find(rest, FILE_SEARCH_RESULTS).into_iter().map(|r| file_item(r, 1000)).collect());
         }
 
@@ -266,9 +318,30 @@ impl LauncherEngine {
             return self.search_base(query, &home);
         }
 
-        let mut items = self.collect(query, &home);
+        let mut items = self.collect_with_cfg(query, &home, Some(cfg));
         items.extend(self.answer_items(query, cfg).0);
         items.extend(favorite_items(query, cfg));
+        // Direct `.exe` / executable path resolver: typing `foo.exe` or `C:\path\to\app.exe`
+        // ALWAYS surfaces the executable if it exists on disk, in App Paths, or on PATH.
+        if let Some(direct) = indexer::resolve_direct_exe(query) {
+            let dup = items.iter().any(|i| match &i.action {
+                LauncherAction::LaunchApp { path, .. } => {
+                    same_path(path, &direct.path)
+                        || (!direct.exe_name.is_empty()
+                            && path.to_ascii_lowercase().ends_with(&direct.exe_name))
+                }
+                _ => false,
+            });
+            if !dup {
+                items.push(LauncherItem {
+                    title: direct.name,
+                    subtitle: direct.subtitle,
+                    category: LauncherCategory::App,
+                    score: 1250,
+                    action: LauncherAction::LaunchApp { path: direct.path, args: None },
+                });
+            }
+        }
         if query.len() >= MIN_DEEP_QUERY {
             if let Some(find) = files {
                 let hits: Vec<_> = find(query, BLENDED_RESULTS)
@@ -301,6 +374,10 @@ impl LauncherEngine {
 
     /// Unranked calculator, command, setting, app, game and media hits.
     fn collect(&self, query: &str, home: &str) -> Vec<LauncherItem> {
+        self.collect_with_cfg(query, home, None)
+    }
+
+    fn collect_with_cfg(&self, query: &str, home: &str, cfg: Option<&Config>) -> Vec<LauncherItem> {
         let mut items = Vec::new();
         if let Some(calc) = calc::evaluate(query) {
             items.push(LauncherItem {
@@ -318,47 +395,122 @@ impl LauncherEngine {
             !settings.iter().any(|s| matches!(&s.action, LauncherAction::OpenSystemSetting(uri) if uri == target))
         }));
         items.extend(settings);
-        items.extend(self.app_items(query));
-        items.extend(self.game_items(query));
+        let games = self.game_items(query, cfg.map(|c| &c.gaming.direct_launch_overrides));
+        // Dedupe Desktop/Start Menu game shortcuts when we have a direct-launch discovered game entry.
+        items.extend(self.app_items(query).into_iter().filter(|a| {
+            !games.iter().any(|g| g.title.eq_ignore_ascii_case(&a.title))
+        }));
+        items.extend(games);
         items.extend(media::search(query, &self.media));
         items
     }
 
-    fn game_items(&self, query: &str) -> Vec<LauncherItem> {
+    fn game_items(&self, query: &str, overrides: Option<&HashMap<String, bool>>) -> Vec<LauncherItem> {
         if query.is_empty() {
             return Vec::new();
         }
+        let q_lower = query.trim().to_ascii_lowercase();
+        let q_no_exe = q_lower.strip_suffix(".exe").map(str::trim).filter(|s| !s.is_empty());
         self.games
             .iter()
             .filter_map(|game| {
-                let score = score_match(query, &game.name)?;
-                let launcher = match game.launcher {
-                    GameLauncherKind::Steam => "Steam",
-                    GameLauncherKind::Epic => "Epic Games",
-                    GameLauncherKind::HoYoPlay => "HoYoPlay",
-                    GameLauncherKind::Custom => "Game",
+                let mut best = score_match(query, &game.name);
+                if let Some(q2) = q_no_exe {
+                    best = best.max(score_match(q2, &game.name).map(|s| s + 50));
+                }
+                if !game.exe_name.is_empty() {
+                    let exe_l = game.exe_name.to_ascii_lowercase();
+                    if exe_l == q_lower {
+                        best = best.max(Some(1200));
+                    } else if let Some(s) = score_match(query, &exe_l) {
+                        best = best.max(Some(s));
+                    }
+                    if let Some(stem) = exe_l.strip_suffix(".exe") {
+                        if let Some(s) = score_match(query, stem) {
+                            best = best.max(Some(s));
+                        }
+                    }
+                }
+                let score = best?;
+                let launcher = game.launcher.label();
+                let (target, direct) = game_target(game, overrides)?;
+                let subtitle = if direct {
+                    format!("{launcher}  ·  Direct launch")
+                } else {
+                    format!("{launcher}  ·  Enter to play")
                 };
                 Some(LauncherItem {
                     title: game.name.clone(),
-                    subtitle: format!("{launcher}  ·  Enter to play"),
+                    subtitle,
                     category: LauncherCategory::Game,
-                    score,
-                    action: LauncherAction::LaunchGame(game_target(game)?),
+                    score: score + 25,
+                    action: LauncherAction::LaunchGame(target),
                 })
             })
             .collect()
     }
 
     fn app_items(&self, query: &str) -> Vec<LauncherItem> {
+        let q_trim = query.trim();
+        let q_lower = q_trim.to_ascii_lowercase();
+        let q_no_exe = q_lower.strip_suffix(".exe").map(str::trim).filter(|s| !s.is_empty());
+        let now = unix_now();
         self.apps
             .iter()
             .filter_map(|app| {
-                let fuzzy = score_match(query, &app.name)?;
+                let key = indexer::normalize(&app.name);
+                let recency = self.last_used.get(&key).copied().map_or(0, |t| recency_bonus(now, t));
+                if q_trim.is_empty() {
+                    return Some(LauncherItem {
+                        title: app.name.clone(),
+                        subtitle: app.subtitle.clone(),
+                        category: LauncherCategory::App,
+                        score: frecency_bonus(app.uses) + recency,
+                        action: LauncherAction::LaunchApp { path: app.path.clone(), args: None },
+                    });
+                }
+                let mut best = score_match(q_trim, &app.name);
+                // Match against exact / fuzzy `.exe` filename and its stem.
+                if !app.exe_name.is_empty() {
+                    if app.exe_name == q_lower {
+                        best = best.max(Some(1200));
+                    } else if let Some(s) = score_match(q_trim, &app.exe_name) {
+                        best = best.max(Some(s));
+                    }
+                    if let Some(stem) = app.exe_name.strip_suffix(".exe") {
+                        if stem == q_lower {
+                            best = best.max(Some(1100));
+                        } else if let Some(s) = score_match(q_trim, stem) {
+                            best = best.max(Some(s));
+                        }
+                    }
+                }
+                // Match `.exe`-stripped query against app name (e.g. `discord.exe` -> `Discord`).
+                if let Some(q2) = q_no_exe {
+                    if indexer::normalize(&app.name) == q2 {
+                        best = best.max(Some(1150));
+                    } else if let Some(s) = score_match(q2, &app.name) {
+                        best = best.max(Some(s));
+                    }
+                }
+                // Match against registered aliases (`wt.exe`, `vscode`, `chrome.exe`, etc.).
+                for alias in &app.aliases {
+                    if alias == &q_lower {
+                        best = best.max(Some(1180));
+                    } else if let Some(s) = score_match(q_trim, alias) {
+                        best = best.max(Some(s));
+                    } else if let Some(q2) = q_no_exe {
+                        if alias == q2 {
+                            best = best.max(Some(1120));
+                        }
+                    }
+                }
+                let fuzzy = best?;
                 Some(LauncherItem {
                     title: app.name.clone(),
                     subtitle: app.subtitle.clone(),
                     category: LauncherCategory::App,
-                    score: fuzzy + frecency_bonus(app.uses),
+                    score: fuzzy + frecency_bonus(app.uses) + (recency / 2),
                     action: LauncherAction::LaunchApp { path: app.path.clone(), args: None },
                 })
             })
@@ -433,7 +585,8 @@ impl LauncherEngine {
                 aether_files::open_in_file_manager(manager, path, false).map(|_| format!("Opened {path}"))
             }
             LauncherAction::StartEverything => {
-                aether_files::start_everything(&cfg.everything_exe).map(|_| "Started Everything".into())
+                aether_files::global_index().request_rescan();
+                Ok("Rebuilding native file index".into())
             }
             LauncherAction::LaunchLocalSend => {
                 shell_open(&cfg.localsend_exe, None).map(|_| "Launched LocalSend".into())
@@ -477,21 +630,42 @@ impl LauncherEngine {
     }
 }
 
-/// What `LaunchGame` opens: the storefront URI, or the game's own executable.
-fn game_target(game: &DiscoveredGame) -> Option<String> {
+/// What `LaunchGame` opens: `(target, is_direct_exe)` honoring `prefer_direct_exe` and per-game
+/// user overrides so games skip their storefront launcher whenever supported.
+fn game_target(game: &DiscoveredGame, overrides: Option<&HashMap<String, bool>>) -> Option<(String, bool)> {
+    let want_direct = overrides.and_then(|m| m.get(&game.id).copied()).unwrap_or(game.prefer_direct_exe);
+    if want_direct && !game.exe_path.trim().is_empty() {
+        return Some((game.exe_path.clone(), true));
+    }
     if !game.launch_uri.trim().is_empty() {
-        return Some(game.launch_uri.clone());
+        let is_uri = game.launch_uri.contains("://") || game.launch_uri.to_ascii_lowercase().starts_with("shell:");
+        return Some((game.launch_uri.clone(), !is_uri));
+    }
+    if !game.exe_path.trim().is_empty() {
+        return Some((game.exe_path.clone(), true));
     }
     if game.install_dir.is_empty() || game.exe_name.is_empty() {
         return None;
     }
     let exe = std::path::Path::new(&game.install_dir).join(&game.exe_name);
-    Some(exe.to_string_lossy().into_owned())
+    Some((exe.to_string_lossy().into_owned(), true))
 }
 
 /// Logarithmic-ish bonus so heavy use helps without drowning fuzzy relevance.
 fn frecency_bonus(uses: u32) -> i32 {
     (uses.min(50) as i32) * 8
+}
+
+/// Mild recency decay bonus for empty-query Most Used ordering.
+fn recency_bonus(now: u64, last_used: u64) -> i32 {
+    let age = now.saturating_sub(last_used);
+    match age {
+        0..3_600 => 48,        // last hour
+        3_600..86_400 => 32,   // last day
+        86_400..604_800 => 18, // last week
+        604_800..2_592_000 => 8,
+        _ => 2,
+    }
 }
 
 fn truncate(mut items: Vec<LauncherItem>) -> Vec<LauncherItem> {
@@ -541,10 +715,10 @@ fn file_item(result: EverythingResult, score: i32) -> LauncherItem {
     }
 }
 
-fn start_everything_item() -> LauncherItem {
+fn indexing_files_item() -> LauncherItem {
     LauncherItem {
-        title: "Start Everything Search".into(),
-        subtitle: "Everything is not running  ·  Enter to start".into(),
+        title: "Indexing files…".into(),
+        subtitle: "Native file index is warming up  ·  Enter to refresh".into(),
         category: LauncherCategory::Command,
         score: 1000,
         action: LauncherAction::StartEverything,
@@ -716,6 +890,8 @@ pub struct CatalogApp {
     pub packaged: bool,
     /// Unix seconds of the last launch through AetherShell.
     pub last_used: Option<u64>,
+    /// Accumulated launch / foreground-use count for Most Used ranking.
+    pub uses: u32,
 }
 
 /// Installed apps A–Z with launch history; cheap to clone into the UI.
@@ -739,6 +915,22 @@ impl AppsCatalog {
         recent
     }
 
+    /// Most used apps ranked by frecency (uses + recency), at most `limit`.
+    pub fn most_used_apps(&self, limit: usize, now: u64) -> Vec<&CatalogApp> {
+        let mut used: Vec<&CatalogApp> = self.apps.iter().filter(|a| a.uses > 0 || a.last_used.is_some()).collect();
+        used.sort_by(|a, b| {
+            let score = |x: &CatalogApp| {
+                (x.uses.min(500) as i32) * 10 + x.last_used.map_or(0, |t| recency_bonus(now, t))
+            };
+            score(b)
+                .cmp(&score(a))
+                .then_with(|| b.last_used.cmp(&a.last_used))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        used.truncate(limit);
+        used
+    }
+
     /// The app launched by `target` (case-insensitive).
     pub fn find(&self, target: &str) -> Option<&CatalogApp> {
         self.apps.iter().find(|a| a.target.eq_ignore_ascii_case(target))
@@ -755,16 +947,53 @@ pub fn is_packaged_target(target: &str) -> bool {
 
 /// A–Z catalog of `apps` (installers and uninstallers left out) with `last_used` history.
 pub fn catalog_from(apps: &[AppEntry], last_used: &HashMap<String, u64>, generation: u64) -> AppsCatalog {
+    catalog_from_with_games(apps, &[], &HashMap::new(), last_used, generation)
+}
+
+/// A–Z catalog of `apps` plus discovered `games` (for the App Drawer).
+pub fn catalog_from_with_games(
+    apps: &[AppEntry],
+    games: &[DiscoveredGame],
+    frecency: &HashMap<String, u32>,
+    last_used: &HashMap<String, u64>,
+    generation: u64,
+) -> AppsCatalog {
     let mut out: Vec<CatalogApp> = apps
         .iter()
         .filter(|a| !indexer::is_setup_noise(&a.name, &a.subtitle) && !indexer::is_setup_noise(&a.name, &a.path))
-        .map(|a| CatalogApp {
-            name: a.name.clone(),
-            target: a.path.clone(),
-            packaged: is_packaged_target(&a.path),
-            last_used: last_used.get(&indexer::normalize(&a.name)).copied(),
+        .map(|a| {
+            let key = indexer::normalize(&a.name);
+            CatalogApp {
+                name: a.name.clone(),
+                target: a.path.clone(),
+                packaged: is_packaged_target(&a.path),
+                last_used: last_used.get(&key).copied(),
+                uses: a.uses.max(frecency.get(&key).copied().unwrap_or(0)),
+            }
         })
         .collect();
+    for game in games {
+        let Some((target, direct)) = game_target(game, None) else { continue };
+        let key = indexer::normalize(&game.name);
+        if key.is_empty() {
+            continue;
+        }
+        // Prefer our direct-launch executable over a Start Menu / Desktop launcher shortcut of the same game.
+        if let Some(pos) = out.iter().position(|a| a.name.eq_ignore_ascii_case(&game.name)) {
+            if direct {
+                out[pos].target = target;
+                out[pos].packaged = false;
+            }
+            continue;
+        }
+        out.push(CatalogApp {
+            name: game.name.clone(),
+            target,
+            packaged: false,
+            last_used: last_used.get(&key).copied(),
+            uses: frecency.get(&key).copied().unwrap_or(0),
+        });
+    }
     out.sort_by_cached_key(|a| (a.name.to_lowercase(), a.target.to_lowercase()));
     out.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name));
     AppsCatalog { apps: out, generation }
@@ -871,25 +1100,25 @@ mod tests {
     fn answers_mirror_calc_currency_and_translation() {
         let e = engine();
         let c = cfg();
-        let (items, answer) = e.search_full_deep("2+2", &c, None);
+        let (items, answer) = e.search_full_with_files("2+2", &c, None);
         assert_eq!(items[0].category, LauncherCategory::Calculator);
         let a = answer.unwrap();
         assert_eq!((a.kind, a.result.as_str()), (AnswerKind::Calculation, "4"));
 
-        let (items, answer) = e.search_full_deep("100 usd to eur", &c, None);
+        let (items, answer) = e.search_full_with_files("100 usd to eur", &c, None);
         assert_eq!(items[0].category, LauncherCategory::Currency);
         assert_eq!(items[0].score, i32::MAX);
         assert_eq!(answer.unwrap().kind, AnswerKind::Currency);
-        assert_eq!(e.search_full_deep("5 in to cm", &c, None).1.unwrap().kind, AnswerKind::Calculation);
+        assert_eq!(e.search_full_with_files("5 in to cm", &c, None).1.unwrap().kind, AnswerKind::Calculation);
 
-        let (items, answer) = e.search_full_deep("tr hello to ja", &c, None);
+        let (items, answer) = e.search_full_with_files("tr hello to ja", &c, None);
         assert_eq!(items[0].category, LauncherCategory::Translation);
         assert_eq!(items[0].action, LauncherAction::CopyText(String::new()));
         assert!(matches!(items[1].action, LauncherAction::OpenUrl(_)));
         assert!(answer.unwrap().pending);
 
-        assert!(e.search_full_deep(":fire", &c, None).1.is_none());
-        assert!(e.search_full_deep("hello world", &c, None).1.is_none());
+        assert!(e.search_full_with_files(":fire", &c, None).1.is_none());
+        assert!(e.search_full_with_files("hello world", &c, None).1.is_none());
     }
 
     #[test]
@@ -899,7 +1128,7 @@ mod tests {
         c.launcher_web.fx_enabled = false;
         c.launcher_web.translate_enabled = false;
         for q in ["100 usd to eur", "tr hello to ja"] {
-            let (items, answer) = e.search_full_deep(q, &c, None);
+            let (items, answer) = e.search_full_with_files(q, &c, None);
             assert!(answer.is_none(), "{q}");
             assert!(items.iter().all(|i| !matches!(i.category, LauncherCategory::Currency | LauncherCategory::Translation)));
         }
@@ -908,7 +1137,7 @@ mod tests {
         t.rates.insert("EUR".into(), 0.5);
         e2.set_fx(t);
         assert_eq!(e2.fx().rates["EUR"], 0.5);
-        assert_eq!(e2.search_full_deep("10 usd to eur", &cfg(), None).0[0].title, "= 5.00 EUR");
+        assert_eq!(e2.search_full_with_files("10 usd to eur", &cfg(), None).0[0].title, "= 5.00 EUR");
     }
 
     #[test]
@@ -933,7 +1162,7 @@ mod tests {
     fn apps_weighted_by_frecency() {
         let mut e = engine();
         for (name, uses) in [("Steam Tools", 0), ("Steam", 0), ("Stellarium", 40)] {
-            e.apps.push(AppEntry { name: name.into(), path: name.into(), subtitle: String::new(), uses });
+            e.apps.push(AppEntry::new(name.into(), name.into(), String::new(), uses));
         }
         let items = e.search("ste");
         assert_eq!(items[0].title, "Stellarium");
@@ -969,11 +1198,11 @@ mod tests {
     }
 
     #[test]
-    fn file_prefix_offers_to_start_everything() {
+    fn file_prefix_shows_indexing_state_when_index_is_warming() {
         for q in ["f report", "/report"] {
             let items = engine().search_deep(q, &cfg(), None);
             assert_eq!(items.len(), 1);
-            assert_eq!(items[0].title, "Start Everything Search");
+            assert_eq!(items[0].title, "Indexing files…");
             assert_eq!(items[0].action, LauncherAction::StartEverything);
         }
         let regular = engine().search_deep("report", &cfg(), None);
@@ -999,7 +1228,7 @@ mod tests {
     #[test]
     fn blended_files_rank_below_apps_and_commands() {
         let mut e = engine();
-        e.apps.push(AppEntry { name: "Metrics Viewer".into(), path: "m".into(), subtitle: String::new(), uses: 0 });
+        e.apps.push(AppEntry::new("Metrics Viewer".into(), "m".into(), String::new(), 0));
         let find = |_: &str, max: u32| {
             assert_eq!(max, 5);
             (0..5).map(|i| hit(&format!("metrics{i}.csv"), false)).collect()
@@ -1099,7 +1328,7 @@ mod tests {
     fn direct_controls_rank_first() {
         use LauncherAction as A;
         let mut e = engine();
-        e.apps.push(AppEntry { name: "Scroll 6 Pro".into(), path: "s".into(), subtitle: String::new(), uses: 50 });
+        e.apps.push(AppEntry::new("Scroll 6 Pro".into(), "s".into(), String::new(), 50));
         let cases = [
             ("scroll page", A::AdjustMouseScroll(u32::MAX)),
             ("scroll 6", A::AdjustMouseScroll(6)),
@@ -1145,7 +1374,7 @@ mod tests {
             launch_uri: uri.into(),
             install_dir: dir.into(),
             exe_name: "game.exe".into(),
-            launcher: GameLauncherKind::Steam,
+            launcher: aether_types::GameLauncherKind::Steam,
             ..DiscoveredGame::default()
         };
         e.set_games(vec![
@@ -1203,7 +1432,7 @@ mod tests {
 
     #[test]
     fn catalog_is_a_to_z_with_recents_and_packaged_flags() {
-        let app = |name: &str, path: &str| AppEntry { name: name.into(), path: path.into(), subtitle: String::new(), uses: 0 };
+        let app = |name: &str, path: &str| AppEntry::new(name.into(), path.into(), String::new(), 0);
         let apps = vec![
             app("zed", r"C:\Users\me\zed.lnk"),
             app("Calculator", r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
@@ -1239,7 +1468,7 @@ mod tests {
         let e = engine();
         let quick = e.search_deep("#", &cfg(), None);
         assert!(!quick.is_empty() && quick.iter().all(|i| i.category == LauncherCategory::Settings));
-        assert!(e.search_full_deep("#display", &cfg(), None).1.is_none());
+        assert!(e.search_full_with_files("#display", &cfg(), None).1.is_none());
     }
 
     #[test]
@@ -1248,5 +1477,36 @@ mod tests {
         assert!(run_as_admin("  ").is_err());
         assert_eq!(display_name(r"C:\Users\me\Tools\Zed.lnk"), "Zed");
         assert_eq!(display_name(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), "Microsoft.WindowsCalculator");
+    }
+
+    #[test]
+    fn exe_suffix_and_aliases_find_apps_and_games() {
+        let mut e = engine();
+        e.apps.push(AppEntry::new(
+            "Visual Studio Code".into(),
+            r"C:\Start\Visual Studio Code.lnk".into(),
+            r"C:\Users\u\AppData\Local\Programs\Microsoft VS Code\Code.exe".into(),
+            0,
+        ));
+        e.apps.push(AppEntry::new(
+            "Discord".into(),
+            r"C:\Start\Discord.lnk".into(),
+            r"C:\Users\u\AppData\Local\Discord\Update.exe".into(),
+            0,
+        ));
+        assert_eq!(e.search("code.exe")[0].title, "Visual Studio Code");
+        assert_eq!(e.search("vscode")[0].title, "Visual Studio Code");
+        assert_eq!(e.search("discord.exe")[0].title, "Discord");
+
+        e.set_games(vec![DiscoveredGame {
+            name: "Genshin Impact".into(),
+            install_dir: r"D:\Games\Genshin Impact".into(),
+            exe_name: "GenshinImpact.exe".into(),
+            launcher: aether_types::GameLauncherKind::HoYoPlay,
+            ..DiscoveredGame::default()
+        }]);
+        assert_eq!(e.search("GenshinImpact.exe")[0].title, "Genshin Impact");
+        // Discovered games also appear in the App Drawer catalog.
+        assert!(e.catalog().apps.iter().any(|a| a.name == "Genshin Impact"));
     }
 }

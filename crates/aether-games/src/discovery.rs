@@ -1,28 +1,78 @@
 //! Installed-game discovery. Read-only: local manifests, HKCU registry values and folder listings.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use aether_types::{DiscoveredGame, GameLauncherKind, GamingConfig};
 use serde::Deserialize;
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
-    RRF_RT_REG_SZ,
+    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_SAM_FLAGS, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
+
+const DRIVE_FIXED_TYPE: u32 = 3;
 
 /// Discover installed games across supported launchers and custom paths.
 ///
 /// Sorted by name. A folder claimed by several sources is reported once, preferring
-/// Steam, then Epic, HoYoPlay and custom directories.
+/// direct-launch native stores (HoYoPlay, Kuro, Hypergryph), then Steam, Epic, GOG, Xbox,
+/// Riot, Battle.net, Ubisoft, EA, and custom directories.
 pub fn discover_games(cfg: &GamingConfig) -> Vec<DiscoveredGame> {
-    let mut games = discover_steam();
+    let mut games = discover_hoyoplay();
+    games.extend(discover_kuro());
+    games.extend(discover_hypergryph());
+    games.extend(discover_steam());
     games.extend(discover_epic());
-    games.extend(discover_hoyoplay());
+    games.extend(discover_gog());
+    games.extend(discover_xbox());
+    games.extend(discover_riot());
+    games.extend(discover_battlenet());
+    games.extend(discover_ubisoft());
+    games.extend(discover_ea());
     games.extend(discover_custom(&cfg.extra_game_dirs));
     dedupe_and_sort(games)
+}
+
+/// Resolves the effective `(target, working_dir, launch_args)` for launching `game`, respecting
+/// user per-game `direct_launch_overrides` and `game.prefer_direct_exe`.
+pub fn resolve_launch_target(
+    game: &DiscoveredGame,
+    overrides: &HashMap<String, bool>,
+) -> (String, Option<String>, Option<String>) {
+    let want_direct = overrides.get(&game.id).copied().unwrap_or(game.prefer_direct_exe);
+    let direct_ready = want_direct && !game.exe_path.trim().is_empty();
+    let args = (!game.launch_args.trim().is_empty()).then(|| game.launch_args.clone());
+    if direct_ready {
+        let cwd = if !game.working_dir.trim().is_empty() {
+            Some(game.working_dir.clone())
+        } else {
+            Path::new(&game.exe_path).parent().map(path_string)
+        };
+        return (game.exe_path.clone(), cwd, args);
+    }
+    if !game.launch_uri.trim().is_empty() {
+        let is_uri = game.launch_uri.contains("://")
+            || game.launch_uri.to_ascii_lowercase().starts_with("shell:");
+        if is_uri {
+            return (game.launch_uri.clone(), None, None);
+        }
+        let cwd = if !game.working_dir.trim().is_empty() {
+            Some(game.working_dir.clone())
+        } else {
+            Path::new(&game.launch_uri).parent().map(path_string)
+        };
+        return (game.launch_uri.clone(), cwd, args);
+    }
+    let cwd = if !game.working_dir.trim().is_empty() {
+        Some(game.working_dir.clone())
+    } else {
+        Path::new(&game.exe_path).parent().map(path_string)
+    };
+    (game.exe_path.clone(), cwd, args)
 }
 
 fn dedupe_and_sort(mut games: Vec<DiscoveredGame>) -> Vec<DiscoveredGame> {
@@ -243,14 +293,21 @@ fn steam_library_games(library: &Path) -> Vec<DiscoveredGame> {
                 return None;
             }
             let exe = find_game_exe(&dir, &m.name);
+            let exe_path = exe.as_deref().map(path_string).unwrap_or_default();
+            let working_dir = exe.as_deref().and_then(Path::parent).map(path_string).unwrap_or_else(|| path_string(&dir));
+            let direct = !exe_path.is_empty() && !has_anticheat_bootstrap(&dir);
             Some(DiscoveredGame {
                 id: format!("steam:{}", m.app_id),
                 launch_uri: format!("steam://rungameid/{}", m.app_id),
                 exe_name: exe.as_deref().map(file_name).unwrap_or_default(),
-                icon_path: exe.as_deref().map(path_string),
+                exe_path: exe_path.clone(),
+                working_dir,
+                launch_args: String::new(),
+                icon_path: (!exe_path.is_empty()).then_some(exe_path),
                 install_dir: path_string(&dir),
                 name: m.name,
                 launcher: GameLauncherKind::Steam,
+                prefer_direct_exe: direct,
             })
         })
         .collect()
@@ -305,6 +362,15 @@ pub fn parse_epic_manifest(json: &str) -> Option<DiscoveredGame> {
     }
     let exe = (!item.launch_executable.is_empty())
         .then(|| Path::new(&item.install_location).join(&item.launch_executable));
+    let exe_path = exe.as_deref().map(path_string).unwrap_or_default();
+    let working_dir = exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(path_string)
+        .unwrap_or_else(|| path_string(Path::new(&item.install_location)));
+    let install_path = Path::new(&item.install_location);
+    let direct = !exe_path.is_empty()
+        && (!install_path.is_dir() || !has_anticheat_bootstrap(install_path));
     Some(DiscoveredGame {
         id: format!("epic:{}", item.app_name),
         launch_uri: format!(
@@ -312,10 +378,14 @@ pub fn parse_epic_manifest(json: &str) -> Option<DiscoveredGame> {
             percent_encode(&item.app_name)
         ),
         exe_name: exe.as_deref().map(file_name).unwrap_or_default(),
-        icon_path: exe.as_deref().map(path_string),
-        install_dir: path_string(Path::new(&item.install_location)),
+        exe_path: exe_path.clone(),
+        working_dir,
+        launch_args: String::new(),
+        icon_path: (!exe_path.is_empty()).then_some(exe_path),
+        install_dir: path_string(install_path),
         name: if item.display_name.is_empty() { item.app_name } else { item.display_name },
         launcher: GameLauncherKind::Epic,
+        prefer_direct_exe: direct,
     })
 }
 
@@ -368,14 +438,20 @@ fn hoyo_game(dir: &Path, biz: Option<String>, icon: Option<String>) -> Option<Di
     let exe = files_in(dir).find(|p| hoyo_title_by_exe(&file_name(p)).is_some() && p.is_file())?;
     let exe_name = file_name(&exe);
     let (prefix, name) = hoyo_title_by_exe(&exe_name)?;
+    let exe_path = path_string(&exe);
+    let working_dir = exe.parent().map(path_string).unwrap_or_else(|| path_string(dir));
     Some(DiscoveredGame {
         id: format!("hoyoplay:{}", biz.unwrap_or_else(|| prefix.into())),
         name: name.into(),
         exe_name,
+        exe_path: exe_path.clone(),
+        working_dir,
+        launch_args: String::new(),
         install_dir: path_string(dir),
-        launch_uri: path_string(&exe),
-        icon_path: icon.filter(|i| Path::new(i).is_file()).or_else(|| Some(path_string(&exe))),
+        launch_uri: exe_path.clone(),
+        icon_path: icon.filter(|i| Path::new(i).is_file()).or(Some(exe_path)),
         launcher: GameLauncherKind::HoYoPlay,
+        prefer_direct_exe: true,
     })
 }
 
@@ -398,10 +474,388 @@ fn discover_hoyoplay() -> Vec<DiscoveredGame> {
     games
 }
 
+// ---- Kuro Games (Wuthering Waves, Punishing: Gray Raven) -----------------------------------
+
+const KURO_GAMES: &[(&str, &str, &[&str])] = &[
+    (
+        "wuwa",
+        "Wuthering Waves",
+        &[
+            r"Wuthering Waves Game\Client\Binaries\Win64\Client-Win64-Shipping.exe",
+            r"Client\Binaries\Win64\Client-Win64-Shipping.exe",
+            r"Wuthering Waves Game\Wuthering Waves.exe",
+            "Wuthering Waves.exe",
+        ],
+    ),
+    (
+        "pgr",
+        "Punishing: Gray Raven",
+        &[r"Punishing Gray Raven Game\PGR.exe", "PGR.exe"],
+    ),
+];
+
+fn kuro_game_from_dir(dir: &Path) -> Option<DiscoveredGame> {
+    for &(slug, title, rels) in KURO_GAMES {
+        for rel in rels {
+            let exe = dir.join(rel);
+            if exe.is_file() {
+                let exe_path = path_string(&exe);
+                let working_dir = exe.parent().map(path_string).unwrap_or_else(|| path_string(dir));
+                return Some(DiscoveredGame {
+                    id: format!("kuro:{slug}"),
+                    name: title.into(),
+                    exe_name: file_name(&exe),
+                    exe_path: exe_path.clone(),
+                    working_dir,
+                    launch_args: String::new(),
+                    install_dir: path_string(dir),
+                    launch_uri: exe_path.clone(),
+                    icon_path: Some(exe_path),
+                    launcher: GameLauncherKind::Kuro,
+                    prefer_direct_exe: true,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn discover_kuro() -> Vec<DiscoveredGame> {
+    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+    for entry in read_uninstall_entries() {
+        let lower_name = entry.display_name.to_ascii_lowercase();
+        let lower_pub = entry.publisher.to_ascii_lowercase();
+        if lower_name.contains("wuthering waves")
+            || lower_name.contains("punishing")
+            || lower_pub.contains("kuro")
+        {
+            if !entry.install_location.is_empty() {
+                dirs_to_check.push(PathBuf::from(&entry.install_location));
+            }
+        }
+    }
+    for drive in fixed_drives() {
+        for sub in ["Wuthering Waves", r"Games\Wuthering Waves", r"Kuro Games\Wuthering Waves"] {
+            let p = drive.join(sub);
+            if p.is_dir() {
+                dirs_to_check.push(p);
+            }
+        }
+    }
+    dirs_to_check.iter().filter_map(|d| kuro_game_from_dir(d)).collect()
+}
+
+// ---- Hypergryph / Gryphline (Arknights: Endfield) ------------------------------------------
+
+const HYPERGRYPH_GAMES: &[(&str, &str, &[&str])] = &[
+    ("endfield", "Arknights: Endfield", &[r"Endfield Game\Endfield.exe", "Endfield.exe"]),
+    ("exastris", "Ex Astris", &["ExAstris.exe"]),
+];
+
+fn hypergryph_game_from_dir(dir: &Path) -> Option<DiscoveredGame> {
+    for &(slug, title, rels) in HYPERGRYPH_GAMES {
+        for rel in rels {
+            let exe = dir.join(rel);
+            if exe.is_file() {
+                let exe_path = path_string(&exe);
+                let working_dir = exe.parent().map(path_string).unwrap_or_else(|| path_string(dir));
+                return Some(DiscoveredGame {
+                    id: format!("hypergryph:{slug}"),
+                    name: title.into(),
+                    exe_name: file_name(&exe),
+                    exe_path: exe_path.clone(),
+                    working_dir,
+                    launch_args: String::new(),
+                    install_dir: path_string(dir),
+                    launch_uri: exe_path.clone(),
+                    icon_path: Some(exe_path),
+                    launcher: GameLauncherKind::Hypergryph,
+                    prefer_direct_exe: true,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn discover_hypergryph() -> Vec<DiscoveredGame> {
+    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+    for entry in read_uninstall_entries() {
+        let lower_name = entry.display_name.to_ascii_lowercase();
+        let lower_pub = entry.publisher.to_ascii_lowercase();
+        if lower_name.contains("endfield") || lower_pub.contains("gryphline") || lower_pub.contains("hypergryph") {
+            if !entry.install_location.is_empty() {
+                dirs_to_check.push(PathBuf::from(&entry.install_location));
+            }
+        }
+    }
+    for key_base in [r"Software\GRYPHLINE", r"Software\Hypergryph"] {
+        visit_keys(key_base, 4, &mut |key| {
+            for val in ["InstallPath", "GameInstallPath", "Path"] {
+                if let Some(p) = reg_string(key, val).filter(|s| !s.is_empty()) {
+                    dirs_to_check.push(PathBuf::from(p));
+                }
+            }
+        });
+    }
+    dirs_to_check.iter().filter_map(|d| hypergryph_game_from_dir(d)).collect()
+}
+
+// ---- GOG Galaxy ----------------------------------------------------------------------------
+
+fn discover_gog() -> Vec<DiscoveredGame> {
+    let mut games = Vec::new();
+    let base = r"SOFTWARE\WOW6432Node\GOG.com\Games";
+    for sub in subkeys_in(HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY, base) {
+        let key = format!(r"{base}\{sub}");
+        let read = |v| reg_string_in(HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY, &key, v);
+        let Some(name) = read("gameName").filter(|s| !s.is_empty()) else { continue };
+        let install_dir = read("path").unwrap_or_default();
+        let exe_raw = read("exe").unwrap_or_default();
+        let exe_path = if !exe_raw.is_empty() && Path::new(&exe_raw).is_file() {
+            exe_raw
+        } else if !install_dir.is_empty() {
+            find_game_exe(Path::new(&install_dir), &name).as_deref().map(path_string).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if exe_path.is_empty() {
+            continue;
+        }
+        let working_dir = read("workingDir")
+            .filter(|s| !s.is_empty())
+            .or_else(|| Path::new(&exe_path).parent().map(path_string))
+            .unwrap_or_else(|| install_dir.clone());
+        let launch_args = read("launchParam").unwrap_or_default();
+        games.push(DiscoveredGame {
+            id: format!("gog:{sub}"),
+            name,
+            exe_name: file_name(Path::new(&exe_path)),
+            exe_path: exe_path.clone(),
+            working_dir,
+            launch_args,
+            install_dir,
+            launch_uri: exe_path.clone(),
+            icon_path: Some(exe_path),
+            launcher: GameLauncherKind::Gog,
+            prefer_direct_exe: true,
+        });
+    }
+    games
+}
+
+// ---- Xbox / Game Pass (`<Drive>:\XboxGames\*\Content\MicrosoftGame.config`) ----------------
+
+/// Parses `<DisplayName>` / `DefaultDisplayName` and `<Executable Name="..."/>` from a GDK
+/// `MicrosoftGame.config` XML file without pulling in an XML crate.
+pub fn parse_xbox_game_config(xml: &str) -> Option<(String, String)> {
+    let attr = |tag_hint: &str, name: &str| -> Option<String> {
+        let pos = xml.find(tag_hint)?;
+        let tail = &xml[pos..xml.len().min(pos + 2048)];
+        let pat = format!("{name}=\"");
+        let start = tail.find(&pat)? + pat.len();
+        let end = tail[start..].find('"')?;
+        let val = tail[start..start + end].trim();
+        (!val.is_empty()).then(|| val.to_string())
+    };
+    let exe = attr("<Executable", "Name")?;
+    let title = attr("<ShellVisuals", "DefaultDisplayName")
+        .or_else(|| attr("<Identity", "Name"))
+        .unwrap_or_else(|| {
+            Path::new(&exe).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.clone())
+        });
+    Some((title, exe))
+}
+
+fn discover_xbox() -> Vec<DiscoveredGame> {
+    let mut games = Vec::new();
+    for drive in fixed_drives() {
+        let root = drive.join("XboxGames");
+        if !root.is_dir() {
+            continue;
+        }
+        for folder in files_in(&root).filter(|p| p.is_dir()) {
+            let content = folder.join("Content");
+            let cfg_path = content.join("MicrosoftGame.config");
+            let Some(xml) = read_text(&cfg_path) else { continue };
+            let Some((name, exe_rel)) = parse_xbox_game_config(&xml) else { continue };
+            let exe = content.join(&exe_rel);
+            let exe_path = if exe.is_file() {
+                path_string(&exe)
+            } else {
+                find_game_exe(&content, &name).as_deref().map(path_string).unwrap_or_default()
+            };
+            if exe_path.is_empty() {
+                continue;
+            }
+            let working_dir = Path::new(&exe_path).parent().map(path_string).unwrap_or_else(|| path_string(&content));
+            games.push(DiscoveredGame {
+                id: format!("xbox:{}", alnum(&name)),
+                name,
+                exe_name: file_name(Path::new(&exe_path)),
+                exe_path: exe_path.clone(),
+                working_dir,
+                launch_args: String::new(),
+                install_dir: path_string(&folder),
+                launch_uri: exe_path.clone(),
+                icon_path: Some(exe_path),
+                launcher: GameLauncherKind::Xbox,
+                prefer_direct_exe: true,
+            });
+        }
+    }
+    games
+}
+
+// ---- Riot Games ----------------------------------------------------------------------------
+
+fn discover_riot() -> Vec<DiscoveredGame> {
+    let Some(data) = env_dir("ProgramData") else { return Vec::new() };
+    let installs_path = data.join(r"Riot Games\RiotClientInstalls.json");
+    let client_exe = read_text(&installs_path)
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            ["rc_live", "rc_default", "rc_beta"]
+                .iter()
+                .find_map(|k| v.get(k)?.as_str().map(str::to_string))
+        })
+        .filter(|p| Path::new(p).is_file());
+
+    let mut games = Vec::new();
+    let known = [
+        ("valorant", "VALORANT", "valorant", "VALORANT-Win64-Shipping.exe"),
+        ("league_of_legends", "League of Legends", "league_of_legends", "LeagueClient.exe"),
+        ("2xko", "2XKO", "lion", "2XKO.exe"),
+    ];
+    for entry in read_uninstall_entries() {
+        let lower = entry.display_name.to_ascii_lowercase();
+        let pub_l = entry.publisher.to_ascii_lowercase();
+        if !pub_l.contains("riot") && !lower.contains("valorant") && !lower.contains("league of legends") {
+            continue;
+        }
+        let matched = known.iter().find(|(_, title, _, _)| lower.contains(&title.to_ascii_lowercase()));
+        let Some(&(slug, title, product_id, default_exe)) = matched else { continue };
+        let install_dir = entry.install_location.clone();
+        let found_exe = (!install_dir.is_empty())
+            .then(|| find_game_exe(Path::new(&install_dir), title))
+            .flatten();
+        let exe_path = found_exe.as_deref().map(path_string).unwrap_or_default();
+        let (launch_uri, launch_args) = match &client_exe {
+            Some(rc) => (rc.clone(), format!("--launch-product={product_id} --launch-patchline=live")),
+            None => (exe_path.clone(), String::new()),
+        };
+        if launch_uri.is_empty() {
+            continue;
+        }
+        games.push(DiscoveredGame {
+            id: format!("riot:{slug}"),
+            name: title.into(),
+            exe_name: found_exe.as_deref().map(file_name).unwrap_or_else(|| default_exe.into()),
+            exe_path: exe_path.clone(),
+            working_dir: if !install_dir.is_empty() { install_dir.clone() } else { String::new() },
+            launch_args,
+            install_dir,
+            launch_uri,
+            icon_path: (!exe_path.is_empty()).then_some(exe_path).or_else(|| client_exe.clone()),
+            launcher: GameLauncherKind::Riot,
+            // Riot Vanguard / Riot Client handles auth & anti-cheat.
+            prefer_direct_exe: false,
+        });
+    }
+    games
+}
+
+// ---- Battle.net, Ubisoft Connect, EA App ---------------------------------------------------
+
+fn discover_battlenet() -> Vec<DiscoveredGame> {
+    discover_uninstall_publisher(GameLauncherKind::BattleNet, "battlenet", &["blizzard entertainment"], &["battle.net"])
+}
+
+fn discover_ea() -> Vec<DiscoveredGame> {
+    discover_uninstall_publisher(GameLauncherKind::Ea, "ea", &["electronic arts"], &["ea app", "origin"])
+}
+
+fn discover_ubisoft() -> Vec<DiscoveredGame> {
+    let mut games = Vec::new();
+    let base = r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs";
+    for sub in subkeys_in(HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY, base) {
+        let key = format!(r"{base}\{sub}");
+        let Some(dir_s) = reg_string_in(HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY, &key, "InstallDir")
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let dir = Path::new(&dir_s);
+        if !dir.is_dir() {
+            continue;
+        }
+        let name = file_name(dir);
+        let exe = find_game_exe(dir, &name);
+        let exe_path = exe.as_deref().map(path_string).unwrap_or_default();
+        let working_dir = exe.as_deref().and_then(Path::parent).map(path_string).unwrap_or_else(|| path_string(dir));
+        let direct = !exe_path.is_empty() && !has_anticheat_bootstrap(dir);
+        games.push(DiscoveredGame {
+            id: format!("ubisoft:{sub}"),
+            name,
+            exe_name: exe.as_deref().map(file_name).unwrap_or_default(),
+            exe_path: exe_path.clone(),
+            working_dir,
+            launch_args: String::new(),
+            install_dir: path_string(dir),
+            launch_uri: format!("uplay://launch/{sub}/0"),
+            icon_path: (!exe_path.is_empty()).then_some(exe_path),
+            launcher: GameLauncherKind::Ubisoft,
+            prefer_direct_exe: direct,
+        });
+    }
+    games
+}
+
+fn discover_uninstall_publisher(
+    launcher: GameLauncherKind,
+    prefix: &str,
+    publishers: &[&str],
+    skip_titles: &[&str],
+) -> Vec<DiscoveredGame> {
+    let mut games = Vec::new();
+    for entry in read_uninstall_entries() {
+        let pub_l = entry.publisher.to_ascii_lowercase();
+        let name_l = entry.display_name.to_ascii_lowercase();
+        if !publishers.iter().any(|p| pub_l.contains(p)) {
+            continue;
+        }
+        if skip_titles.iter().any(|s| name_l == *s || name_l.starts_with(&format!("{s} "))) {
+            continue;
+        }
+        let dir = Path::new(&entry.install_location);
+        if entry.install_location.is_empty() || !dir.is_dir() {
+            continue;
+        }
+        let Some(exe) = find_game_exe(dir, &entry.display_name) else { continue };
+        let exe_path = path_string(&exe);
+        let working_dir = exe.parent().map(path_string).unwrap_or_else(|| path_string(dir));
+        let direct = !has_anticheat_bootstrap(dir);
+        games.push(DiscoveredGame {
+            id: format!("{prefix}:{}", alnum(&entry.display_name)),
+            name: entry.display_name,
+            exe_name: file_name(&exe),
+            exe_path: exe_path.clone(),
+            working_dir,
+            launch_args: String::new(),
+            install_dir: path_string(dir),
+            launch_uri: exe_path.clone(),
+            icon_path: Some(exe_path),
+            launcher,
+            prefer_direct_exe: direct,
+        });
+    }
+    games
+}
+
 // ---- Custom directories --------------------------------------------------------------------
 
-/// Each configured directory is a game if it directly contains a game executable; otherwise each
-/// of its subdirectories is checked.
+/// Each configured directory is a game if it directly contains a game executable (excluding
+/// launchers/installers); otherwise each of its subdirectories is checked.
 fn discover_custom(dirs: &[String]) -> Vec<DiscoveredGame> {
     let mut games = Vec::new();
     for dir in dirs.iter().map(|d| Path::new(d.trim())).filter(|d| d.is_absolute()) {
@@ -419,30 +873,65 @@ fn custom_game(dir: &Path) -> Option<DiscoveredGame> {
     let name = file_name(dir);
     let exe = find_game_exe(dir, &name)?;
     let exe_path = path_string(&exe);
+    let working_dir = exe.parent().map(path_string).unwrap_or_else(|| path_string(dir));
     Some(DiscoveredGame {
         id: format!("custom:{}", normalize(&exe_path)),
         name: if name.is_empty() { exe.file_stem()?.to_string_lossy().into_owned() } else { name },
         exe_name: file_name(&exe),
+        exe_path: exe_path.clone(),
+        working_dir,
+        launch_args: String::new(),
         install_dir: path_string(dir),
         launch_uri: exe_path.clone(),
         icon_path: Some(exe_path),
         launcher: GameLauncherKind::Custom,
+        prefer_direct_exe: true,
     })
 }
 
 // ---- Executable selection ------------------------------------------------------------------
 
-/// Deep enough for Unreal's `<Game>\Binaries\Win64\<Game>-Win64-Shipping.exe`.
-const EXE_MAX_DEPTH: u32 = 3;
+/// Deep enough for Unreal's `<Root>\<Game>\Binaries\Win64\<Game>-Win64-Shipping.exe` and
+/// nested Kuro / Hypergryph / Steam folder layouts.
+const EXE_MAX_DEPTH: u32 = 5;
 /// Directory entries examined per game, bounding time on huge installs.
 const EXE_MAX_ENTRIES: usize = 5000;
 
-/// Substrings marking helper executables and folders that never hold the game itself.
+/// Substrings marking helper executables, bootstrappers, and folders that never hold the game itself.
 const NOISE: &[&str] = &[
-    "unins", "crash", "setup", "install", "redist", "dxweb", "helper", "anticheat", "battleye",
-    "beservice", "report", "updater", "dotnet", "cefview", "webengine", "subprocess", "benchmark",
-    "prereq",
+    "unins", "crash", "setup", "install", "redist", "dxweb", "dxsetup", "vcredist", "helper",
+    "anticheat", "easyanticheat", "eac_", "battleye", "beservice", "start_protected_game",
+    "report", "updater", "patcher", "bootstrap", "launcher", "dotnet", "cefview", "webengine",
+    "webview", "subprocess", "benchmark", "prereq", "ueprereq", "overlay",
 ];
+
+/// True when `dir` contains a kernel anti-cheat bootstrapper (EAC / BattlEye / `start_protected_game`)
+/// that typically requires launching through the storefront URI rather than invoking the game `.exe` directly.
+fn has_anticheat_bootstrap(dir: &Path) -> bool {
+    let mut queue = VecDeque::from([(dir.to_path_buf(), 0u32)]);
+    let mut budget = 600usize;
+    while let Some((cur, depth)) = queue.pop_front() {
+        for entry in fs::read_dir(&cur).into_iter().flatten().flatten() {
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "start_protected_game.exe"
+                || name.contains("easyanticheat")
+                || name.contains("battleye")
+                || name.ends_with("_be.exe")
+                || name == "beservice.exe"
+            {
+                return true;
+            }
+            if depth < 2 && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    false
+}
 
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -508,7 +997,54 @@ fn find_game_exe(dir: &Path, game: &str) -> Option<PathBuf> {
     best.map(|b| b.1)
 }
 
-// ---- Registry (HKCU, read-only) ------------------------------------------------------------
+fn fixed_drives() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    // SAFETY: stateless bitmask query.
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let w = HSTRING::from(&root);
+        // SAFETY: NUL-terminated root path.
+        if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == DRIVE_FIXED_TYPE {
+            out.push(PathBuf::from(root));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct UninstallEntry {
+    display_name: String,
+    publisher: String,
+    install_location: String,
+}
+
+fn read_uninstall_entries() -> Vec<UninstallEntry> {
+    let hives = [
+        (HKEY_CURRENT_USER, KEY_READ, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ];
+    let mut out = Vec::new();
+    for (root, sam, base) in hives {
+        for sub in subkeys_in(root, sam, base) {
+            let key = format!(r"{base}\{sub}");
+            let Some(display_name) = reg_string_in(root, sam, &key, "DisplayName").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let publisher = reg_string_in(root, sam, &key, "Publisher").unwrap_or_default();
+            let install_location = reg_string_in(root, sam, &key, "InstallLocation").unwrap_or_default();
+            out.push(UninstallEntry { display_name, publisher, install_location });
+        }
+    }
+    out
+}
+
+// ---- Registry (HKCU / HKLM, read-only) -----------------------------------------------------
 
 struct RegKey(HKEY);
 
@@ -522,28 +1058,29 @@ impl Drop for RegKey {
 }
 
 fn reg_string(key: &str, value: &str) -> Option<String> {
-    let (key, value) = (HSTRING::from(key), HSTRING::from(value));
+    reg_string_in(HKEY_CURRENT_USER, KEY_READ, key, value)
+}
+
+fn reg_string_in(root: HKEY, sam: REG_SAM_FLAGS, key: &str, value: &str) -> Option<String> {
+    let mut raw = HKEY::default();
+    // SAFETY: `raw` is closed by `RegKey` on drop.
+    if unsafe { RegOpenKeyExW(root, &HSTRING::from(key), None, sam, &mut raw) } != ERROR_SUCCESS {
+        return None;
+    }
+    let opened = RegKey(raw);
+    let value = HSTRING::from(value);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
     let mut bytes = 0u32;
     // SAFETY: size query only; no data buffer is passed.
-    let r = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &key, &value, RRF_RT_REG_SZ, None, None, Some(&mut bytes))
-    };
-    if r != ERROR_SUCCESS {
+    let r = unsafe { RegGetValueW(opened.0, None, &value, flags, None, None, Some(&mut bytes)) };
+    if r != ERROR_SUCCESS || bytes < 2 {
         return None;
     }
     let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
     bytes = (buf.len() * 2) as u32;
     // SAFETY: `bytes` is the buffer's size in bytes; RegGetValueW NUL-terminates REG_SZ data.
     let r = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            &value,
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr().cast()),
-            Some(&mut bytes),
-        )
+        RegGetValueW(opened.0, None, &value, flags, None, Some(buf.as_mut_ptr().cast()), Some(&mut bytes))
     };
     if r != ERROR_SUCCESS {
         return None;
@@ -553,9 +1090,13 @@ fn reg_string(key: &str, value: &str) -> Option<String> {
 }
 
 fn subkeys(key: &str) -> Vec<String> {
+    subkeys_in(HKEY_CURRENT_USER, KEY_READ, key)
+}
+
+fn subkeys_in(root: HKEY, sam: REG_SAM_FLAGS, key: &str) -> Vec<String> {
     let mut raw = HKEY::default();
     // SAFETY: `raw` is only used, via the guard, after success.
-    let r = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(key), None, KEY_READ, &mut raw) };
+    let r = unsafe { RegOpenKeyExW(root, &HSTRING::from(key), None, sam, &mut raw) };
     if r != ERROR_SUCCESS {
         return Vec::new();
     }
@@ -814,6 +1355,46 @@ mod tests {
 
         let direct = discover_custom(&[format!(r"{root}\Alpha")]);
         assert_eq!(direct, games);
+
+        // A root directory holding `launcher.exe` must NOT block scanning game subdirectories.
+        let t2 = TempDir::new("custom-launcher-root");
+        t2.file(r"launcher.exe", "launcher stub");
+        t2.file(r"CyberGame\Binaries\Win64\CyberGame-Win64-Shipping.exe", "game binary");
+        let found = discover_custom(&[t2.0.to_string_lossy().into_owned()]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].exe_name, "CyberGame-Win64-Shipping.exe");
+        assert!(found[0].prefer_direct_exe);
+    }
+
+    #[test]
+    fn kuro_xbox_and_direct_launch_resolution_work() {
+        // Kuro / Wuthering Waves direct launch skips the Kuro launcher.
+        let t = TempDir::new("kuro");
+        t.file(r"Wuthering Waves Game\Client\Binaries\Win64\Client-Win64-Shipping.exe", "game");
+        let wuwa = kuro_game_from_dir(&t.0).expect("detect Wuthering Waves");
+        assert_eq!(wuwa.name, "Wuthering Waves");
+        assert_eq!(wuwa.launcher, GameLauncherKind::Kuro);
+        assert!(wuwa.prefer_direct_exe);
+        assert!(wuwa.exe_path.ends_with("Client-Win64-Shipping.exe"));
+
+        // Xbox MicrosoftGame.config parsing.
+        let xml = r#"<Game><Identity Name="Studio.MyGame"/><ExecutableList><Executable Name="Binaries\Win64\MyGame.exe"/></ExecutableList><ShellVisuals DefaultDisplayName="My Xbox Game"/></Game>"#;
+        assert_eq!(parse_xbox_game_config(xml), Some(("My Xbox Game".into(), r"Binaries\Win64\MyGame.exe".into())));
+
+        // Steam game without anti-cheat prefers direct exe; Elden Ring with start_protected_game.exe uses Steam URI.
+        let s = TempDir::new("steam-direct");
+        s.file(r"steamapps\appmanifest_1145360.acf", r#""AppState"{"appid" "1145360" "name" "Hades" "installdir" "Hades"}"#);
+        s.file(r"steamapps\common\Hades\x64\Hades.exe", "game");
+        let hades = steam_library_games(&s.0).pop().unwrap();
+        assert!(hades.prefer_direct_exe);
+        let (tgt, cwd, _) = resolve_launch_target(&hades, &HashMap::new());
+        assert!(tgt.ends_with("Hades.exe"));
+        assert!(cwd.unwrap().ends_with("x64"));
+        // Override forces storefront URI.
+        let mut overrides = HashMap::new();
+        overrides.insert(hades.id.clone(), false);
+        let (tgt2, _, _) = resolve_launch_target(&hades, &overrides);
+        assert_eq!(tgt2, "steam://rungameid/1145360");
     }
 
     #[test]

@@ -506,6 +506,15 @@ pub fn peek_tray(show: bool) {
     }
 }
 
+/// Peeks the hidden Windows tray with an extended grace period for a tray context menu so hiding
+/// AetherShell's own popover or opening a menu does not immediately cancel the peek.
+pub fn peek_tray_for_menu() {
+    if active() != TaskbarMode::Replace {
+        return;
+    }
+    crate::shell_guard::tray_lock::start_peek_with_grace(6_000);
+}
+
 pub fn default_journal_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

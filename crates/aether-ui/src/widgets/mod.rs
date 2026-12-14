@@ -142,12 +142,10 @@ pub(crate) fn press_t(anim: Option<f32>) -> f32 {
     }
 }
 
-/// Draws `f` lifted by `hover` (`-1 DIP` at full hover) and squished by `press` about the centre of
-/// `rect` (`0.96` at full press). Hit regions registered inside keep rest geometry.
-pub fn lift_press<A, R>(c: &mut Canvas<A>, rect: Rect, hover: f32, press: f32, f: impl FnOnce(&mut Canvas<A>) -> R) -> R {
-    let h = if hover.is_finite() { hover.clamp(0.0, 1.0) } else { 0.0 };
-    let p = press_t(Some(press));
-    c.with_transform(rect, 1.0 - PRESS_SQUISH * p, (0.0, -LIFT_DIP * h), f)
+/// Draws `f` while keeping the target and label still (`DESIGN.md` §8: press/hover change fill,
+/// never shift or scale text/targets). Kept as a compatibility helper for callers.
+pub fn lift_press<A, R>(c: &mut Canvas<A>, _rect: Rect, _hover: f32, _press: f32, f: impl FnOnce(&mut Canvas<A>) -> R) -> R {
+    f(c)
 }
 
 /// Soft 1 px accent halo just outside `rect`, `0x30` alpha at full `hover` (replaces the hover ring).
@@ -227,11 +225,16 @@ impl Glide {
     }
 }
 
-/// Outer accent ring, reserved for keyboard focus and open/active states (hover uses [`halo`]).
+/// Standard `DESIGN.md` keyboard focus outline (2 DIP stroke with 2 DIP gap outside `rect`).
+pub fn focus_ring<A>(c: &mut Canvas<A>, rect: Rect, radius: f32, color: u32) {
+    ring(c, rect, radius, color, 1.0);
+}
+
+/// Outer accent focus ring (`DESIGN.md` §6: 2-unit outline with a 2-unit gap, full contrast).
 pub(crate) fn ring<A>(c: &mut Canvas<A>, rect: Rect, radius: f32, color: u32, strength: f32) {
-    let a = (strength.clamp(0.0, 1.0) * 112.0).round() as u8;
+    let a = (strength.clamp(0.0, 1.0) * 255.0).round() as u8;
     if a > 0 {
-        c.stroke(rect.inset(-2.0, -2.0), radius + 2.0, alpha(color, a), 2.0);
+        c.stroke(rect.inset(-3.0, -3.0), radius + 3.0, alpha(color, a), 2.0);
     }
 }
 
@@ -328,9 +331,10 @@ mod tests {
         lift_press(&mut c, r, 0.0, 0.0, |c| c.fill(r, 8.0, 1));
         assert_eq!(c.cmds.len(), 1, "rest state is transform-free");
         lift_press(&mut c, r, 1.0, 1.0, |c| c.fill(r, 8.0, 1));
-        assert!(matches!(c.cmds[1], Cmd::PushTransform { scale, dy, .. } if (scale - 0.96).abs() < 1e-6 && dy == -1.0));
+        // DESIGN.md §8: hover and press change tone, not text or target geometry.
+        assert_eq!(c.cmds.len(), 2, "pressed state keeps target and text still without PushTransform");
         lift_press(&mut c, r, 0.0, -0.25, |c| c.fill(r, 8.0, 1));
-        assert!(matches!(c.cmds[4], Cmd::PushTransform { scale, .. } if scale > 1.0 && scale < 1.02), "release overshoot");
+        assert_eq!(c.cmds.len(), 3, "release state keeps target still");
         halo(&mut c, r, 8.0, 0xFF00_00FF, 1.0);
         assert!(matches!(c.cmds.last(), Some(Cmd::StrokeRect { color, width, rect, .. })
             if *color & 0xFF == 0x30 && *width == 1.0 && rect.w == 82.0));

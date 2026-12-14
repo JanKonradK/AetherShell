@@ -184,6 +184,7 @@ impl ShadowHost {
 
     pub fn hide(&mut self) {
         self.origin = None;
+        self.last_key = None;
         if !self.hwnd.is_invalid() {
             // SAFETY: owns `self.hwnd`.
             unsafe {

@@ -229,7 +229,7 @@ pub(crate) fn parse_t3_cache(v: &Value) -> Result<T3Account, String> {
     let limits = v.get("usageLimits").unwrap_or(&null);
     let auth = v.get("auth").unwrap_or(&null);
     let windows = parse::window_list(limits.get("windows"));
-    let status = status_text(v, limits, auth, enabled, !windows.is_empty());
+    let (status, error) = status_and_error(v, limits, auth, enabled, !windows.is_empty());
     let reset_credits = limits
         .pointer("/resetCredits/availableCount")
         .and_then(Value::as_u64)
@@ -251,35 +251,43 @@ pub(crate) fn parse_t3_cache(v: &Value) -> Result<T3Account, String> {
             windows,
             reset_credits,
             checked_at_iso,
-            error: None,
+            error,
         },
         instance,
     })
 }
 
-fn status_text(v: &Value, limits: &Value, auth: &Value, enabled: bool, has_windows: bool) -> String {
+fn status_and_error(
+    v: &Value,
+    limits: &Value,
+    auth: &Value,
+    enabled: bool,
+    has_windows: bool,
+) -> (String, Option<String>) {
     let status = pick_str(v, &["status"]).unwrap_or_else(|| "ready".to_string());
     let auth_status = pick_str(auth, &["status"]).unwrap_or_default();
     if !enabled || status == "disabled" {
-        "Disabled".to_string()
+        ("Disabled".to_string(), None)
     } else if auth_status == "unauthenticated" {
-        "Not signed in".to_string()
+        ("Not signed in".to_string(), Some("Not signed in".to_string()))
     } else if status != "ready" {
-        parse::title_case(&status)
+        let s = parse::title_case(&status);
+        (s.clone(), Some(s))
     } else if has_windows {
-        parse::READY.to_string()
+        (parse::READY.to_string(), None)
     } else if let Some(unavailable) = pick(limits, &["unavailable"]) {
-        match pick_str(unavailable, &["reason"]) {
+        let msg = match pick_str(unavailable, &["reason"]) {
             Some(reason) => {
                 let reason: String = reason.chars().filter(|c| !c.is_control()).take(40).collect();
                 format!("Unavailable ({reason})")
             }
             None => "Unavailable".to_string(),
-        }
+        };
+        (msg.clone(), Some(msg))
     } else if limits.get("needsUsageAccess").and_then(Value::as_bool) == Some(true) {
-        "Needs usage access".to_string()
+        ("Needs usage access".to_string(), Some("Needs usage access".to_string()))
     } else {
-        parse::NO_QUOTA.to_string()
+        (parse::NO_QUOTA.to_string(), None)
     }
 }
 

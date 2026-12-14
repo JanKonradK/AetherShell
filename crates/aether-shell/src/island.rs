@@ -456,6 +456,11 @@ pub fn hide_popover() {
     });
 }
 
+/// Drops the island popover state before OLE / COM teardown on process exit.
+pub fn teardown() {
+    with_pop(|s| *s = PopState::default());
+}
+
 fn render_popover() {
     let Some((act, overlay)) = live_activity() else { return };
     let tokens = crate::control_center::pop::tokens();
@@ -516,9 +521,9 @@ fn run_action(a: IslandAction) {
         return crate::app::bar_action(hit);
     }
     match a {
-        IslandAction::OpenObs => crate::hub_window::show(HubTab::Obs),
-        IslandAction::OpenGaming => crate::hub_window::show(HubTab::Gaming),
-        IslandAction::OpenSchedule => crate::hub_window::show(HubTab::Schedule),
+        IslandAction::OpenObs => crate::app::open_hub_tab(HubTab::Obs),
+        IslandAction::OpenGaming => crate::app::open_hub_tab(HubTab::Gaming),
+        IslandAction::OpenSchedule => crate::app::open_hub_tab(HubTab::Schedule),
         _ => {}
     }
 }

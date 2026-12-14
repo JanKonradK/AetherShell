@@ -278,7 +278,7 @@ pub fn signature_of(cmds: &[Cmd], ox: f32, oy: f32) -> u64 {
                 color.hash(&mut h);
                 f(&mut h, *width);
             }
-            Cmd::Text { rect, text, role, color, align } => {
+            Cmd::Text { rect, text, role, color, align } | Cmd::TextWrap { rect, text, role, color, align } => {
                 r(&mut h, rect);
                 text.hash(&mut h);
                 (role, color, align).hash(&mut h);
@@ -295,7 +295,7 @@ pub fn signature_of(cmds: &[Cmd], ox: f32, oy: f32) -> u64 {
                 r(&mut h, rect);
                 (bitmap.key, bitmap.width, bitmap.height).hash(&mut h);
             }
-            Cmd::BitmapRounded { rect, radius, bitmap } => {
+            Cmd::BitmapRounded { rect, radius, bitmap } | Cmd::BitmapCover { rect, radius, bitmap } => {
                 r(&mut h, rect);
                 f(&mut h, *radius);
                 (bitmap.key, bitmap.width, bitmap.height).hash(&mut h);

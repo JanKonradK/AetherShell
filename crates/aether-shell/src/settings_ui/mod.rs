@@ -9,7 +9,6 @@ pub mod bar_composer;
 pub mod quick;
 pub mod schema;
 pub mod sections;
-pub mod system;
 
 use std::time::Instant;
 
@@ -20,13 +19,15 @@ use aether_types::{
 use aether_ui::motion::{FadeThrough, PressFeedback, SelectionPill, SmoothScroll, ToggleThumb};
 use aether_ui::scene::{Align, Canvas, Cmd, FontRole, Rect};
 use aether_ui::widgets::{
-    clamp_scroll, Badge, Button, ButtonStyle, Dropdown, ListAction, ScrollArea, SectionHeader, Segmented, Slider,
-    TabItem, TabStripMode, Tabs, TextInputWidget, Toggle, Tone, FLUENT_ICONS, GLYPH_DOWN, GLYPH_REMOVE, GLYPH_UP,
+    clamp_scroll, focus_ring, Badge, Button, ButtonStyle, Dropdown, ListAction, ScrollArea, SectionHeader, Segmented,
+    Slider, TabItem, TabStripMode, Tabs, TextInputWidget, Toggle, Tone, FLUENT_ICONS, GLYPH_DOWN, GLYPH_REMOVE,
+    GLYPH_UP,
 };
 
 use crate::input::TextInput;
+use crate::launcher_widgets::WidgetId;
 use appearance::RevertGuard;
-use schema::{Group, SECTIONS, SPECS};
+use schema::{SECTIONS, SPECS};
 
 /// Dropdowns with at most this many choices are drawn as a segmented control.
 const MAX_SEGMENTS: usize = 3;
@@ -79,10 +80,6 @@ pub enum Field {
     Glyph,
     /// New game folder.
     GameDir,
-    /// Key of the Wi-Fi network in `SysState::key_for` (masked; never stored, wiped on blur).
-    WifiKey,
-    /// System ▸ Apps installed-apps filter.
-    AppFilter,
 }
 
 /// One fix action of a failing Full Shell health line.
@@ -149,8 +146,12 @@ pub enum Act {
     /// v5.1 migration notice: apply the Minimal layout (Keep/Revert).
     NoticeMinimal,
     NoticeDismiss,
-    /// Target on a System page (resolved by `system::plan`).
-    Sys(system::SysAct),
+    /// Add or remove a widget from the empty Spotlight row.
+    WidgetToggle(WidgetId),
+    /// Move a Spotlight widget left (`-1`) or right (`1`).
+    WidgetMove(WidgetId, i8),
+    /// Resize a Spotlight widget larger (`true`) or smaller (`false`).
+    WidgetResize(WidgetId, bool),
 }
 
 /// Window springs, stepped by paced frames (`WM_AETHER_FRAME`); everything settled = 0 Hz.
@@ -278,11 +279,13 @@ pub struct SettingsState {
     pub bar_notice: Option<BarLayoutConfig>,
     /// The pending Keep/Revert session (`confirm::view()`), mirrored as the bottom bar.
     pub preset_pending: Option<crate::confirm::ConfirmView>,
-    /// Frame pacing diagnostics line (Advanced).
+    /// Frame pacing diagnostics line (Gaming, AI & system).
     pub pacing: Option<String>,
+    /// Live native file index status (Spotlight & files).
+    pub file_index: Option<aether_files::FileIndexStatus>,
+    /// Currently keyboard-focused interactive control (Tab / Shift+Tab); `None` during pointer use.
+    pub kbd_focus: Option<Act>,
     pub motion: Motion,
-    /// System pages: last probe results and their transient state.
-    pub sys: system::SysState,
 }
 
 impl SettingsState {
@@ -297,9 +300,9 @@ impl SettingsState {
         self.popup = None;
         self.module = None;
         self.focus = None;
+        self.kbd_focus = None;
         self.open = 0;
         self.confirm_reset_bar = false;
-        self.sys.leave();
     }
 
     /// Jumps the content to `offset` (no glide).
@@ -331,8 +334,7 @@ impl SettingsState {
             },
             Field::Label => module.and_then(|m| m.label.clone()).unwrap_or_default(),
             Field::Glyph => module.and_then(|m| m.icon.clone()).unwrap_or_default(),
-            Field::GameDir | Field::WifiKey => String::new(),
-            Field::AppFilter => self.sys.app_filter.clone(),
+            Field::GameDir => String::new(),
         }
     }
 
@@ -358,15 +360,12 @@ impl SettingsState {
     /// Writes the focused field into `cfg`: `Ok(true)` when it changed, `Err` when it is invalid.
     pub fn commit_field(&self, cfg: &mut Config) -> Result<bool, &'static str> {
         let Some(field) = self.focus else { return Ok(false) };
-        if matches!(field, Field::WifiKey | Field::AppFilter) {
-            return Ok(false);
-        }
         let text = self.edit.text();
         if field != Field::GameDir && text.trim() == self.field_text(field, cfg).trim() {
             return Ok(false);
         }
         match field {
-            Field::Search | Field::WifiKey | Field::AppFilter => Ok(false),
+            Field::Search => Ok(false),
             Field::Spec(i) => match schema::set(cfg, SPECS[i].id, &SettingValue::Text(text.into())) {
                 true => Ok(true),
                 false if SPECS[i].id.ends_with("hotkey") => Err("Not a valid hotkey, try Alt+Space"),
@@ -418,6 +417,9 @@ pub fn edit(act: Act, cfg: &mut Config) -> bool {
             FLUENT_ICONS.get(preset).is_some_and(|p| bar_composer::set_icon(bar, i, Some(p.glyph)))
         }
         Act::GameDirs(a) => a.apply(&mut cfg.gaming.extra_game_dirs),
+        Act::WidgetToggle(id) => crate::launcher_widgets::toggle_widget(&mut cfg.launcher_widgets, id),
+        Act::WidgetMove(id, delta) => crate::launcher_widgets::move_widget(&mut cfg.launcher_widgets, id, isize::from(delta)),
+        Act::WidgetResize(id, larger) => crate::launcher_widgets::resize_widget(&mut cfg.launcher_widgets, id, larger),
         Act::Section(_)
         | Act::Focus(_)
         | Act::ClearSearch
@@ -440,8 +442,7 @@ pub fn edit(act: Act, cfg: &mut Config) -> bool {
         | Act::BarMore
         | Act::ResetBarCancel
         | Act::NoticeUndo
-        | Act::NoticeDismiss
-        | Act::Sys(_) => false,
+        | Act::NoticeDismiss => false,
     }
 }
 
@@ -534,8 +535,6 @@ pub struct Frame {
     pub popup: Option<(f32, f32)>,
     /// Where the sidebar selection pill should rest (`None` while searching).
     pub rail_target: Option<Rect>,
-    /// System page sliders and their tracks.
-    pub sys_sliders: Vec<(system::SysSlider, Rect)>,
 }
 
 pub struct Ui<'a> {
@@ -548,7 +547,6 @@ pub struct Ui<'a> {
     y: f32,
     w: f32,
     sliders: Vec<(usize, Rect)>,
-    sys_sliders: Vec<(system::SysSlider, Rect)>,
     texts: Vec<TextSlot>,
     trigger: Option<Rect>,
 }
@@ -687,6 +685,8 @@ impl Ui<'_> {
         let spec = &SPECS[i];
         let base = match spec.id {
             "bar.quick_action" => sections::quick_now(self.cfg, self.st.quick_now),
+            "files.reindex" => sections::file_index_summary(self.st.file_index.as_ref())
+                .unwrap_or_else(|| spec.description.to_string()),
             id => sections::summary(self.cfg, id).unwrap_or_else(|| spec.description.to_string()),
         };
         let parts = [
@@ -829,15 +829,6 @@ impl Ui<'_> {
             (_, true) => (st.edit.text(), &st.edit),
             (_, false) => (stored, &st.edit),
         };
-        // The key is drawn as one `*` per character, so the editor's character carets fit the mask.
-        let masked;
-        let text = match field {
-            Field::WifiKey => {
-                masked = "*".repeat(text.chars().count());
-                masked.as_str()
-            }
-            _ => text,
-        };
         let measure = self.measure;
         let out = TextInputWidget {
             text,
@@ -853,6 +844,11 @@ impl Ui<'_> {
         .draw(&mut self.c, r, Some(Act::Focus(field)), |t| measure(t, FontRole::Body));
         self.texts.push(TextSlot { field, rect: out.text_rect, scroll: out.scroll_x });
     }
+}
+
+/// Whether `act` is a Tab-focusable control (excludes backdrop rows and scrollbar).
+pub fn is_focusable(act: Act) -> bool {
+    !matches!(act, Act::Row(_) | Act::Thumb | Act::Dismiss)
 }
 
 /// Lays out and draws the whole window.
@@ -882,13 +878,20 @@ pub fn build(
         y: 0.0,
         w: col_w,
         sliders: Vec::new(),
-        sys_sliders: Vec::new(),
         texts: Vec::new(),
         trigger: None,
     };
     let rail_target = rail(&mut ui, rail_w, h);
+    let rail_hit_end = ui.c.hits.len();
+    if let Some(focused) = st.kbd_focus {
+        if let Some((r, _)) = ui.c.hits[..rail_hit_end].iter().rev().find(|(_, a)| *a == focused).copied() {
+            let accent = ui.c.pal.accent;
+            let rad = ui.c.tokens.pill_radius;
+            focus_ring(&mut ui.c, r, rad, accent);
+        }
+    }
 
-    let strip = st.preset_pending.is_some() || st.sys.guard.is_active() || st.guard.is_active();
+    let strip = st.preset_pending.is_some() || st.guard.is_active();
     let strip_h = if strip { ui.control_h() + 24.0 * s } else { 0.0 };
     // The scrollbar sits at the window edge, outside the column.
     ui.viewport = Rect::new(rail_w + 1.0, 0.0, (w - rail_w - 1.0).max(0.0), (h - strip_h).max(0.0));
@@ -906,6 +909,13 @@ pub fn build(
         ui.c.push(Cmd::PushTransform { cx: viewport.x, cy: viewport.y, scale: 1.0, dx: 0.0, dy });
     }
     content(&mut ui);
+    if let Some(focused) = st.kbd_focus {
+        if let Some((r, _)) = ui.c.hits[rail_hit_end..].iter().rev().find(|(_, a)| *a == focused).copied() {
+            let accent = ui.c.pal.accent;
+            let rad = ui.c.tokens.pill_radius;
+            focus_ring(&mut ui.c, r, rad, accent);
+        }
+    }
     if lifted {
         ui.c.push(Cmd::PopTransform);
     }
@@ -921,10 +931,6 @@ pub fn build(
     let strip_rect = Rect::new(col_x, h - strip_h + 4.0 * s, col_w, strip_h - 12.0 * s);
     if let Some(view) = st.preset_pending {
         quick::strip(&mut ui, strip_rect, view);
-    } else if st.sys.guard.is_active() {
-        let secs = u64::from(st.sys.guard.seconds_left(now));
-        let (keep, revert) = (Act::Sys(system::SysAct::DisplayKeep), Act::Sys(system::SysAct::DisplayRevert));
-        keep_strip(&mut ui, strip_rect, secs, "Keep this display setting? Otherwise it reverts.", keep, revert);
     } else if st.guard.is_active() {
         let secs = u64::from(st.guard.seconds_left(now));
         keep_strip(&mut ui, strip_rect, secs, "Keep these changes? Otherwise they revert.", Act::Keep, Act::Revert);
@@ -937,7 +943,6 @@ pub fn build(
         area,
         popup,
         rail_target,
-        sys_sliders: ui.sys_sliders,
     }
 }
 
@@ -966,29 +971,18 @@ fn content(ui: &mut Ui<'_>) {
     let r = ui.take(title * 1.6, 8.0 * s);
     let ink = ui.c.pal.text;
     ui.c.text(r, section.label, FontRole::Title, ink, Align::Left);
-    if let Some(page) = system::Page::of(section.id) {
-        system::draw(ui, page);
-        return;
-    }
     match section.id {
         "quick" => quick::draw(ui),
-        "appearance" => appearance::draw(ui),
         "bar" => bar_composer::draw(ui),
-        "launcher" => {
-            sections::launcher(ui);
-            ui.card("Screen Lens", &[Item::Spec("lens_auto_search")]);
-        }
-        "media" => sections::media(ui),
-        "gaming" => sections::gaming(ui),
         "desktop" => sections::desktop(ui),
-        _ => sections::advanced(ui),
+        "launcher" => sections::launcher(ui),
+        "appearance" => appearance::draw(ui),
+        _ => sections::gaming_ai_system(ui),
     }
 }
 
-/// Draws the sidebar; returns where its selection pill rests.
-///
-/// Two groups, System and AetherShell: the group of the current section is open (header and its
-/// sections); the other one is a single row that opens its first section.
+/// Draws the flat 6-section sidebar (all sections always visible, matching `Ctrl+Tab` order);
+/// returns where its selection pill rests.
 fn rail(ui: &mut Ui<'_>, w: f32, h: f32) -> Option<Rect> {
     let s = ui.s();
     let pal = ui.c.pal;
@@ -1003,63 +997,31 @@ fn rail(ui: &mut Ui<'_>, w: f32, h: f32) -> Option<Rect> {
         Button::new("", ButtonStyle::Ghost).icon(GLYPH_REMOVE).draw(&mut ui.c, r, Some(Act::ClearSearch));
     }
     let current = ui.st.section.min(SECTIONS.len() - 1);
-    let active = SECTIONS[current].group;
     let bottom = (h - 40.0 * s).max(0.0);
     let x = 8.0 * s;
     let inner_w = w - 16.0 * s;
     let mut y = search.bottom() + 12.0 * s;
-    let mut target = None;
-    for group in Group::ALL {
-        let indices: Vec<usize> = schema::group_sections(group).collect();
-        let Some(&first) = indices.first() else { continue };
-        if group != active {
-            let r = Rect::new(x, y, inner_w, 34.0 * s);
-            collapsed_group(ui, group, r, Act::Section(first));
-            y = r.bottom() + 6.0 * s;
-            continue;
-        }
-        let head_h = SectionHeader::height(&ui.c.tokens);
-        let head = Rect::new(x + 10.0 * s, y + 4.0 * s, inner_w - 10.0 * s, head_h);
-        SectionHeader::new(group.label()).draw::<Act>(&mut ui.c, head, None);
-        y = head.bottom();
-        let items: Vec<TabItem<'_>> =
-            indices.iter().map(|&i| TabItem { label: SECTIONS[i].label, icon: Some(SECTIONS[i].icon) }).collect();
-        let selected = match ui.st.searching() {
-            true => usize::MAX,
-            false => indices.iter().position(|&i| i == current).unwrap_or(usize::MAX),
-        };
-        let tabs = Tabs { items: &items, selected, mode: TabStripMode::LeftRail };
-        let last = tabs.tab_rect(&ui.c.tokens, Rect::new(x, y, inner_w, 0.0), items.len() - 1);
-        let area = Rect::new(x, y, inner_w, (last.bottom() - y).min((bottom - y).max(0.0)));
-        target = (selected < items.len()).then(|| tabs.tab_rect(&ui.c.tokens, area, selected));
-        // The pill glides from where it is; before its first placement it rests on the target.
-        let highlight = target.map(|t| ui.st.motion.rail.rect().unwrap_or(t));
-        tabs.draw_with_highlight(&mut ui.c, area, highlight, |k| Act::Section(indices[k]));
-        y = area.bottom() + 10.0 * s;
-    }
+
+    let sh_h = SectionHeader::height(&ui.c.tokens);
+    let head = Rect::new(x + 10.0 * s, y + 4.0 * s, inner_w - 10.0 * s, sh_h);
+    SectionHeader::new("AetherShell").draw::<Act>(&mut ui.c, head, None);
+    y = head.bottom();
+    let items: Vec<TabItem<'_>> =
+        SECTIONS.iter().map(|sec| TabItem { label: sec.label, icon: Some(sec.icon) }).collect();
+    let selected = if ui.st.searching() { usize::MAX } else { current };
+    let tabs = Tabs { items: &items, selected, mode: TabStripMode::LeftRail };
+    let last = tabs.tab_rect(&ui.c.tokens, Rect::new(x, y, inner_w, 0.0), items.len() - 1);
+    let area = Rect::new(x, y, inner_w, (last.bottom() - y).min((bottom - y).max(0.0)));
+    let target = (selected < items.len()).then(|| tabs.tab_rect(&ui.c.tokens, area, selected));
+    // The pill glides from where it is; before its first placement it rests on the target.
+    let highlight = target.map(|t| ui.st.motion.rail.rect().unwrap_or(t));
+    tabs.draw_with_highlight(&mut ui.c, area, highlight, Act::Section);
+
     if let Some((text, ok)) = &ui.st.status {
         let r = Rect::new(14.0 * s, h - 34.0 * s, w - 24.0 * s, 24.0 * s);
         ui.c.text(r, text.clone(), FontRole::Small, if *ok { pal.ok } else { pal.crit }, Align::Left);
     }
     target
-}
-
-/// A closed rail group: its name and a chevron; opens the group's first section.
-fn collapsed_group(ui: &mut Ui<'_>, group: Group, r: Rect, act: Act) {
-    let s = ui.s();
-    let pal = ui.c.pal;
-    let hovered = ui.c.hovered(&r);
-    ui.c.hit(r, act);
-    if hovered {
-        let radius = ui.c.tokens.pill_radius;
-        ui.c.fill(r, radius, pal.pill_hover);
-    }
-    let ink = if hovered { pal.text } else { pal.muted };
-    let side = ui.c.tokens.body_size * 1.5;
-    let chevron = Rect::new(r.right() - 10.0 * s - side, r.y, side, r.h);
-    ui.c.text(chevron, "\u{E76C}", FontRole::Icon, ink, Align::Right);
-    let label = Rect::new(r.x + 10.0 * s, r.y, (chevron.x - r.x - 10.0 * s).max(0.0), r.h);
-    ui.c.text(label, group.label(), FontRole::Body, ink, Align::Left);
 }
 
 /// Bottom Keep/Revert bar of a pending change with its countdown.
@@ -1174,9 +1136,6 @@ mod tests {
                 st.go(i);
                 st.module = (section.id == "bar").then_some(0);
                 st.open = u16::MAX;
-                if section.group == Group::System {
-                    st.sys = system::tests::sample();
-                }
                 st.legacy_exists = true;
                 let hits = all_hits(&mut st, &cfg);
                 for (k, spec) in SPECS.iter().enumerate().filter(|(_, x)| x.section == section.id) {
@@ -1186,7 +1145,7 @@ mod tests {
                         "bar.layout" => Some(Act::Move(1, true)),
                         "bar.reset" => Some(Act::BarMore),
                         "gaming.extra_game_dirs" => Some(Act::GameDirs(ListAction::Add)),
-                        id if id.starts_with("preset.") || id.starts_with("system.") => Some(Act::Row(k)),
+                        id if id.starts_with("preset.") => Some(Act::Row(k)),
                         _ => None,
                     };
                     let found = match custom {
@@ -1244,6 +1203,7 @@ mod tests {
     fn desktop_is_calm_at_rest_and_discloses_progressively() {
         let mut cfg = Config::default();
         let mut st = at("desktop");
+        let dock_head = ["dock.enabled"];
         let rest = [
             "desktop.taskbar_mode",
             "replace_win_key",
@@ -1255,8 +1215,9 @@ mod tests {
             "desktop.win_n_button",
         ];
         let aether = ["apps.files_win_e", "apps.files_internal"];
-        let opt = ["dock.enabled", "hot_corners.enabled"];
-        assert_eq!(rows(&mut st, &cfg), [&rest[..], &aether[..], &opt[..]].concat());
+        let wm = ["wm.enabled", "wm.tiling_chords"];
+        let corners = ["hot_corners.enabled"];
+        assert_eq!(rows(&mut st, &cfg), [&dock_head[..], &rest[..], &aether[..], &wm[..], &corners[..]].concat());
 
         cfg.desktop.replace_osd = true;
         assert!(rows(&mut st, &cfg).contains(&"desktop.pass_media_keys"), "media keys only with the indicator");
@@ -1264,22 +1225,47 @@ mod tests {
         assert!(rows(&mut st, &cfg).contains(&"hot_corners.top_left"));
         cfg.dock.enabled = true;
         let shown = rows(&mut st, &cfg);
-        for id in ["dock.position", "dock.icon_size", "dock.stacks", "dock.trash", "dock.hotkey"] {
+        for id in [
+            "dock.auto_hide",
+            "dock.pure_macos",
+            "dock.show_labels",
+            "dock.multi_monitor",
+            "dock.position",
+            "dock.icon_size",
+            "dock.stacks",
+            "dock.trash",
+            "dock.hotkey",
+        ] {
             assert!(shown.contains(&id), "{id}");
         }
-        // Nothing advanced lives here any more.
+        // Pure macOS dock hides inline running-app labels.
+        cfg.dock.pure_macos = true;
+        assert!(!rows(&mut st, &cfg).contains(&"dock.show_labels"));
+        // Window styling & tiling progressively disclose.
+        cfg.wm.enabled = true;
+        cfg.wm.tiling_chords = true;
+        let shown = rows(&mut st, &cfg);
+        for id in ["wm.focus_border", "wm.caption_tint", "wm.corners", "wm.dark_titlebars", "wm.gap_dip"] {
+            assert!(shown.contains(&id), "{id}");
+        }
+        assert!(!shown.contains(&"wm.exclude_exes"), "collapsed");
+        st.disclose(Disclosure::WmExclude);
+        assert!(rows(&mut st, &cfg).contains(&"wm.exclude_exes"));
         assert!(!shown.iter().any(|id| id.starts_with("advanced.")));
         st.go(0);
         assert_eq!(st.open, 0);
     }
 
     #[test]
-    fn advanced_holds_config_tools_and_diagnostics() {
+    fn gaming_section_holds_ai_media_windows_links_and_diagnostics() {
         let cfg = Config::default();
-        let mut st = at("advanced");
-        assert_eq!(rows(&mut st, &cfg), ["advanced.open_config"], "nothing to import");
+        let mut st = at("gaming");
+        let r = rows(&mut st, &cfg);
+        assert!(r.contains(&"ai.edit_accounts") && r.contains(&"ai.refresh"));
+        assert!(r.contains(&"win.display") && r.contains(&"win.startup") && r.contains(&"win.defaults"));
+        assert!(r.contains(&"advanced.open_config") && !r.contains(&"advanced.reimport"), "nothing to import");
         st.legacy_exists = true;
-        assert_eq!(rows(&mut st, &cfg), ["advanced.open_config", "advanced.reimport"]);
+        assert!(rows(&mut st, &cfg).contains(&"advanced.reimport"));
         assert!(!all_hits(&mut st, &cfg).contains(&Act::Disclose(Disclosure::Diagnostics)), "no stats yet");
         st.pacing = Some("Frame pacing: 0 fps".into());
         assert!(all_hits(&mut st, &cfg).contains(&Act::Disclose(Disclosure::Diagnostics)));
@@ -1291,7 +1277,7 @@ mod tests {
     #[test]
     fn raw_config_is_shown_only_on_request() {
         let cfg = Config::default();
-        let mut st = at("advanced");
+        let mut st = at("gaming");
         st.toml = Some("secret_line = 1".into());
         let shows = |st: &SettingsState| {
             let f = frame(st, &cfg, Instant::now());
@@ -1501,7 +1487,7 @@ mod tests {
         assert!(m.thumb(act).is_none());
         // Section switch starts a fade-through; scroll jumps to the top.
         st.scroll = 300.0;
-        st.go(schema::section_index("media").unwrap());
+        st.go(schema::section_index("gaming").unwrap());
         assert!(st.motion.fade.is_moving() && st.scroll == 0.0);
         let f = frame(&st, &cfg, Instant::now());
         assert_clean(&f);
@@ -1513,7 +1499,7 @@ mod tests {
     #[test]
     fn cards_are_single_unstroked_fills_with_intrinsic_controls() {
         let cfg = Config::default();
-        for id in ["quick", "appearance", "launcher", "media", "gaming", "desktop", "advanced"] {
+        for id in ["quick", "desktop", "launcher", "appearance", "gaming"] {
             let st = at(id);
             let f = frame(&st, &cfg, Instant::now());
             let row = |x: &Rect| x.w > 500.0 && x.x > 208.0;
@@ -1532,7 +1518,7 @@ mod tests {
         }
         // Large windows centre the column instead of stretching it.
         let measure = |t: &str, _: FontRole| t.chars().count() as f32 * 7.0;
-        let f = build(&at("media"), &cfg, DesignTokens::from_config(&cfg), (1600.0, 900.0), None, &measure, Instant::now());
+        let f = build(&at("gaming"), &cfg, DesignTokens::from_config(&cfg), (1600.0, 900.0), None, &measure, Instant::now());
         let r = f.canvas.hits.iter().find(|h| matches!(h.1, Act::Row(_))).unwrap().0;
         assert_eq!(r.w, COLUMN_W);
         assert!(((r.x - RAIL_W) - (1600.0 - r.right())).abs() < 0.01);
@@ -1541,12 +1527,21 @@ mod tests {
     #[test]
     fn controls_win_over_their_row_and_rows_are_inert() {
         let mut cfg = Config::default();
-        let f = frame(&at("media"), &cfg, Instant::now());
-        let i = schema::index_of("media.watch_obs").unwrap();
+        let mut st = at("desktop");
+        let f = frame(&st, &cfg, Instant::now());
+        let i = schema::index_of("dock.enabled").unwrap();
         let r = f.canvas.hits.iter().find(|h| h.1 == Act::Toggle(i)).unwrap().0;
         assert_eq!(hit_test(&f.canvas.hits, (r.x + r.w / 2.0, r.y + r.h / 2.0)), Some(Act::Toggle(i)));
         assert_eq!(hit_test(&f.canvas.hits, (r.x - 60.0, r.y + r.h / 2.0)), Some(Act::Row(i)));
         assert!(!edit(Act::Row(i), &mut cfg) && !edit(Act::Disclose(Disclosure::Toml), &mut cfg));
+        // Keyboard focus draws a crisp 2px accent ring over the focused control.
+        st.kbd_focus = Some(Act::Toggle(i));
+        let f = frame(&st, &cfg, Instant::now());
+        assert_clean(&f);
+        assert!(
+            f.canvas.cmds.iter().any(|c| matches!(c, Cmd::StrokeRect { width, color, .. } if (*width - 2.0).abs() < 0.01 && *color == f.canvas.pal.accent)),
+            "keyboard focus must render a 2px accent focus ring"
+        );
     }
 
     #[test]
@@ -1698,175 +1693,222 @@ mod tests {
         assert!(Effects::ALL.wm && Effects::ALL.shell_guard);
     }
 
-    /// A System page at rest with sample probe results.
-    fn system_at(section: &str) -> SettingsState {
-        let mut st = at(section);
-        st.sys = system::tests::sample();
-        st
+    #[test]
+    fn flat_rail_shows_all_six_sections_and_launcher_shows_native_file_index() {
+        let cfg = Config::default();
+        let f = frame(&at("quick"), &cfg, Instant::now());
+        assert_clean(&f);
+        for i in 0..SECTIONS.len() {
+            assert!(has(&f, Act::Section(i)), "missing rail section {}", SECTIONS[i].id);
+        }
+        let pill = f.rail_target.expect("selected section");
+        assert!(pill.right() <= RAIL_W && pill.bottom() <= SIZE.1);
+        // Fits a 640 DIP window even at maximum UI scale (1.35x).
+        let mut big = cfg.clone();
+        big.typography.ui_scale = 1.35;
+        let f = frame(&at("quick"), &big, Instant::now());
+        let rail_hits = f.canvas.hits.iter().filter(|h| matches!(h.1, Act::Section(_)) && h.0.x < RAIL_W);
+        assert_eq!(rail_hits.clone().count(), SECTIONS.len());
+        assert!(rail_hits.clone().all(|h| h.0.bottom() <= SIZE.1));
+
+        // Spotlight & files renders live native file index status & Rebuild button.
+        let mut st = at("launcher");
+        st.file_index = Some(aether_files::FileIndexStatus {
+            phase: aether_files::IndexPhase::Ready,
+            entry_count: 42_500,
+            updated_epoch: 1_800_000_000,
+        });
+        let f = frame(&st, &cfg, Instant::now());
+        assert_clean(&f);
+        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
+        assert!(t.iter().any(|x| x.contains("42,500 entries indexed")), "{t:?}");
+        assert!(has(&f, Act::Button(schema::index_of("files.reindex").unwrap())));
     }
 
-    /// No circles, ellipses or arcs: every rounded shape on every System page, including its
-    /// confirmation cards, key entry and Keep/Revert bar, stays within `0.4 * min(w, h)`.
     #[test]
-    fn system_pages_draw_no_circles_in_any_state() {
-        let geometric = |c: &Cmd| match c {
-            Cmd::FillRect { rect, radius, .. }
-            | Cmd::StrokeRect { rect, radius, .. }
-            | Cmd::GradRect { rect, radius, .. }
-            | Cmd::FillRectLive { rect, radius, .. }
-            | Cmd::StrokeRectLive { rect, radius, .. }
-            | Cmd::GradRectLive { rect, radius, .. }
-            | Cmd::GradStrokeRect { rect, radius, .. } => Some((*rect, *radius)),
-            _ => None,
-        };
-        for theme in [ThemeName::TokyoNight, ThemeName::PureOled, ThemeName::CarbonGlass] {
-            for scale in [0.85, 1.0, 1.35] {
+    fn widget_actions_mutate_config_and_preserve_unknown_ids() {
+        use aether_types::LauncherWidgetItem;
+        use WidgetId::{Focus, NowPlaying, Schedule};
+
+        let mut cfg = Config::default();
+        cfg.launcher_widgets.items.clear();
+        cfg.launcher_widgets.items.push(LauncherWidgetItem { id: "weather_future".into(), weight: 5 });
+
+        assert!(edit(Act::WidgetToggle(Schedule), &mut cfg));
+        assert!(edit(Act::WidgetToggle(Focus), &mut cfg));
+        assert_eq!(
+            cfg.launcher_widgets.items.iter().map(|i| (i.id.as_str(), i.weight)).collect::<Vec<_>>(),
+            [("weather_future", 5), ("schedule", 1), ("focus", 1)]
+        );
+
+        // Resize Schedule larger (1:1 -> 2:1), then move it right (carries weight 2, skips unknown).
+        assert!(edit(Act::WidgetResize(Schedule, true), &mut cfg));
+        assert_eq!(
+            cfg.launcher_widgets.items.iter().map(|i| (i.id.as_str(), i.weight)).collect::<Vec<_>>(),
+            [("weather_future", 5), ("schedule", 2), ("focus", 1)]
+        );
+        assert!(edit(Act::WidgetMove(Schedule, 1), &mut cfg));
+        assert_eq!(
+            cfg.launcher_widgets.items.iter().map(|i| (i.id.as_str(), i.weight)).collect::<Vec<_>>(),
+            [("weather_future", 5), ("focus", 1), ("schedule", 2)]
+        );
+        assert!(!edit(Act::WidgetMove(Schedule, 1), &mut cfg), "already at right edge");
+        assert!(edit(Act::WidgetResize(Schedule, false), &mut cfg));
+        assert_eq!(
+            cfg.launcher_widgets.items.iter().map(|i| (i.id.as_str(), i.weight)).collect::<Vec<_>>(),
+            [("weather_future", 5), ("focus", 1), ("schedule", 1)]
+        );
+
+        // Adding a third widget resets known weights to equal while keeping the unknown entry.
+        assert!(edit(Act::WidgetResize(Focus, true), &mut cfg));
+        assert!(edit(Act::WidgetToggle(NowPlaying), &mut cfg));
+        assert_eq!(
+            cfg.launcher_widgets.items.iter().map(|i| (i.id.as_str(), i.weight)).collect::<Vec<_>>(),
+            [("weather_future", 5), ("focus", 1), ("schedule", 1), ("now_playing", 1)]
+        );
+        assert!(edit(Act::WidgetToggle(Focus), &mut cfg));
+        assert_eq!(
+            cfg.launcher_widgets.items.iter().map(|i| (i.id.as_str(), i.weight)).collect::<Vec<_>>(),
+            [("weather_future", 5), ("schedule", 1), ("now_playing", 1)]
+        );
+    }
+
+    #[test]
+    fn launcher_widgets_group_renders_clean_non_overlapping_hits_for_0_2_and_4_widgets() {
+        use aether_types::LauncherWidgetItem;
+
+        let item = |id: WidgetId| LauncherWidgetItem { id: id.id().into(), weight: 1 };
+        let configs: [(usize, Vec<WidgetId>, &str); 3] = [
+            (0, vec![], "0 of 4 active"),
+            (2, vec![WidgetId::Schedule, WidgetId::Focus], "2 of 4 active"),
+            (4, WidgetId::ALL.to_vec(), "4 of 4 active"),
+        ];
+
+        for scale in [0.85, 1.0, 1.35] {
+            for (count, active, count_text) in &configs {
                 let mut cfg = Config::default();
-                cfg.theme = theme;
                 cfg.typography.ui_scale = scale;
-                cfg.appearance.corner_radius = 40.0;
-                cfg.appearance.pill_radius = 40.0;
-                for page in system::Page::ALL {
-                    let mut st = system_at(page.section());
-                    st.sys.key_for = Some("Cafe".into());
-                    st.sys.confirm = Some(system::Confirm::Clean);
-                    st.sys.guard.arm(Box::default(), Instant::now());
-                    let mut scroll = 0.0;
-                    loop {
-                        st.scroll = scroll;
-                        let f = frame(&st, &cfg, Instant::now());
-                        assert_clean(&f);
-                        for (rect, radius) in f.canvas.cmds.iter().filter_map(geometric) {
-                            let max = 0.4 * rect.w.min(rect.h).max(0.0) + 1e-3;
-                            assert!(radius <= max, "{page:?} at {scale}: radius {radius} on {rect:?}");
-                        }
-                        if scroll >= f.area.max_scroll() {
-                            break;
-                        }
-                        scroll = scrolled(scroll, 200.0, f.area.content_h, f.area.viewport.h);
+                cfg.launcher_widgets.enabled = *count > 0;
+                cfg.launcher_widgets.items = active.iter().copied().map(item).collect();
+
+                let mut st = at("launcher");
+                let mut f = frame(&st, &cfg, Instant::now());
+                assert_clean(&f);
+                // Every rounded primitive obeys radius <= 0.4 * min(w, h).
+                for cmd in &f.canvas.cmds {
+                    if let Some((rect, radius)) = cmd.rounded_shape() {
+                        assert!(
+                            radius <= 0.4 * rect.w.min(rect.h).max(0.0) + 1e-3,
+                            "{count} widgets @{scale}: radius {radius} on {rect:?}"
+                        );
                     }
+                }
+
+                // Collect interactive hits (excluding intentional Row backdrop behind its own control).
+                let controls: Vec<(Rect, Act)> = f
+                    .canvas
+                    .hits
+                    .iter()
+                    .copied()
+                    .filter(|(_, a)| !matches!(a, Act::Row(_)))
+                    .collect();
+                for (i, (a_rect, a_act)) in controls.iter().enumerate() {
+                    for (b_rect, b_act) in &controls[i + 1..] {
+                        assert!(
+                            a_rect.intersect(b_rect).is_none_or(|o| o.w < 0.01 || o.h < 0.01),
+                            "{count} widgets @{scale}: overlapping hits {a_act:?} ({a_rect:?}) and {b_act:?} ({b_rect:?})"
+                        );
+                    }
+                }
+
+                // Master toggle and active count appear at the top of the Launcher section.
+                let enabled_idx = schema::index_of("launcher_widgets.enabled").unwrap();
+                assert!(has(&f, Act::Toggle(enabled_idx)));
+                let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
+                assert!(t.iter().any(|x| x == "Widgets"), "Widgets group heading");
+                assert!(t.iter().any(|x| x == count_text), "missing {count_text} for {count} widgets");
+                if *count == 0 {
+                    assert!(t.iter().any(|x| x == "Select up to 4 widgets below to preview the row"));
+                } else {
+                    // Inert preview draws sample cards without adding any hits inside the preview stage.
+                    assert!(t.iter().any(|x| x.contains("14:30")));
+                    let preview_top = f
+                        .canvas
+                        .hits
+                        .iter()
+                        .find(|(_, a)| *a == Act::Toggle(enabled_idx))
+                        .unwrap()
+                        .0
+                        .bottom();
+                    let preview_bottom = f
+                        .canvas
+                        .hits
+                        .iter()
+                        .find(|(_, a)| *a == Act::WidgetToggle(WidgetId::Schedule))
+                        .unwrap()
+                        .0
+                        .y;
+                    let stage = f
+                        .canvas
+                        .cmds
+                        .iter()
+                        .find_map(|c| match c {
+                            Cmd::FillRect { rect, color, .. }
+                                if *color == f.canvas.pal.panel_bg
+                                    && rect.x > RAIL_W
+                                    && rect.y >= preview_top
+                                    && rect.bottom() <= preview_bottom + 10.0 * scale =>
+                            {
+                                Some(*rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("preview stage rect");
+                    for (hr, act) in &controls {
+                        assert!(
+                            stage.intersect(hr).is_none(),
+                            "preview must stay inert, found hit {act:?} at {hr:?} intersecting {stage:?}"
+                        );
+                    }
+                }
+
+                // All 4 source toggles stay in fixed vertical order across 0, 2, and 4 widgets.
+                let mut hits = all_hits(&mut st, &cfg);
+                for id in WidgetId::ALL {
+                    assert!(hits.contains(&Act::WidgetToggle(id)), "missing toggle for {id:?}");
+                }
+                if scale == 1.0 {
+                    st.scroll = 0.0;
+                    f = frame(&st, &cfg, Instant::now());
+                    let ys: Vec<f32> = WidgetId::ALL
+                        .iter()
+                        .map(|id| f.canvas.hits.iter().find(|(_, a)| *a == Act::WidgetToggle(*id)).unwrap().0.y)
+                        .collect();
+                    assert!(ys.windows(2).all(|w| w[0] < w[1]), "source rows in fixed top-to-bottom order: {ys:?}");
+                }
+
+                // Move & resize buttons only appear when applicable.
+                hits.dedup();
+                match *count {
+                    0 => {
+                        assert!(!hits.iter().any(|a| matches!(a, Act::WidgetMove(..) | Act::WidgetResize(..))));
+                    }
+                    2 => {
+                        assert!(hits.contains(&Act::WidgetMove(WidgetId::Schedule, 1)));
+                        assert!(!hits.contains(&Act::WidgetMove(WidgetId::Schedule, -1)));
+                        assert!(hits.contains(&Act::WidgetMove(WidgetId::Focus, -1)));
+                        assert!(hits.contains(&Act::WidgetResize(WidgetId::Schedule, true)));
+                        assert!(hits.contains(&Act::WidgetResize(WidgetId::Schedule, false)));
+                    }
+                    4 => {
+                        assert!(hits.contains(&Act::WidgetMove(WidgetId::Schedule, 1)));
+                        assert!(hits.contains(&Act::WidgetMove(WidgetId::NowPlaying, -1)));
+                        assert!(hits.contains(&Act::WidgetMove(WidgetId::NowPlaying, 1)));
+                        assert!(!hits.iter().any(|a| matches!(a, Act::WidgetResize(..))), "4 widgets have fixed 1+1+1+1 ratio");
+                    }
+                    _ => unreachable!(),
                 }
             }
         }
-    }
-
-    #[test]
-    fn search_finds_system_settings_and_opens_their_page() {
-        let cfg = Config::default();
-        let mut st = SettingsState::default();
-        for (query, id) in [
-            ("resolution", "system.display.resolution"),
-            ("refresh rate", "system.display.refresh"),
-            ("volume", "system.sound.output"),
-            ("wi-fi", "system.network.wifi"),
-            ("bluetooth", "system.network.bluetooth"),
-            ("wallpaper", "system.personalization.wallpaper"),
-            ("uninstall", "system.apps.installed"),
-            ("startup", "system.apps.startup"),
-            ("power plan", "system.power.plan"),
-            ("sleep", "system.power.sleep"),
-            ("default apps", "system.about.defaults"),
-            ("rounded corners", "wm.corners"),
-            ("tiling", "wm.tiling_chords"),
-        ] {
-            st.search.set(query);
-            let f = frame(&st, &cfg, Instant::now());
-            assert_clean(&f);
-            let k = schema::index_of(id).unwrap();
-            let reachable = [Act::Button(k), Act::Toggle(k), Act::Open(k), Act::Pick(k, 0), Act::Slider(k)];
-            assert!(f.canvas.hits.iter().any(|h| reachable.contains(&h.1)), "{query} -> {id}");
-            assert!(f.rail_target.is_none());
-        }
-        // Results are grouped under their page's name.
-        st.search.set("resolution");
-        let f = frame(&st, &cfg, Instant::now());
-        assert!(texts(&f).iter().any(|x| x.0 == SECTIONS[schema::section_index("system_display").unwrap()].label));
-    }
-
-    #[test]
-    fn rail_opens_one_group_and_offers_the_other_as_a_row() {
-        let cfg = Config::default();
-        let system = schema::section_index("system_display").unwrap();
-        let sound = schema::section_index("system_sound").unwrap();
-        // AetherShell open: all 8 sections, System collapsed to its first page.
-        let f = frame(&at("quick"), &cfg, Instant::now());
-        assert_clean(&f);
-        for i in schema::group_sections(Group::AetherShell) {
-            assert!(has(&f, Act::Section(i)), "{}", SECTIONS[i].id);
-        }
-        assert!(has(&f, Act::Section(system)) && !has(&f, Act::Section(sound)));
-        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
-        assert!(t.iter().any(|x| x == "AetherShell") && t.iter().any(|x| x == "System"));
-        // System open: its 7 pages, AetherShell collapsed to Quick setup; the pill rests in the rail.
-        let f = frame(&system_at("system_sound"), &cfg, Instant::now());
-        for i in schema::group_sections(Group::System) {
-            assert!(has(&f, Act::Section(i)), "{}", SECTIONS[i].id);
-        }
-        assert!(has(&f, Act::Section(0)) && !has(&f, Act::Section(schema::section_index("advanced").unwrap())));
-        let pill = f.rail_target.expect("selected page");
-        assert!(pill.right() <= RAIL_W && pill.bottom() <= SIZE.1);
-        // Everything fits a 640 DIP window even at a large UI scale.
-        let mut big = cfg.clone();
-        big.typography.ui_scale = 1.35;
-        for id in ["quick", "system_display"] {
-            let f = frame(&at(id), &big, Instant::now());
-            let rail_hits = f.canvas.hits.iter().filter(|h| matches!(h.1, Act::Section(_)) && h.0.x < RAIL_W);
-            assert!(rail_hits.clone().count() >= 8 && rail_hits.clone().all(|h| h.0.bottom() <= SIZE.1), "{id}");
-        }
-    }
-
-    #[test]
-    fn display_change_shows_its_own_keep_bar_and_the_key_is_masked() {
-        let cfg = Config::default();
-        let mut st = system_at("system_display");
-        let t0 = Instant::now();
-        st.sys.guard.arm(Box::default(), t0);
-        let f = frame(&st, &cfg, t0 + Duration::from_secs(5));
-        assert_clean(&f);
-        let (keep, revert) = (Act::Sys(system::SysAct::DisplayKeep), Act::Sys(system::SysAct::DisplayRevert));
-        for act in [keep, revert] {
-            let r = f.canvas.hits.iter().find(|h| h.1 == act).unwrap().0;
-            assert_eq!(hit_test(&f.canvas.hits, (r.x + r.w / 2.0, r.y + r.h / 2.0)), Some(act));
-        }
-        assert!(texts(&f).iter().any(|x| x.0 == "10s") && f.area.viewport.bottom() < SIZE.1);
-        assert!(!has(&f, Act::Keep), "the appearance guard is separate");
-
-        // The Wi-Fi key is never drawn as typed.
-        let mut st = system_at("system_network");
-        st.sys.key_for = Some("Cafe".into());
-        st.focus = Some(Field::WifiKey);
-        st.edit.set("hunter2\u{E9}");
-        let f = frame(&st, &cfg, Instant::now());
-        assert_clean(&f);
-        let t: Vec<String> = texts(&f).into_iter().map(|x| x.0).collect();
-        assert!(!t.iter().any(|x| x.contains("hunter")), "key drawn in clear");
-        assert!(t.iter().any(|x| x == "********"), "one mask character per typed character");
-        assert!(has(&f, Act::Sys(system::SysAct::WifiSubmit)) && has(&f, Act::Sys(system::SysAct::WifiCancel)));
-        assert_eq!(st.field_text(Field::WifiKey, &cfg), "", "nothing stored to start from");
-        let mut c = cfg.clone();
-        assert_eq!(st.commit_field(&mut c), Ok(false), "never written to the config");
-    }
-
-    #[test]
-    fn personalization_hosts_window_styling_with_progressive_rows() {
-        let mut cfg = Config::default();
-        let mut st = system_at("system_personalization");
-        let shown = rows(&mut st, &cfg);
-        for id in ["system.personalization.wallpaper", "theme", "wm.enabled", "wm.tiling_chords"] {
-            assert!(shown.contains(&id), "{id}");
-        }
-        assert!(!shown.contains(&"wm.focus_border") && !shown.contains(&"wm.gap_dip"), "gated at rest");
-        cfg.wm.enabled = true;
-        cfg.wm.tiling_chords = true;
-        let shown = rows(&mut st, &cfg);
-        for id in ["wm.focus_border", "wm.caption_tint", "wm.corners", "wm.dark_titlebars", "wm.gap_dip"] {
-            assert!(shown.contains(&id), "{id}");
-        }
-        assert!(!shown.contains(&"wm.exclude_exes"), "collapsed");
-        st.disclose(Disclosure::WmExclude);
-        assert!(rows(&mut st, &cfg).contains(&"wm.exclude_exes"));
-        // Nothing is open before its probe lands.
-        let f = frame(&at("system_personalization"), &cfg, Instant::now());
-        assert!(texts(&f).iter().any(|x| x.0.starts_with("Reading")));
     }
 }

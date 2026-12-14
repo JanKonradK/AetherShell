@@ -561,7 +561,11 @@ impl ContextMenuHost {
             }
             OverlayEvent::Key(vk) => return self.apply_key(tokens, VIRTUAL_KEY(vk)),
             OverlayEvent::Dismiss => return Some(MenuOutcome::Dismissed),
-            OverlayEvent::Frame | OverlayEvent::TransitDone => {}
+            OverlayEvent::RightDown(_, _)
+            | OverlayEvent::RightUp(_, _)
+            | OverlayEvent::Char(_)
+            | OverlayEvent::Frame
+            | OverlayEvent::TransitDone => {}
         }
         None
     }

@@ -236,11 +236,16 @@ fn from_found_path(path: &str, env: &dyn ResolveEnv) -> Option<IconTarget> {
     Some(IconTarget::ShellPath(path.to_string()))
 }
 
+const SETTINGS_AUMID: &str = "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+
 /// Steps 1–6 of the pinned chain; `None` = monogram.
 fn resolve_chain(spec: &str, env: &dyn ResolveEnv) -> Option<(IconTarget, Option<String>)> {
     let s = spec.trim().trim_matches('"');
     if s.is_empty() {
         return None;
+    }
+    if s.to_ascii_lowercase().starts_with("ms-settings:") {
+        return Some((IconTarget::AppsFolder(SETTINGS_AUMID.to_string()), Some("Settings".to_string())));
     }
     if let Some(aumid) = aumid_of_spec(s) {
         return Some((IconTarget::AppsFolder(aumid.to_string()), None));
@@ -582,6 +587,11 @@ fn lumas() -> &'static Mutex<HashMap<String, f32>> {
 /// Clean name the icon thread resolved for `identity`.
 pub fn resolved_name(identity: &str) -> Option<String> {
     names().lock().get(identity).filter(|n| !n.trim().is_empty()).cloned()
+}
+
+/// Drops cached display names so groups re-resolve once the launcher app index finishes loading.
+pub fn clear_resolved_names() {
+    names().lock().clear();
 }
 
 /// Luminance computed once when `identity`'s icon was extracted.

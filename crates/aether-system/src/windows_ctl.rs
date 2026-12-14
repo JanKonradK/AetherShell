@@ -9,11 +9,11 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetShellWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 fn target() -> Option<HWND> {
@@ -200,8 +200,9 @@ pub fn is_application_frame(hwnd: HWND) -> bool {
     class_name(hwnd) == "ApplicationFrameWindow"
 }
 
-/// Pid of the app that owns `hwnd`. For `ApplicationFrameHost` frames this is the hosted
-/// `Windows.UI.Core.CoreWindow` child's pid; `0` when the window is gone.
+/// Pid of the app that owns `hwnd`. For `ApplicationFrameHost` frames this prefers the hosted
+/// `Windows.UI.Core.CoreWindow` child's pid, falling back to any hosted child window with a
+/// different pid (WinUI 3 / minimized UWP frames); `0` when the window is gone.
 pub fn resolve_app_pid(hwnd: HWND) -> u32 {
     let pid = window_pid(hwnd);
     if pid == 0 || !is_application_frame(hwnd) {
@@ -209,36 +210,44 @@ pub fn resolve_app_pid(hwnd: HWND) -> u32 {
     }
     struct Find {
         host: u32,
-        found: u32,
+        core: u32,
+        any: u32,
     }
     unsafe extern "system" fn cb(child: HWND, lp: LPARAM) -> BOOL {
         let f = &mut *(lp.0 as *mut Find);
-        if class_name(child) == "Windows.UI.Core.CoreWindow" {
-            let p = window_pid(child);
-            if p != 0 && p != f.host {
-                f.found = p;
+        let p = window_pid(child);
+        if p != 0 && p != f.host {
+            if f.any == 0 {
+                f.any = p;
+            }
+            if class_name(child) == "Windows.UI.Core.CoreWindow" {
+                f.core = p;
                 return BOOL(0);
             }
         }
         BOOL(1)
     }
-    let mut find = Find { host: pid, found: 0 };
+    let mut find = Find { host: pid, core: 0, any: 0 };
     // SAFETY: callback only writes into `find`, which outlives the call.
     unsafe {
         let _ = EnumChildWindows(Some(hwnd), Some(cb), LPARAM(&raw mut find as isize));
     }
-    if find.found != 0 {
-        find.found
+    if find.core != 0 {
+        find.core
+    } else if find.any != 0 {
+        find.any
     } else {
         pid
     }
 }
 
-/// Alt-Tab rules: visible, uncloaked, titled, unowned (or `WS_EX_APPWINDOW`), not a tool window.
+/// Taskbar / Alt-Tab rules: visible, uncloaked, not a tool/no-activate window (unless
+/// `WS_EX_APPWINDOW`), unowned or owned only by an invisible helper window (`GetLastActivePopup`
+/// matches), and titled (or a large captioned/app window briefly lacking a title).
 fn is_app_window(hwnd: HWND) -> bool {
     // SAFETY: read-only queries on a live window.
     unsafe {
-        if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
+        if !IsWindowVisible(hwnd).as_bool() {
             return false;
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
@@ -248,7 +257,24 @@ fn is_app_window(hwnd: HWND) -> bool {
         }
         let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
         if !app && !owner.is_invalid() {
-            return false;
+            let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+            let visible_owner = IsWindowVisible(owner).as_bool();
+            if visible_owner || root_owner.is_invalid() || GetLastActivePopup(root_owner) != hwnd {
+                return false;
+            }
+        }
+        if GetWindowTextLengthW(hwnd) == 0 {
+            if IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            if !app && (style & WS_CAPTION.0) == 0 {
+                return false;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_err() || (rc.right - rc.left) < 120 || (rc.bottom - rc.top) < 80 {
+                return false;
+            }
         }
     }
     !is_cloaked(hwnd)

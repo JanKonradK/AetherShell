@@ -47,6 +47,36 @@ impl ThemePalette {
     pub const fn with_alpha(rgba: u32, alpha: u8) -> u32 {
         (rgba & 0xFFFF_FF00) | (alpha as u32)
     }
+
+    /// Composite straight-alpha `fg` over opaque sRGB `bg` (`[r, g, b]` in `0..=1`).
+    pub fn composite_over(fg: u32, bg: [f32; 3]) -> [f32; 3] {
+        let (r, g, b, a) = Self::to_rgba_f32(fg);
+        [r * a + bg[0] * (1.0 - a), g * a + bg[1] * (1.0 - a), b * a + bg[2] * (1.0 - a)]
+    }
+
+    /// Relative luminance (WCAG 2.x) of an opaque sRGB color.
+    pub fn luminance([r, g, b]: [f32; 3]) -> f32 {
+        let lin = |v: f32| if v <= 0.039_28 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    /// WCAG 2.x contrast ratio between `fg` composited over `bg` (resolved on a dark backdrop).
+    pub fn contrast_ratio(fg: u32, bg: u32) -> f32 {
+        let bg_rgb = Self::composite_over(bg, [0.0; 3]);
+        let fg_rgb = Self::composite_over(fg, bg_rgb);
+        let (la, lb) = (Self::luminance(fg_rgb), Self::luminance(bg_rgb));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// Secondary ink guaranteed to meet WCAG 4.5:1 on `bg` (falls back to `text` on frozen palettes
+    /// such as Tokyo Night where `muted` cannot meet 4.5:1 over hover surfaces).
+    pub fn readable_muted(&self, bg: u32) -> u32 {
+        if Self::contrast_ratio(self.muted, bg) >= 4.5 {
+            self.muted
+        } else {
+            self.text
+        }
+    }
 }
 
 impl ThemeName {
@@ -120,6 +150,49 @@ impl ThemeName {
         }
     }
 
+    /// Raised control fill for active segmented thumbs and hover-on-overlay states, always visibly
+    /// elevated above both `pill_bg` and `surface_hi`.
+    pub const fn control_hi(self) -> u32 {
+        match self {
+            Self::Slate => 0x323948FF,
+            Self::Tourbillon => 0x293652FF,
+            Self::Obsidian => 0x343E57FF,
+            Self::Catppuccin => 0x4F526BFF,
+            Self::Nord => 0x566278FF,
+            Self::TokyoNight => 0x3E4668FF,
+            Self::PureOled => 0x2A2A34FF,
+            Self::CarbonGlass => 0x313A4FFF,
+        }
+    }
+
+    /// Selected item fill (`DESIGN.md` §5 `selected`), distinct from hover and paired with a mark.
+    pub const fn selected_bg(self) -> u32 {
+        match self {
+            Self::Slate => 0x233A58FF,
+            Self::Tourbillon => 0x1A3650FF,
+            Self::Obsidian => 0x1F3752FF,
+            Self::Catppuccin => 0x2B3B5EFF,
+            Self::Nord => 0x324B64FF,
+            Self::TokyoNight => 0x283558FF,
+            Self::PureOled => 0x10283DFF,
+            Self::CarbonGlass => 0x19344FFF,
+        }
+    }
+
+    /// High-contrast label/glyph ink on top of `accent` (`>= 4.5:1` across every theme).
+    pub const fn on_accent(self) -> u32 {
+        match self {
+            Self::Slate => 0x0F1B2BFF,
+            Self::Tourbillon => 0x0A1622FF,
+            Self::Obsidian => 0x0A1826FF,
+            Self::Catppuccin => 0x111524FF,
+            Self::Nord => 0x141B24FF,
+            Self::TokyoNight => 0x101424FF,
+            Self::PureOled => 0x061522FF,
+            Self::CarbonGlass => 0x081624FF,
+        }
+    }
+
     /// Resolve palette colors for the theme.
     pub const fn palette(self) -> ThemePalette {
         match self {
@@ -130,7 +203,7 @@ impl ThemeName {
                 pill_hover: 0x252A34F5,
                 border: 0x2D3340A0,
                 text: 0xFAFAFAFF,
-                muted: 0x9BA3B0FF,
+                muted: 0xADB6C5FF,
                 accent: 0x60A5FAFF,
                 ok: 0x4ADE80FF,
                 warn: 0xFBBF24FF,
@@ -143,7 +216,7 @@ impl ThemeName {
                 pill_hover: 0x1F293EEB,
                 border: 0xC8B27C4D,
                 text: 0xF1F5F9FF,
-                muted: 0x94A3B8FF,
+                muted: 0xA6B5C9FF,
                 accent: 0x56CCF2FF,
                 ok: 0x34D399FF,
                 warn: 0xE2C275FF,
@@ -156,7 +229,7 @@ impl ThemeName {
                 pill_hover: 0x2A3246E6,
                 border: 0x33415599,
                 text: 0xE5E9F0FF,
-                muted: 0x94A3B8FF,
+                muted: 0xAAB7CAFF,
                 accent: 0x7DD3FCFF,
                 ok: 0x34D399FF,
                 warn: 0xF59E0BFF,
@@ -169,7 +242,7 @@ impl ThemeName {
                 pill_hover: 0x45475AE6,
                 border: 0x585B7099,
                 text: 0xCDD6F4FF,
-                muted: 0xA6ADC8FF,
+                muted: 0xBAC2DEFF,
                 accent: 0x89B4FAFF,
                 ok: 0xA6E3A1FF,
                 warn: 0xF9E2AFFF,
@@ -182,7 +255,7 @@ impl ThemeName {
                 pill_hover: 0x4C566AE6,
                 border: 0x4C566A99,
                 text: 0xECEFF4FF,
-                muted: 0xD8DEE9AA,
+                muted: 0xD8DEE9FF,
                 accent: 0x88C0D0FF,
                 ok: 0xA3BE8CFF,
                 warn: 0xEBCB8BFF,
@@ -221,7 +294,7 @@ impl ThemeName {
                 pill_hover: 0x262D3DF0,
                 border: 0x94A3B83D,
                 text: 0xF8FAFCFF,
-                muted: 0x94A3B8FF,
+                muted: 0xAAB6C8FF,
                 accent: 0x38BDF8FF,
                 ok: 0x4ADE80FF,
                 warn: 0xFBBF24FF,
@@ -262,8 +335,14 @@ mod tests {
         }
     }
 
-    /// Frozen palettes that miss a target; reported, never retuned here. `(theme, surface, ink)`.
-    const KNOWN_FROZEN_MISSES: &[(ThemeName, &str, &str)] = &[(ThemeName::TokyoNight, "pill_hover", "muted")];
+    /// Frozen palettes that miss 4.5:1 on muted ink; reported, never retuned here (`readable_muted`
+    /// upgrades them to `text` at runtime). `(theme, surface, ink)`.
+    const KNOWN_FROZEN_MISSES: &[(ThemeName, &str, &str)] = &[
+        (ThemeName::TokyoNight, "panel_bg", "muted"),
+        (ThemeName::TokyoNight, "pill_bg", "muted"),
+        (ThemeName::TokyoNight, "pill_hover", "muted"),
+        (ThemeName::TokyoNight, "surface_hi", "muted"),
+    ];
 
     #[test]
     fn every_theme_meets_text_and_glyph_contrast() {
@@ -279,20 +358,31 @@ mod tests {
                 ("surface_hi", over(theme.surface_hi(), panel)),
             ];
             for (name, bg) in surfaces {
-                for (ink, color, min) in [("text", p.text, 4.5), ("muted", p.muted, 3.0)] {
+                for (ink, color, min) in [("text", p.text, 4.5), ("muted", p.muted, 4.5)] {
                     let ratio = contrast(over(color, bg), bg);
                     if ratio < min {
                         let known = KNOWN_FROZEN_MISSES.contains(&(theme, name, ink));
                         assert!(known, "{theme:?}: {ink} on {name} = {ratio:.2} < {min}");
-                        // Frozen misses must not regress further.
-                        assert!(ratio >= min - 0.1, "{theme:?}: {ink} on {name} regressed to {ratio:.2}");
                         failures.push((theme, name, ink));
                     }
                 }
             }
+            // `readable_muted` always achieves >= 4.5 on every surface, even on frozen TokyoNight.
+            for bg in [p.panel_bg, p.pill_bg, p.pill_hover, theme.surface_hi(), theme.selected_bg(), theme.control_hi()] {
+                let r = ThemePalette::contrast_ratio(p.readable_muted(bg), bg);
+                assert!(r >= 4.5, "{theme:?}: readable_muted on {bg:#010x} = {r:.2}");
+            }
+            // `on_accent` and `ink_on(accent)` meet >= 4.5:1 on every theme's accent.
             let accent = over(p.accent, panel);
-            let ratio = contrast(over(ink_on(p.accent), accent), accent);
-            assert!(ratio >= 4.5, "{theme:?}: ink_on(accent) = {ratio:.2}");
+            let r_on = contrast(over(theme.on_accent(), accent), accent);
+            assert!(r_on >= 4.5, "{theme:?}: on_accent = {r_on:.2}");
+            let r_ink = contrast(over(ink_on(p.accent), accent), accent);
+            assert!(r_ink >= 4.5, "{theme:?}: ink_on(accent) = {r_ink:.2}");
+            // `control_hi` is distinctly brighter than both `pill_bg` and `surface_hi` (fixes Segmented).
+            let y_pill = luminance(over(p.pill_bg, panel));
+            let y_hi = luminance(over(theme.surface_hi(), panel));
+            let y_ctrl = luminance(over(theme.control_hi(), panel));
+            assert!(y_ctrl > y_pill && y_ctrl > y_hi, "{theme:?}: control_hi must brighten above pill_bg & surface_hi");
         }
         assert_eq!(failures, KNOWN_FROZEN_MISSES, "stale exemption list");
     }

@@ -1,6 +1,8 @@
 # AetherShell Project Rules
 
 - Full architecture, build commands and PR checklist: `CONTRIBUTING.md`.
+- For UI work, read [DESIGN.md](DESIGN.md). The native rules below take priority over its portable defaults.
+- For launcher widgets, read the [proposal](docs/design/widgets.md) and [source notes](docs/design/research.md). The proposal describes future behavior.
 - Read `.claude/skills/apple-craft/SKILL.md` before changing any UI, surface, radius, color, or interaction in `aether-ui` or `aether-shell`.
 - Hard invariants:
   - Software Direct2D ONLY (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`); 0 `amd*`/`ati*`/`nv*`/`ig*` GPU DLLs in the UI process; no `timeBeginPeriod`. Release PE import gate (`crates/aether-shell/tests/pe_imports.rs`) bans `mf*`/`evr`/`dxgi`/`d3d*`/`dcomp`/`opengl32`/`windowscodecs`/`avrt` and GPU driver prefixes (pre-existing `dxva2.dll` for DDC/CI allowed; WIC and `IDesktopWallpaper` use `CoCreateInstance`, 0 flat WIC imports).

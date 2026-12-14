@@ -93,10 +93,10 @@ impl<'a> Button<'a> {
             };
         }
         let mut ink = match self.style {
-            ButtonStyle::Primary => ink_on(fill),
+            ButtonStyle::Primary => c.tokens.on_accent,
             ButtonStyle::Danger => p.crit,
             ButtonStyle::Secondary => p.text,
-            ButtonStyle::Ghost => mix(p.muted, p.text, t.max(press)),
+            ButtonStyle::Ghost => mix(p.readable_muted(p.panel_bg), p.text, t.max(press)),
         };
         if !enabled {
             fill = if self.style == ButtonStyle::Ghost { base } else { mix(base, alpha(p.pill_bg, 0x60), 0.7) };
@@ -281,8 +281,8 @@ impl Segmented<'_> {
         action: impl Fn(usize) -> A,
     ) -> Option<usize> {
         let p = c.pal;
-        let (radius, thumb) = (c.tokens.pill_radius, c.tokens.surface_hi);
-        c.fill(rect, radius, p.pill_hover);
+        let (radius, track, thumb) = (c.tokens.pill_radius, p.pill_bg, c.tokens.control_hi);
+        c.fill(rect, radius, track);
         let thumb_rect = self.thumb_x(rect).map(|rest_x| {
             let first = self.cell_rect(rect, 0);
             let last = self.cell_rect(rect, self.items.len().saturating_sub(1));
@@ -293,6 +293,7 @@ impl Segmented<'_> {
             c.fill(t, inner_radius(radius, Self::INSET), alpha(thumb, 0xFF));
         }
         let mut hovered = None;
+        let unselected_ink = p.readable_muted(track);
         for (i, label) in self.items.iter().enumerate() {
             let cell = self.cell_rect(rect, i);
             let hit = interact(c, cell, Some(action(i)));
@@ -301,7 +302,7 @@ impl Segmented<'_> {
             }
             let near = thumb_rect.map_or(0.0, |t| (1.0 - (t.x - cell.x).abs() / cell.w.max(1.0)).clamp(0.0, 1.0));
             // Selection is shown by the thumb and ink only; the weight never shifts.
-            let ink = mix(p.muted, p.text, near.max(blend_t(None, hit.hovered)));
+            let ink = mix(unselected_ink, p.text, near.max(blend_t(None, hit.hovered)));
             centered_text(c, cell, label, FontRole::Body, ink);
         }
         hovered
@@ -751,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn button_lifts_on_hover_and_squishes_on_press() {
+    fn button_keeps_target_still_and_changes_fill_on_hover_and_press() {
         let rect = Rect::new(0.0, 0.0, 120.0, 32.0);
         let stroked = |c: &Canvas<u32>| c.cmds.iter().any(|k| matches!(k, Cmd::StrokeRect { .. }));
         let mut c = canvas::<u32>(None);
@@ -766,10 +767,10 @@ mod tests {
         assert!(!stroked(&c), "no stroke on hover");
         let mut c = canvas::<u32>(Some((5.0, 5.0)));
         Button::new("Save", ButtonStyle::Secondary).press(1.0).draw(&mut c, rect, Some(1));
-        assert!(c
-            .cmds
-            .iter()
-            .any(|k| matches!(k, Cmd::PushTransform { scale, dy, .. } if (*scale - 0.96).abs() < 1e-6 && *dy == -1.0)));
+        assert!(
+            !c.cmds.iter().any(|k| matches!(k, Cmd::PushTransform { .. })),
+            "press keeps target and label still per DESIGN.md"
+        );
         assert_eq!(c.hits[0].0, rect, "hit region stays at rest geometry");
         assert_no_circles(&c.cmds);
         let mut c = canvas::<u32>(None);

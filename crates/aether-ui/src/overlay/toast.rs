@@ -721,8 +721,11 @@ impl ToastHost {
                     return Some(pressed);
                 }
             }
-            OverlayEvent::Wheel(_)
+            OverlayEvent::RightDown(_, _)
+            | OverlayEvent::RightUp(_, _)
+            | OverlayEvent::Wheel(_)
             | OverlayEvent::Key(_)
+            | OverlayEvent::Char(_)
             | OverlayEvent::Dismiss
             | OverlayEvent::Frame
             | OverlayEvent::TransitDone => {}

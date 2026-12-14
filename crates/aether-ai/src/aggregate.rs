@@ -5,8 +5,10 @@ use crate::timefmt::{format_countdown, parse_iso};
 use aether_types::{AiAccountUsage, AiProviderKind, AiUsageSnapshot, AiWindowLimit, WindowSpan};
 use chrono::{DateTime, Duration, Utc};
 
-/// Quota data older than this is flagged `Stale`.
-const STALE_AFTER_HOURS: i64 = 24;
+/// 5-hour session quota data older than this is flagged `Stale`.
+const STALE_SESSION_MINS: i64 = 30;
+/// Longer-window (weekly/monthly) quota data older than this is flagged `Stale`.
+const STALE_LONG_HOURS: i64 = 6;
 
 fn rank(p: AiProviderKind) -> u8 {
     match p {
@@ -17,33 +19,60 @@ fn rank(p: AiProviderKind) -> u8 {
     }
 }
 
-/// "5-hour" / "Weekly" from the window span, else the provider's own label.
+/// Descriptive window name: preserves specialized labels (`"Sonnet"`, `"Opus"`, `"Code review"`,
+/// `"Monthly"`, `"Extra usage"`), normalising generic `"Session"` / `"Weekly"` to `"5-hour"` / `"Weekly"`.
 fn span_label(w: &AiWindowLimit) -> &str {
+    let lbl = w.label.trim();
+    if !lbl.is_empty()
+        && !lbl.eq_ignore_ascii_case("session")
+        && !lbl.eq_ignore_ascii_case("weekly")
+        && !lbl.eq_ignore_ascii_case("5-hour")
+    {
+        return lbl;
+    }
     match w.span() {
         WindowSpan::FiveHour => "5-hour",
         WindowSpan::Weekly => "Weekly",
-        WindowSpan::Other => &w.label,
+        WindowSpan::Other => lbl,
     }
 }
 
 /// Build the final snapshot. Windows whose reset time already passed stay listed but do not
-/// count towards the tightest window, since their percentage predates the reset.
+/// count towards the tightest window or best remaining %, since their percentage predates the reset.
 pub(crate) fn build_snapshot(mut accounts: Vec<AiAccountUsage>, now: DateTime<Utc>) -> AiUsageSnapshot {
     accounts.sort_by_cached_key(|a| (rank(a.provider), a.label.to_lowercase(), a.id.clone()));
     let mut tightest: Option<(f32, String)> = None;
+    let mut newest_check: Option<i64> = None;
     for account in &mut accounts {
-        let stale = parse_iso(&account.checked_at_iso)
-            .is_some_and(|at| now - at > Duration::hours(STALE_AFTER_HOURS));
-        if stale && !account.windows.is_empty() && account.status == READY {
-            account.status = "Stale".to_string();
+        let checked_at = parse_iso(&account.checked_at_iso);
+        if let Some(ts) = checked_at.map(|dt| dt.timestamp()) {
+            newest_check = Some(newest_check.map_or(ts, |cur| cur.max(ts)));
         }
+        let has_session = account.windows.iter().any(|w| w.span() == WindowSpan::FiveHour);
+        let stale_limit = if has_session {
+            Duration::minutes(STALE_SESSION_MINS)
+        } else {
+            Duration::hours(STALE_LONG_HOURS)
+        };
+        let stale = checked_at.is_some_and(|at| now - at > stale_limit);
+        let mut live_windows = 0usize;
         for w in &mut account.windows {
             let resets = w.resets_at_iso.as_deref();
             let expired = resets.and_then(parse_iso).is_some_and(|at| at <= now);
             w.resets_in_text = resets.map(|iso| format_countdown(iso, now)).unwrap_or_default();
-            let left = w.left_percent();
-            if !expired && tightest.as_ref().is_none_or(|(min, _)| left < *min) {
-                tightest = Some((left, format!("{} · {}", account.label, span_label(w))));
+            if !expired {
+                live_windows += 1;
+                let left = w.left_percent();
+                if tightest.as_ref().is_none_or(|(min, _)| left < *min) {
+                    tightest = Some((left, format!("{} · {}", account.label, span_label(w))));
+                }
+            }
+        }
+        if !account.windows.is_empty() && account.status == READY {
+            if live_windows == 0 {
+                account.status = "Needs refresh".to_string();
+            } else if stale {
+                account.status = "Stale".to_string();
             }
         }
     }
@@ -53,12 +82,15 @@ pub(crate) fn build_snapshot(mut accounts: Vec<AiAccountUsage>, now: DateTime<Ut
         .filter(|a| a.error.is_none())
         .filter_map(|a| a.min_left(now.timestamp()))
         .reduce(f32::max);
+    let last_updated_epoch = newest_check
+        .and_then(|ts| u64::try_from(ts).ok())
+        .unwrap_or(0);
     AiUsageSnapshot {
         accounts,
         min_left_pct,
         tightest_label,
         best_left_pct,
-        last_updated_epoch: u64::try_from(now.timestamp()).unwrap_or(0),
+        last_updated_epoch,
     }
 }
 
@@ -132,7 +164,17 @@ mod tests {
         assert_eq!(s.accounts[0].windows[0].resets_in_text, "now");
         assert_eq!(s.accounts[0].windows[1].resets_in_text, "2h 0m");
         assert_eq!(s.accounts[1].windows[0].resets_in_text, "");
-        assert_eq!(s.last_updated_epoch, now().timestamp() as u64);
+        assert_eq!(s.last_updated_epoch, 0, "unchecked synthetic accounts must not fabricate current timestamp");
+    }
+
+    #[test]
+    fn last_updated_reflects_actual_checked_at_and_expired_accounts_need_refresh() {
+        let mut a = account(AiProviderKind::Claude, "C", &[(80.0, Some("2026-11-28T23:00:00Z"))]);
+        a.checked_at_iso = "2026-11-28T22:00:00Z".into();
+        let s = build_snapshot(vec![a], now());
+        assert_eq!(s.accounts[0].status, "Needs refresh");
+        assert_eq!(s.best_left_pct, None);
+        assert_eq!(s.last_updated_epoch, parse_iso("2026-11-28T22:00:00Z").unwrap().timestamp() as u64);
     }
 
     #[test]
@@ -152,8 +194,17 @@ mod tests {
 
     #[test]
     fn old_data_is_stale() {
-        let mut a = account(AiProviderKind::Claude, "x", &[(1.0, None)]);
-        a.checked_at_iso = "2026-11-20T00:00:00Z".into();
-        assert_eq!(build_snapshot(vec![a], now()).accounts[0].status, "Stale");
+        // 5-hour session window turns stale after 30 minutes.
+        let mut s_acc = account(AiProviderKind::Claude, "s", &[]);
+        s_acc.windows = vec![AiWindowLimit { id: "five_hour".into(), used_percent: 10.0, window_mins: 300, ..Default::default() }];
+        s_acc.checked_at_iso = "2026-11-28T23:20:00Z".into();
+        assert_eq!(build_snapshot(vec![s_acc], now()).accounts[0].status, "Stale");
+
+        // Weekly window stays fresh at 2h, stale after 6h.
+        let mut w_acc = account(AiProviderKind::Claude, "w", &[(1.0, None)]);
+        w_acc.checked_at_iso = "2026-11-28T22:00:00Z".into();
+        assert_eq!(build_snapshot(vec![w_acc.clone()], now()).accounts[0].status, READY);
+        w_acc.checked_at_iso = "2026-11-28T17:00:00Z".into();
+        assert_eq!(build_snapshot(vec![w_acc], now()).accounts[0].status, "Stale");
     }
 }

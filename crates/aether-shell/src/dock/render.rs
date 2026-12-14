@@ -117,8 +117,12 @@ pub struct TileView {
     pub plate: bool,
     /// Running indicator `(width, color)`.
     pub indicator: Option<(f32, u32)>,
+    /// Open window count (`0` = not running, `1` = single bar, `2+` = stacked multi-window pips).
+    pub window_count: u8,
+    /// Optional compact inline label drawn beneath the icon when `dock.show_labels` is enabled.
+    pub inline_label: Option<std::sync::Arc<str>>,
     pub badge: u32,
-    /// Keyboard selection fill.
+    /// Keyboard focus ring.
     pub selected: bool,
     /// Luminous aura on launch / activation (`intensity == 0` draws nothing).
     pub aura: AuraFrame,
@@ -133,7 +137,8 @@ impl TileView {
             ((v * 64.0).round() as i32).hash(&mut h);
         }
         self.art.sig(&mut h);
-        (self.plate, self.badge, self.selected).hash(&mut h);
+        (self.plate, self.badge, self.selected, self.window_count).hash(&mut h);
+        self.inline_label.hash(&mut h);
         self.indicator.map(|(w, c)| (((w * 64.0).round()) as i32, c)).hash(&mut h);
         for v in [self.aura.intensity, self.aura.angle_deg, self.aura.bloom] {
             ((v * 256.0).round() as i32).hash(&mut h);
@@ -218,7 +223,7 @@ fn draw_tile(c: &mut Canvas<TileKey>, tokens: &DesignTokens, g: &DockGeom, t: &T
     let ir = g.icon_rect(t.main, 0.0);
     let icon_r = (g.icon * 0.225).round();
     if t.selected {
-        c.fill(ir.inset(-4.0, -4.0), icon_r + 4.0, pal.pill_hover);
+        aether_ui::widgets::focus_ring(c, ir.inset(-2.0, -2.0), icon_r + 2.0, pal.accent);
     }
     let scale = (t.scale * t.magnify).clamp(0.5, MAG_PEAK);
     let off = g.inward(t.lift);
@@ -229,7 +234,7 @@ fn draw_tile(c: &mut Canvas<TileKey>, tokens: &DesignTokens, g: &DockGeom, t: &T
             }
             draw_art(c, tokens, &t.art, ir, icon_r);
         });
-        // Text never scales: the monogram letter and the badge follow the moved rect at 1:1.
+        // Text never scales: the monogram letter, inline label and badge draw at 1:1.
         let moved = transformed(ir, ir, scale, off);
         if t.aura.intensity > 0.0 {
             // Rim on the icon edge; the bloom is softened so it stays inside the tile bounds.
@@ -243,11 +248,39 @@ fn draw_tile(c: &mut Canvas<TileKey>, tokens: &DesignTokens, g: &DockGeom, t: &T
         }
         if let Some((b, text)) = badge_rect(moved, t.badge) {
             c.fill(b, BADGE_R, pal.accent);
-            c.text(b, text, FontRole::Small, pal.panel_bg, Align::Center);
+            c.text(b, text, FontRole::Small, tokens.on_accent, Align::Center);
+        }
+        if g.show_labels {
+            if let Some(lbl) = &t.inline_label {
+                let ink = if t.indicator.is_some() { pal.text } else { pal.muted };
+                c.text(g.inline_label_rect(t.main), lbl.clone(), FontRole::Small, ink, Align::Center);
+            }
         }
     });
     if let Some((w, color)) = t.indicator.filter(|(w, _)| *w > 0.5) {
-        c.fill(g.indicator_rect(t.main + g.slot() * 0.5, w), IND_R, color);
+        let center = t.main + g.slot() * 0.5;
+        if t.window_count >= 3 {
+            let main_w = (w * 0.55).clamp(6.0, 11.0);
+            let side_w = 3.5;
+            let gap = 2.5;
+            let total = side_w + gap + main_w + gap + side_w;
+            let x0 = center - total * 0.5;
+            let sec = ThemePalette::with_alpha(color, 0xA8);
+            c.fill(g.place(MARGIN + super::layout::IND_OFF, x0, super::layout::IND_H, side_w), IND_R, sec);
+            c.fill(g.place(MARGIN + super::layout::IND_OFF, x0 + side_w + gap, super::layout::IND_H, main_w), IND_R, color);
+            c.fill(g.place(MARGIN + super::layout::IND_OFF, x0 + side_w + gap + main_w + gap, super::layout::IND_H, side_w), IND_R, sec);
+        } else if t.window_count == 2 {
+            let main_w = (w * 0.65).clamp(6.0, 12.0);
+            let side_w = 4.0;
+            let gap = 3.0;
+            let total = main_w + gap + side_w;
+            let x0 = center - total * 0.5;
+            let sec = ThemePalette::with_alpha(color, 0xB4);
+            c.fill(g.place(MARGIN + super::layout::IND_OFF, x0, super::layout::IND_H, main_w), IND_R, color);
+            c.fill(g.place(MARGIN + super::layout::IND_OFF, x0 + main_w + gap, super::layout::IND_H, side_w), IND_R, sec);
+        } else {
+            c.fill(g.indicator_rect(center, w), IND_R, color);
+        }
     }
 }
 
@@ -349,12 +382,12 @@ mod tests {
 
     fn scene(pos: DockPosition) -> (DockGeom, Canvas<TileKey>) {
         let tiles = vec![
-            Tile { key: TileKey::Apps, section: Section::Pinned, group: None },
-            Tile { key: TileKey::App(1), section: Section::Pinned, group: Some(0) },
-            Tile { key: TileKey::App(2), section: Section::Running, group: Some(1) },
-            Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None },
-            Tile { key: TileKey::Stack(StackKind::Screenshots), section: Section::Utility, group: None },
-            Tile { key: TileKey::Trash, section: Section::Utility, group: None },
+            Tile { key: TileKey::Apps, section: Section::Pinned, group: None, running: false },
+            Tile { key: TileKey::App(1), section: Section::Pinned, group: Some(0), running: true },
+            Tile { key: TileKey::App(2), section: Section::Running, group: Some(1), running: true },
+            Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, running: false },
+            Tile { key: TileKey::Stack(StackKind::Screenshots), section: Section::Utility, group: None, running: false },
+            Tile { key: TileKey::Trash, section: Section::Utility, group: None, running: false },
         ];
         let screen = Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 144, seam: false };
         let g = compute(&tiles, screen, pos, 48.0, 0);
@@ -383,6 +416,8 @@ mod tests {
                 art,
                 plate: i == 1,
                 indicator: (i == 1 || i == 2).then_some((IND_ACTIVE, 5)),
+                window_count: if i == 2 { 3 } else if i == 1 { 2 } else { 0 },
+                inline_label: None,
                 badge: if i == 4 { 3 } else { 0 },
                 selected: i == 0,
                 // The lifted, magnified tile is mid-bloom (worst case for its bounds).
@@ -468,6 +503,8 @@ mod tests {
                 art: TileArt::Placeholder,
                 plate: false,
                 indicator: None,
+                window_count: 0,
+                inline_label: None,
                 badge: 0,
                 selected: false,
                 aura: AuraFrame { intensity: 1.0, angle_deg: 0.0, bloom: 1.0 },
@@ -508,6 +545,8 @@ mod tests {
             art: TileArt::Placeholder,
             plate: false,
             indicator: None,
+            window_count: 0,
+            inline_label: None,
             badge: 0,
             selected: false,
             aura: AuraFrame::default(),
@@ -539,7 +578,7 @@ mod tests {
     fn magnified_tiles_never_spread_neighbours_or_scale_text() {
         for pos in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
             for icon in crate::dock::layout::ICON_SIZES {
-                let tiles: Vec<Tile> = (0..5).map(|i| Tile { key: TileKey::App(i), section: Section::Running, group: Some(i as usize) }).collect();
+                let tiles: Vec<Tile> = (0..5).map(|i| Tile { key: TileKey::App(i), section: Section::Running, group: Some(i as usize), running: true }).collect();
                 let screen = Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 96, seam: false };
                 let g = compute(&tiles, screen, pos, icon, 0);
                 let hover = [0.0, 0.0, 1.0, 0.0, 0.0];
@@ -558,6 +597,8 @@ mod tests {
                         art: TileArt::Monogram { initial: 'M', color: 3 },
                         plate: false,
                         indicator: Some((IND_ACTIVE, 5)),
+                        window_count: 1,
+                        inline_label: None,
                         badge: 0,
                         selected: false,
                         aura: AuraFrame::default(),

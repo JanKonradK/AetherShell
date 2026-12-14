@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AetherShell · Launcher interaction study</title>
+<style>
+:root { color-scheme: light dark; font-family: var(--font-sans, "Segoe UI Variable Text", system-ui, sans-serif); }
+* { box-sizing: border-box }
+body { margin: 0 }
+main { max-width: 720px; margin: auto; font-size: 14px; line-height: 20px; font-variant-numeric: tabular-nums }
+button, input { font: inherit; color: inherit; border: 0; background: transparent }
+button { cursor: pointer; border-radius: 8px; padding: 6px 10px; text-align: left; min-height: 32px }
+button:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px }
+button:hover { background-color: var(--over) }
+button:active { box-shadow: inset 0 0 0 1px var(--soft) }
+[hidden] { display: none !important }
+#shell {
+  --bg: #14161a; --group: #1a1d24; --over: #252a34; --sel: #233a58; --txt: #fafafa;
+  --soft: #adb6c5; --blue: #8cbeff; --line: #ffffff19; --panel: #242833;
+  position: relative; background: var(--bg); color: var(--txt); padding: 16px;
+  border-radius: var(--radius, 16px); box-shadow: inset 0 0 0 1px var(--line); container-type: inline-size
+}
+#shell.light {
+  --bg: #f6f7f9; --group: #eceff3; --over: #e3e7ed; --sel: #dbe8fd; --txt: #181c23;
+  --soft: #4c5666; --blue: #2c55ac; --line: #181c231f; --panel: #fff
+}
+svg { flex: none; width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 1.65;
+  stroke-linejoin: round; stroke-linecap: round }
+header, footer, .item, .top, .line, .controls { display: flex; align-items: center; gap: 8px }
+header { padding-bottom: 12px; color: var(--soft) }
+header:focus-within { color: var(--blue) }
+header > svg { width: 22px; height: 22px }
+input { font-size: 17px; line-height: 26px; padding: 4px; min-width: 0; flex: 1; color: var(--txt); outline: none }
+input:focus-visible { box-shadow: inset 0 -2px var(--blue) }
+input::placeholder, .meta, .top, .detail, #status { color: var(--soft); opacity: 1 }
+#theme { display: grid; place-items: center; width: 32px; padding: 0 }
+#widgets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 4px 0 16px }
+.card { display: flex; min-width: 0; align-items: center; justify-content: space-between;
+  padding: 12px 16px; gap: 12px; min-height: 96px; border-radius: 12px; background: var(--group) }
+.top, .meta, .detail, #status, footer { font-size: 13px; line-height: 18px }
+.top { gap: 6px; margin-bottom: 6px }
+.top svg { width: 15px; height: 15px }
+strong { display: block; font-size: 16px; font-weight: 600; line-height: 22px }
+.detail { display: block; margin-top: 2px }
+.art { width: 60px; height: 60px; border-radius: 8px; stroke: none; flex: none }
+#transport { color: var(--txt); width: 24px; height: 24px; margin-left: auto }
+#cardsong { min-width: 0 }
+.item { width: 100%; gap: 12px; padding: 8px 12px; min-height: 44px; margin-bottom: 2px }
+.item svg { color: var(--soft); width: 20px; height: 20px }
+.item .meta { margin-left: auto }
+#shell .active { background-color: var(--sel); font-weight: 600 }
+.active::before { content: ""; width: 3px; height: 16px; background: var(--blue); position: absolute; left: 3px; border-radius: 1px }
+.active { position: relative }
+.card.active::before { height: 24px; left: 5px }
+.meta { font-weight: 400 }
+#heading { margin: 0 0 6px 12px }
+#results { min-height: 138px }
+footer { justify-content: space-between; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px }
+#status { padding-left: 4px; overflow-wrap: anywhere }
+#options { white-space: nowrap; flex: none }
+kbd { font: inherit; font-size: 12px; margin-left: 6px; background: var(--over); color: var(--soft);
+  border-radius: 4px; padding: 2px 5px; box-shadow: inset 0 0 0 1px var(--line) }
+#menu { position: absolute; bottom: 60px; right: 16px; width: min(250px, calc(100% - 32px)); padding: 6px;
+  border-radius: 12px; background: var(--panel); border: 1px solid var(--line);
+  box-shadow: 0 1px 2px #0002, 0 8px 24px #0003; transform-origin: bottom right; z-index: 1 }
+#menu button { width: 100%; display: flex; justify-content: space-between; align-items: center }
+#menu button:nth-child(2) { border-top: 1px solid var(--line); margin-top: 6px }
+#menu button:focus-visible { outline-offset: -2px }
+#hint { color: var(--muted-foreground, inherit); font-size: 13px; margin: 10px 0 0; line-height: 19px }
+@media (prefers-reduced-motion: no-preference) {
+  #menu { animation: enter 140ms cubic-bezier(.2,0,0,1) }
+  @keyframes enter { from { opacity: 0; transform: translateY(4px) } }
+}
+@container (max-width: 535px) {
+  .art { display: none }
+  .card { padding: 12px; gap: 4px }
+  .top, .detail { font-size: 12px }
+  strong { font-size: 14px }
+  #transport { width: 16px }
+  kbd, .item .meta { display: none }
+}
+@container (max-width: 365px) {
+  #widgets { grid-template-columns: 1fr }
+  .card { min-height: 76px; padding: 10px 14px }
+  .top { margin-bottom: 2px }
+  .art { display: block; width: 48px; height: 48px }
+  .item { min-height: 48px }
+  #theme, #options, #menu button { min-width: 48px; min-height: 48px }
+  input { font-size: 16px }
+}
+@media (any-pointer: coarse) {
+  .item, #menu button, #theme, #options { min-width: 48px; min-height: 48px }
+}
+@media (forced-colors: active) { .active { outline: 2px solid Highlight } }
+</style>
+</head>
+<body>
+<main>
+<section id="shell" aria-label="Launcher interaction study">
+  <header>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16 10 4h4l7 12M6 19l6-10 6 10M9 19h6"/></svg>
+    <input id="query" type="text" placeholder="Search apps and commands" autocomplete="off" spellcheck="false"
+      aria-label="Search apps and commands" aria-describedby="hint" role="combobox" aria-expanded="true" aria-controls="choices">
+    <button id="theme" title="Switch theme" aria-label="Switch to light theme">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M12 3v18h3q6 0 6-6V9q0-6-6-6Z" fill="currentColor"/></svg>
+    </button>
+  </header>
+  <div id="choices" role="listbox" aria-label="Sample widgets and commands">
+    <div id="widgets" role="group" aria-label="Widgets">
+      <button id="event" class="card" role="option" tabindex="-1" aria-label="Open schedule, Design review, 14:30 to 15:00">
+        <span>
+          <span class="top"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="4" width="16" height="14" rx="3"/><path d="M6 2v4m8-4v4M2 9h16"/></svg>Up next</span>
+          <strong>Design review</strong>
+          <span class="detail">14:30 – 15:00</span>
+        </span>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m8 5 5 5-5 5"/></svg>
+      </button>
+      <button id="media" class="card" role="option" tabindex="-1">
+        <svg class="art" viewBox="0 0 60 60" aria-hidden="true">
+          <defs>
+            <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#656394"/><stop offset=".6" stop-color="#ffad87"/><stop offset="1" stop-color="#ffcc94"/></linearGradient>
+          </defs>
+          <path fill="url(#sky)" d="M0 0h60v60H0z"/>
+          <path fill="#f1aba4" d="m0 14 29 3-29-1m60-6-19 2 19-1"/>
+          <path fill="#92577b" d="m0 39 15-12 9 2 14-9 5 1L60 10v50H0z"/>
+          <path fill="#5a4168" d="m0 28 8 2 9 6 9 3 19-13 6 1 9-5v38H0z"/>
+          <path fill="#f9b898" d="m0 44 60-7v4L0 55z"/>
+          <path fill="#302b50" d="m0 36 11 3 16 10 15-3 18-11v25H0z"/>
+          <path fill="#191f3a" d="m0 42 18 7 11 6 31-3v8H0z"/>
+        </svg>
+        <span id="cardsong"><span class="top" id="playstate">Now playing</span><strong>Night train</strong><span class="detail">Stillwater</span></span>
+        <svg id="transport" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" stroke="none" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+      </button>
+    </div>
+    <div id="heading" class="meta">Suggested</div>
+    <div id="results" role="group" aria-labelledby="heading"></div>
+  </div>
+  <footer>
+    <span id="status" role="status">Sample data</span>
+    <button id="options" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">Actions <kbd>Ctrl K</kbd></button>
+  </footer>
+  <div role="menu" id="menu" aria-label="Actions" hidden></div>
+</section>
+<p id="hint">Type to search. Press ↑ from the first result to reach the widgets. Press Esc to return. All actions use sample data.</p>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const query = byId('query'), shell = byId('shell'), widgets = byId('widgets'), menu = byId('menu');
+const options = byId('options'), results = byId('results'), statusLine = byId('status');
+const catalog = [
+  ['files', 'Files', 'Application', 'M2 6q0-2 2-2h6l2 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2ZM2 10h20'],
+  ['terminal', 'Terminal', 'Application', 'M4 3h16q2 0 2 2v14q0 2-2 2H4q-2 0-2-2V5q0-2 2-2ZM6 9l4 3-4 3m7 0h5'],
+  ['settings', 'Settings', 'Application', 'M3 7h3m5 0h10M3 17h10m5 0h3M6 5h5v4H6Zm7 10h5v4h-5Z'],
+  ['schedule', 'Open schedule', 'Command', 'M3 5h18v16H3ZM7 3v4m10-4v4M3 10h18'],
+  ['manage', 'Manage widgets', 'Command', 'M3 4h8v16H3Zm12 0h6v6h-6Zm0 10h6v6h-6Z']
+];
+let playing = true, showWidgets = true, selected = '', lastWidget = 'event', matches = [], composing = false;
+function select(id) {
+  selected = id;
+  if (id === 'media' || id === 'event') lastWidget = id;
+  for (const b of document.querySelectorAll('[role=option]')) {
+    b.classList.toggle('active', b.id === id);
+    b.setAttribute('aria-selected', String(b.id === id));
+  }
+  if (id) query.setAttribute('aria-activedescendant', id);
+  else query.removeAttribute('aria-activedescendant');
+}
+function render() {
+  const part = query.value.toLowerCase().trim();
+  matches = part ? catalog.filter(([,name]) => name.toLowerCase().includes(part)) : catalog.slice(0,3);
+  widgets.hidden = !showWidgets || !!query.value || composing;
+  byId('heading').textContent = part ? 'Results' : 'Suggested';
+  results.replaceChildren();
+  for (const [id,label,kind,path] of matches) {
+    const row = document.createElement('button');
+    row.className = 'item'; row.id = id; row.tabIndex = -1; row.setAttribute('role','option');
+    row.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+path+'"/></svg><span>'+label+'</span><span class="meta">'+kind+'</span>';
+    results.append(row);
+  }
+  if (!matches.length) results.textContent = 'No matches. Try “Files” or “Settings”.';
+  select(matches[0]?.[0] || '');
+  statusLine.textContent = 'Sample data';
+}
+function primaryLabel(id) {
+  if (id === 'media') return playing ? 'Pause' : 'Play';
+  if (id === 'event') return 'Open schedule';
+  const label = catalog.find(item => item[0] === id)?.[1];
+  return ['manage','schedule'].includes(id) ? label : 'Open '+label;
+}
+function closeMenu() {
+  menu.hidden = true; options.setAttribute('aria-expanded','false');
+}
+function run(id) {
+  closeMenu(); query.focus({preventScroll:true});
+  if (!id) return;
+  if (id === 'media') {
+    playing = !playing;
+    byId('playstate').textContent = playing ? 'Now playing' : 'Paused';
+    byId('transport').firstElementChild.setAttribute('d',playing?'M6 5h4v14H6zm8 0h4v14h-4z':'M7 4v16l13-8Z');
+    statusLine.textContent = playing ? 'Playback resumed' : 'Playback paused';
+    updateMediaName();
+  } else if (id === 'manage') {
+    query.value = ''; render(); openMenu(true);
+  } else {
+    statusLine.textContent = 'Preview · '+primaryLabel(id);
+  }
+}
+function updateMediaName() {
+  byId('media').setAttribute('aria-label', primaryLabel('media')+' Night train by Stillwater');
+}
+function openMenu(manageOnly = false) {
+  menu.replaceChildren();
+  function add(name, action) {
+    const b = document.createElement('button');
+    b.textContent = name; b.setAttribute('role','menuitem');
+    b.onclick = () => { closeMenu(); query.focus({preventScroll:true}); action() };
+    menu.append(b);
+  }
+  if (selected && !manageOnly) add(primaryLabel(selected), () => run(selected));
+  add(showWidgets ? 'Hide widgets' : 'Show widgets', () => {
+    showWidgets = !showWidgets; query.value = ''; render();
+    statusLine.textContent = showWidgets ? 'Widgets restored' : 'Widgets hidden';
+  });
+  add('Reset preview', () => {
+    showWidgets = true; query.value = ''; lastWidget = 'event';
+    if (!playing) run('media');
+    render();
+  });
+  menu.hidden = false; options.setAttribute('aria-expanded','true');
+  menu.firstElementChild.focus({preventScroll:true});
+}
+query.addEventListener('input', () => {closeMenu(); render()});
+query.addEventListener('compositionstart', () => {composing = true; render()});
+query.addEventListener('compositionend', () => {composing = false; render()});
+byId('choices').addEventListener('click', e => {
+  const b = e.target.closest('[role=option]');
+  if (!b || composing) return;
+  select(b.id); run(b.id);
+});
+byId('choices').addEventListener('contextmenu', e => {
+  const b = e.target.closest('[role=option]');
+  if (!b) return;
+  e.preventDefault(); select(b.id); openMenu();
+});
+options.onclick = () => menu.hidden ? openMenu() : closeMenu();
+byId('theme').onclick = () => {
+  const light = shell.classList.toggle('light');
+  byId('theme').setAttribute('aria-label','Switch to '+(light?'dark':'light')+' theme');
+};
+document.addEventListener('pointerdown', e => {
+  if (!menu.contains(e.target) && !options.contains(e.target)) closeMenu();
+});
+shell.addEventListener('keydown', e => {
+  if (composing || e.isComposing || e.altKey || e.metaKey) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    if (!menu.hidden) closeMenu();
+    else { query.value = ''; render() }
+    query.focus({preventScroll:true}); return;
+  }
+  if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); openMenu(); return }
+  if (!menu.hidden) {
+    if (e.key === 'Tab') { closeMenu(); query.focus(); return }
+    if (['ArrowDown','ArrowUp'].includes(e.key)) {
+      e.preventDefault();
+      const items = [...menu.children], delta = e.key === 'ArrowDown' ? 1 : -1;
+      items[(items.indexOf(e.target)+items.length+delta)%items.length].focus();
+    }
+    return;
+  }
+  if (e.target !== query || e.ctrlKey || e.shiftKey) return;
+  const i = matches.findIndex(item => item[0] === selected);
+  const card = ['event','media'].includes(selected);
+  if (e.key === 'Enter') {e.preventDefault(); run(selected); return}
+  if (!matches.length) return;
+  if (e.key === 'ArrowUp') select(i === 0 && !widgets.hidden ? lastWidget : matches[i > 0 ? i-1 : matches.length-1][0]);
+  else if (e.key === 'ArrowDown') select(matches[(i+1)%matches.length][0]);
+  else if (card && e.key === 'ArrowRight') select('media');
+  else if (card && e.key === 'ArrowLeft') select('event');
+  else return;
+  e.preventDefault();
+});
+updateMediaName(); render();
+</script>
+</body>
+</html>

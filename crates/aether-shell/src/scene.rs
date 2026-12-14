@@ -57,7 +57,9 @@ pub enum Font {
 pub mod icon {
     pub const SPEAKER: &str = "\u{E767}";
     pub const MUTED: &str = "\u{E74F}";
+    #[allow(dead_code)]
     pub const MIC: &str = "\u{E720}";
+    #[allow(dead_code)]
     pub const CLOSE: &str = "\u{E711}";
 }
 
@@ -346,6 +348,7 @@ pub fn hit_region<A>(hits: &[(Rect, A)], p: (f32, f32)) -> Option<&(Rect, A)> {
 }
 
 /// Slider position of `x` inside `r` as `0..=100`.
+#[cfg(test)]
 pub fn slider_pct(r: Rect, x: f32) -> u8 {
     if r.w <= 0.0 {
         return 0;
@@ -354,6 +357,7 @@ pub fn slider_pct(r: Rect, x: f32) -> u8 {
 }
 
 /// Maps 0..=100 samples to points across `r`; newest sample sits on the right edge.
+#[cfg(test)]
 pub fn spark_points(samples: &[f32], capacity: usize, r: Rect) -> Vec<(f32, f32)> {
     if samples.len() < 2 || capacity < 2 {
         return Vec::new();
@@ -406,6 +410,7 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn fmt_rate(b: u64) -> String {
     let f = b as f64;
     if f >= 1024.0 * 1024.0 {
@@ -416,6 +421,7 @@ pub fn fmt_rate(b: u64) -> String {
 }
 
 /// Countdown with seconds below one day: `3d 4h 00m`, `2:14:05`, `04:09`.
+#[cfg(test)]
 pub fn fmt_countdown(secs: i64) -> String {
     let s = secs.max(0);
     let (d, h, m, s) = (s / 86_400, s / 3600 % 24, s / 60 % 60, s % 60);
@@ -430,6 +436,7 @@ pub fn fmt_mmss(secs: u32) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+#[cfg(test)]
 pub fn fmt_uptime(secs: u64) -> String {
     let (d, h, m) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60);
     if d > 0 {

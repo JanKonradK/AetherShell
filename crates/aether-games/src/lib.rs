@@ -1,4 +1,5 @@
-//! PC game discovery (Steam/Epic/HoYoPlay), frame-pacing statistics, and RTSS cap helpers.
+//! PC game discovery (Steam, Epic, HoYoPlay, Kuro, Hypergryph, GOG, Xbox, Riot, Battle.net, EA, Ubisoft),
+//! direct-launch resolution, frame-pacing statistics, and RTSS cap helpers.
 
 pub mod discovery;
 pub mod pacing;
@@ -6,7 +7,7 @@ pub mod rtss;
 
 pub use discovery::{
     discover_games, parse_epic_manifest, parse_steam_library_vdf, parse_steam_manifest_acf,
-    SteamManifest,
+    parse_xbox_game_config, resolve_launch_target, SteamManifest,
 };
 pub use pacing::FramePacerMonitor;
 pub use rtss::{

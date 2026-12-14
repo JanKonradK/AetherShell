@@ -14,6 +14,7 @@ use aether_types::{
 };
 use aether_ui::scene::{inner_radius, BitmapData};
 
+use crate::launcher_widgets as lw;
 use crate::scene::{Align, Canvas, Cmd, Font, Rect};
 
 /// Bitmaps ready to draw, by the path they were requested for.
@@ -50,12 +51,14 @@ pub struct IdleEntry {
     /// Shortcut or category on the right of a suggestion.
     pub hint: String,
     pub pinned: bool,
+    /// True when backed by real launch / usage frecency (switches heading to "Most used").
+    pub frequent: bool,
 }
 
 impl IdleEntry {
-    fn new(title: String, action: LauncherAction, hint: String, pinned: bool) -> Self {
+    fn new(title: String, action: LauncherAction, hint: String, pinned: bool, frequent: bool) -> Self {
         let icon = icon_path(&action).map(str::to_string);
-        Self { title, action, icon, hint, pinned }
+        Self { title, action, icon, hint, pinned, frequent }
     }
 }
 
@@ -69,7 +72,7 @@ pub fn idle_entries(cfg: &Config, items: &[LauncherItem]) -> Vec<IdleEntry> {
         }
         let (title, action) = resolve_pin(raw, cfg);
         if !out.iter().any(|e| e.action == action) {
-            out.push(IdleEntry::new(title, action, String::new(), true));
+            out.push(IdleEntry::new(title, action, String::new(), true, false));
         }
     }
 
@@ -82,7 +85,7 @@ pub fn idle_entries(cfg: &Config, items: &[LauncherItem]) -> Vec<IdleEntry> {
     let tools: Vec<IdleEntry> = tools
         .into_iter()
         .filter(|(_, action, _)| !out.iter().any(|e| e.action == *action))
-        .map(|(title, action, hint)| IdleEntry::new(title.into(), action, hint.into(), false))
+        .map(|(title, action, hint)| IdleEntry::new(title.into(), action, hint.into(), false, false))
         .collect();
 
     for item in items {
@@ -94,7 +97,13 @@ pub fn idle_entries(cfg: &Config, items: &[LauncherItem]) -> Vec<IdleEntry> {
             || (looks_like_path(&item.subtitle) && is_setup_noise(&item.title, &item.subtitle));
         let shown = out.iter().any(|e| e.action == item.action || e.title.eq_ignore_ascii_case(&item.title));
         if item.category == LauncherCategory::App && !noise && !shown {
-            out.push(IdleEntry::new(item.title.clone(), item.action.clone(), item.category.label().into(), false));
+            out.push(IdleEntry::new(
+                item.title.clone(),
+                item.action.clone(),
+                item.category.label().into(),
+                false,
+                item.score >= 40,
+            ));
         }
     }
     out.extend(tools);
@@ -157,8 +166,14 @@ pub fn glance(schedule: &ScheduleSnapshot, ai: &AiUsageSnapshot, now: i64) -> Op
             return event(format!("{} · in {} min", ev.title, (left + 59) / 60));
         }
     }
-    let (ready, total, _) = crate::bar_ui::ai_ready_counts(ai);
-    (total > 0 && ready == 0).then(|| Glance { text: "AI · 0% left".into(), alert: true, tab: HubTab::AiUsage })
+    let (ready, total, lefts) = crate::bar_ui::ai_ready_counts(ai);
+    let any_err = ai.accounts.iter().any(|a| a.error.is_some());
+    let any_live = lefts.iter().any(Option::is_some);
+    (total > 0 && ready == 0 && (any_err || any_live)).then(|| Glance {
+        text: if any_live { "AI · 0% left" } else { "AI · check failed" }.into(),
+        alert: true,
+        tab: HubTab::AiUsage,
+    })
 }
 
 // ---------- Pins ----------
@@ -405,7 +420,7 @@ pub fn action_glyph(action: &LauncherAction) -> &'static str {
         A::OpenUrl(_) => "\u{E774}",
         A::LensColorPick => "\u{E790}",
         A::ToggleWinKey => "\u{E8A9}",
-        A::OpenSettings | A::OpenSystemSetting(_) => "\u{E713}",
+        A::OpenSettings | A::ManageWidgets | A::OpenSystemSetting(_) => "\u{E713}",
         A::LaunchGame(_) => "\u{E7FC}",
         A::AdjustMouseScroll(_) | A::AdjustMouseSpeed(_) | A::ToggleEnhancePointerPrecision => "\u{E962}",
         A::ToggleWindowsTheme => "\u{E708}",
@@ -438,6 +453,7 @@ pub struct StartDeckView<'a> {
     pub tokens: &'a DesignTokens,
     pub icons: &'a IconMap,
     pub entries: &'a [IdleEntry],
+    /// Index past the end: nothing is highlighted (a widget is selected).
     pub selected: usize,
     /// Gliding selection highlight; `None` draws it at the selected entry.
     pub highlight: Option<Rect>,
@@ -456,26 +472,58 @@ pub fn entry_rect(entries: &[IdleEntry], idx: usize, width: f32) -> Rect {
 
 /// Draws every entry and pushes one `hit(index)` per entry onto `c`.
 pub fn build_into<A>(c: &mut Canvas<A>, v: &StartDeckView<'_>, width: f32, hit: impl Fn(usize) -> A) {
+    let suggested = if pin_count(v.entries) > 0 { SUGGESTED_Y } else { LABEL_Y };
+    draw_deck(c, v, width, (LABEL_Y, suggested), |i| entry_rect(v.entries, i, width), hit);
+}
+
+/// [`build_into`] below a visible widget row that is `row_height_extra` taller than its base.
+pub fn build_into_shifted<A>(
+    c: &mut Canvas<A>,
+    v: &StartDeckView<'_>,
+    width: f32,
+    row_height_extra: f32,
+    hit: impl Fn(usize) -> A,
+) {
+    let extra = row_height_extra.max(0.0);
+    let suggested = if pin_count(v.entries) > 0 {
+        lw::SHIFTED_SUGGESTED_WITH_PINS_LABEL_Y
+    } else {
+        lw::SHIFTED_SUGGESTED_ALONE_LABEL_Y
+    };
+    let labels = (lw::SHIFTED_PIN_LABEL_Y + extra, suggested + extra);
+    draw_deck(c, v, width, labels, |i| lw::shifted_entry_rect(v.entries, i, width, extra), hit);
+}
+
+/// The deck with its `(Pinned, Suggested)` label tops and the rectangle of each entry.
+fn draw_deck<A>(
+    c: &mut Canvas<A>,
+    v: &StartDeckView<'_>,
+    width: f32,
+    (pinned_y, suggested_y): (f32, f32),
+    rect_of: impl Fn(usize) -> Rect,
+    hit: impl Fn(usize) -> A,
+) {
     let pins = pin_count(v.entries);
     let label = |c: &mut Canvas<A>, y: f32, text: &str| {
         let ink = c.pal.muted;
         c.text(Rect::new(M, y, width - 2.0 * M, 16.0), text, Font::Small, ink, Align::Left);
     };
     if pins > 0 {
-        label(c, LABEL_Y, "Pinned");
+        label(c, pinned_y, "Pinned");
     }
     if v.entries.len() > pins {
-        label(c, if pins > 0 { SUGGESTED_Y } else { LABEL_Y }, "Suggested");
+        let heading = if v.entries[pins..].iter().any(|e| e.frequent) { "Most used" } else { "Suggested" };
+        label(c, suggested_y, heading);
     }
     let radius_of = |entry: &IdleEntry| if entry.pinned { v.tokens.corner_radius } else { row_radius(v.tokens) };
     if let Some(entry) = v.entries.get(v.selected) {
         // One highlight that glides between entries instead of jumping.
-        let r = v.highlight.unwrap_or_else(|| entry_rect(v.entries, v.selected, width));
+        let r = v.highlight.unwrap_or_else(|| rect_of(v.selected));
         let fill = c.pal.pill_hover;
         c.fill(r, radius_of(entry), fill);
     }
     for (idx, entry) in v.entries.iter().enumerate() {
-        let r = entry_rect(v.entries, idx, width);
+        let r = rect_of(idx);
         let selected = idx == v.selected;
         let radius = radius_of(entry);
         if !selected && c.hovered(&r) {
@@ -577,6 +625,33 @@ mod tests {
                 // Calm: no borders, and exactly one filled (selected) region at rest.
                 assert!(!c.cmds.iter().any(|cmd| matches!(cmd, Cmd::Stroke { .. } | Cmd::Spark { .. })));
                 assert_eq!(c.cmds.iter().filter(|cmd| matches!(cmd, Cmd::Fill { .. })).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_shifted_deck_moves_labels_and_entries_together() {
+        for pins in [&[][..], &["wt.exe", "aether:settings"][..]] {
+            let cfg = cfg_with(pins);
+            let entries = idle_entries(&cfg, &apps(20));
+            let tokens = DesignTokens::from_config(&cfg);
+            let icons = IconMap::new();
+            for extra in [0.0, 12.0] {
+                let mut c = token_canvas(&cfg, &tokens, None);
+                let v = StartDeckView { tokens: &tokens, icons: &icons, entries: &entries, selected: usize::MAX, highlight: None };
+                build_into_shifted(&mut c, &v, WIDTH, extra, |i| i);
+                for (r, i) in &c.hits {
+                    assert_eq!(*r, lw::shifted_entry_rect(&entries, *i, WIDTH, extra));
+                }
+                assert!(!c.cmds.iter().any(|cmd| matches!(cmd, Cmd::Fill { .. })), "no entry is highlighted");
+                let y = |want: &str| {
+                    c.cmds.iter().find_map(|cmd| match cmd {
+                        Cmd::Text { text, rect, .. } if &**text == want => Some(rect.y - extra),
+                        _ => None,
+                    })
+                };
+                assert_eq!(y("Pinned"), (!pins.is_empty()).then_some(170.0));
+                assert_eq!(y("Suggested"), Some(if pins.is_empty() { 170.0 } else { 288.0 }));
             }
         }
     }
@@ -733,6 +808,10 @@ mod tests {
         let fleet = |error| AiUsageSnapshot { accounts: vec![account(error)], ..Default::default() };
         let g = glance(&far, &fleet(Some("limit")), NOW).unwrap();
         assert!(g.alert && g.tab == HubTab::AiUsage);
+        assert_eq!(g.text, "AI · check failed");
+        let mut spent = account(None);
+        spent.windows = vec![aether_types::AiWindowLimit { used_percent: 100.0, ..Default::default() }];
+        let g = glance(&far, &AiUsageSnapshot { accounts: vec![spent], ..Default::default() }, NOW).unwrap();
         assert_eq!(g.text, "AI · 0% left");
         assert_eq!(glance(&far, &fleet(None), NOW), None);
     }

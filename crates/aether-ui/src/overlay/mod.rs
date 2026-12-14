@@ -35,7 +35,9 @@ use aether_types::{DesignTokens, ThemePalette};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::Gfx;
@@ -75,6 +77,18 @@ pub fn thread_gfx() -> Result<Rc<Gfx>> {
     })
 }
 
+/// Drops the calling thread's cached [`Gfx`] before COM / OLE teardown (`OleUninitialize` /
+/// `CoUninitialize`). Direct2D / WARP factories must be released while COM is still active;
+/// letting them drop later during TLS destruction triggers `STATUS_INVALID_PARAMETER` in
+/// `D3D10Warp.dll`.
+pub fn clear_thread_gfx() {
+    let _ = THREAD_GFX.try_with(|slot| {
+        if let Ok(mut g) = slot.try_borrow_mut() {
+            g.take();
+        }
+    });
+}
+
 /// Raw input captured by an overlay window; coordinates are client physical pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayEvent {
@@ -82,8 +96,11 @@ pub enum OverlayEvent {
     MouseLeave,
     LeftDown(i32, i32),
     LeftUp(i32, i32),
+    RightDown(i32, i32),
+    RightUp(i32, i32),
     Wheel(i32),
     Key(u16),
+    Char(u16),
     Dismiss,
     /// Frame tick requested with [`OverlayWindow::start_frames`].
     Frame,
@@ -502,6 +519,7 @@ impl OverlayWindow {
                 None,
             )?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &raw const *self.shared as isize);
+            crate::gfx::apply_dwm_style(hwnd, false);
             self.hwnd = hwnd;
             Ok(hwnd)
         }
@@ -610,6 +628,17 @@ fn lparam_point(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
 }
 
+unsafe fn is_own_overlay(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != std::process::id() {
+        return false;
+    }
+    let mut cls = [0u16; 32];
+    let n = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    n > 0 && String::from_utf16_lossy(&cls[..n]) == "AetherUiOverlay"
+}
+
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OverlayShared;
@@ -622,7 +651,14 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             WM_MOUSEACTIVATE if shared.kind != OverlayKind::Activating => {
                 return LRESULT(MA_NOACTIVATE as isize);
             }
-            WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => shared.push(OverlayEvent::Dismiss),
+            WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+                // Opening one of our own child context menus (`AetherUiOverlay`) is not a blur.
+                let next = HWND(lp.0 as *mut std::ffi::c_void);
+                let own_overlay = !next.0.is_null() && is_own_overlay(next);
+                if !own_overlay {
+                    shared.push(OverlayEvent::Dismiss);
+                }
+            }
             // Hosts own the window lifetime: never let DefWindowProc destroy it.
             WM_CLOSE => {
                 shared.push(OverlayEvent::Dismiss);
@@ -657,11 +693,25 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 return LRESULT(0);
             }
             WM_MOUSELEAVE => shared.push(OverlayEvent::MouseLeave),
-            WM_LBUTTONDOWN => shared.push(OverlayEvent::LeftDown(x, y)),
-            WM_LBUTTONUP => shared.push(OverlayEvent::LeftUp(x, y)),
+            WM_LBUTTONDOWN => {
+                let _ = SetCapture(hwnd);
+                shared.push(OverlayEvent::LeftDown(x, y));
+            }
+            WM_LBUTTONUP => {
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                shared.push(OverlayEvent::LeftUp(x, y));
+            }
+            WM_RBUTTONDOWN => shared.push(OverlayEvent::RightDown(x, y)),
+            WM_RBUTTONUP => shared.push(OverlayEvent::RightUp(x, y)),
             WM_MOUSEWHEEL => shared.push(OverlayEvent::Wheel(((wp.0 >> 16) & 0xFFFF) as i16 as i32)),
             WM_KEYDOWN => {
                 shared.push(OverlayEvent::Key(wp.0 as u16));
+                return LRESULT(0);
+            }
+            WM_CHAR => {
+                shared.push(OverlayEvent::Char(wp.0 as u16));
                 return LRESULT(0);
             }
             _ => {}
@@ -978,5 +1028,20 @@ mod tests {
             drop(win);
             assert!(!IsWindow(Some(hwnd)).as_bool());
         }
+    }
+
+    #[test]
+    fn clear_thread_gfx_releases_cached_factory_and_recreates_cleanly() {
+        let _com = crate::role_host::ComApartment::sta();
+        let g1 = thread_gfx().expect("first thread_gfx");
+        let weak = Rc::downgrade(&g1);
+        drop(g1);
+        assert!(weak.upgrade().is_some(), "cached in THREAD_GFX until cleared");
+        clear_thread_gfx();
+        assert!(weak.upgrade().is_none(), "released before COM teardown");
+        let g2 = thread_gfx().expect("recreated thread_gfx");
+        assert!(Rc::strong_count(&g2) >= 2);
+        drop(g2);
+        clear_thread_gfx();
     }
 }

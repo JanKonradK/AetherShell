@@ -24,6 +24,11 @@ use crate::confirm;
 /// Keep/Revert window after a preset is applied (single v6.0 window owned by [`crate::confirm`]).
 pub const CONFIRM_SECS: u64 = confirm::CONFIRM_SECS;
 
+thread_local! {
+    /// Previous `dock.auto_hide` saved when `PresetId::FullShell` pins the open-apps Dock visible.
+    static PREV_DOCK_AUTOHIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Startup: rolls back an interrupted (or never confirmed) preset apply. Runs before any OS
 /// surface is synced, so the first sync already uses `before`.
 pub fn startup_recover() {
@@ -123,11 +128,20 @@ pub fn apply(id: PresetId) -> Result<(), String> {
     }
     check_probe(&plan, probe())?;
     aether_config::write_pending(&plan)?;
+    let prev_autohide = (id == PresetId::FullShell && app::config().dock.auto_hide).then_some(true);
+    PREV_DOCK_AUTOHIDE.set(prev_autohide);
+    if prev_autohide.is_some() {
+        app::edit_config(|c| c.dock.auto_hide = false);
+    }
     for change in ordered(&plan.changes) {
         if let Err(e) = apply_change(change) {
             rollback(&plan);
             return Err(format!("Preset not applied: {e}"));
         }
+    }
+    if prev_autohide.is_some() {
+        app::sync_dock();
+        app::sync_hot_corners();
     }
     confirm::arm(plan);
     Ok(())
@@ -228,7 +242,13 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
 /// shell guard re-synced, taskbar, bar, icons, hooks, styler) and clears the plan. `apply_to` also
 /// restores `restore_monitor` (T4).
 pub(crate) fn rollback(plan: &PresetPlan) {
-    app::edit_config(|c| plan.before.apply_to(c));
+    let restore_ah = PREV_DOCK_AUTOHIDE.take();
+    app::edit_config(|c| {
+        plan.before.apply_to(c);
+        if let Some(ah) = restore_ah {
+            c.dock.auto_hide = ah;
+        }
+    });
     crate::shell_guard::resume_now();
     app::sync_shell_guard();
     app::sync_taskbar();
@@ -245,6 +265,7 @@ pub(crate) fn rollback(plan: &PresetPlan) {
 
 /// "Keep changes": the pending change becomes permanent and the plan is cleared.
 pub fn keep() -> bool {
+    PREV_DOCK_AUTOHIDE.set(None);
     confirm::keep()
 }
 

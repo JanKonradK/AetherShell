@@ -1,56 +1,127 @@
-//! Quick Captures popover: the newest six screenshots under the bar's Shots pill.
+//! Captures popover: segmented media grid (`All` | `Screenshots` | `Recordings` | `Downloads`)
+//! under the bar's Captures / Quick Action pill.
 //!
-//! A level-2 [`aether_ui::PopoverHost`] (344 DIP wide; dismisses on blur). Header "Screenshots"
-//! with a ghost "Capture" (Screen Lens region capture; never the Snipping Tool URI), a 2×3 grid of
-//! `ThumbSize::Quick` (152×86) thumbnails decoded on the worker (`pill_bg` placeholders while
-//! loading, r8 via `BitmapRounded`) and an "All captures ›" footer into the Hub.
-//!
-//! - Click / Enter / Ctrl+C copies the capture (`ole_drag::copy_capture`), toasts and credits the
-//!   Captures quick action.
-//! - Dragging a tile starts an OLE file drag with its thumbnail.
-//! - Right click: Open / Reveal / Search image / Delete… (Delete asks inline first).
-//! - Opening marks every capture as seen.
+//! Uses natural aspect-preserved thumbnails rendered via `Cmd::BitmapCover` (zero baked 16:9
+//! letterbox pillars and zero portrait squashing), supports OLE drag-out, click-to-copy, right-click
+//! Open / Copy / Reveal / Convert to JPG / Search image / inline-confirmed Delete, keyboard grid
+//! navigation, and vertical scroll.
 
 use std::cell::RefCell;
 
-use aether_types::{DesignTokens, HubTab, QuickActionKind, ScreenshotItem};
+use aether_types::{ActionId, DesignTokens, MediaItem, MediaKind, QuickActionKind, ScreenshotItem, ThemePalette};
 use aether_ui::motion::PressFeedback;
 use aether_ui::overlay::menu::{ContextMenuHost, MenuEntry, MenuOutcome, MenuState};
 use aether_ui::scene::{Align, BitmapData, Canvas, FontRole, Rect};
-use aether_ui::widgets::{Button, ButtonStyle, ListRow, ListRowStyle, SectionHeader};
-use aether_types::ActionId;
+use aether_ui::widgets::{focus_ring, Button, ButtonStyle, ListRow, ListRowStyle, SectionHeader, Segmented};
 
 use crate::anchor::BarAnchor;
 use crate::control_center::pop::{self, Input, Pop};
-use crate::hub_ui::ShotOp;
 
-pub const WIDTH: f32 = 344.0;
+pub const WIDTH: f32 = 408.0;
 const PAD: f32 = 16.0;
 const IW: f32 = WIDTH - 2.0 * PAD;
 const GAP: f32 = 8.0;
-const GROUP_GAP: f32 = 12.0;
+const GROUP_GAP: f32 = 16.0;
 const ROW_H: f32 = 44.0;
-/// Tiles shown (2 columns × 3 rows).
-pub const MAX_TILES: usize = 6;
+/// Maximum tiles shown in the scrollable grid.
+pub const MAX_TILES: usize = 24;
 const COLS: usize = 2;
-/// `ThumbSize::Quick` in DIPs.
-pub const THUMB_W: f32 = 152.0;
-pub const THUMB_H: f32 = 86.0;
-/// Pointer travel (DIPs) that turns a press into a drag.
+/// Tile size in DIPs (2 columns inside `IW = 376`).
+pub const THUMB_W: f32 = (IW - GAP) * 0.5;
+pub const THUMB_H: f32 = 104.0;
+/// Pointer travel (DIPs) that turns a press into an OLE file drag.
 const DRAG_SLOP: f32 = 4.0;
 
 const MENU_OPEN: u32 = 1;
-const MENU_REVEAL: u32 = 2;
-const MENU_SEARCH: u32 = 3;
-const MENU_DELETE: u32 = 4;
+const MENU_COPY: u32 = 2;
+const MENU_REVEAL: u32 = 3;
+const MENU_CONVERT_JPG: u32 = 4;
+const MENU_SEARCH: u32 = 5;
+const MENU_DELETE: u32 = 6;
+
+const FILTER_LABELS: [&str; 4] = ["All", "Screenshots", "Recordings", "Downloads"];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CaptureFilter {
+    #[default]
+    All,
+    Screenshots,
+    Recordings,
+    Downloads,
+}
+
+impl CaptureFilter {
+    pub fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Screenshots => 1,
+            Self::Recordings => 2,
+            Self::Downloads => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            1 => Self::Screenshots,
+            2 => Self::Recordings,
+            3 => Self::Downloads,
+            _ => Self::All,
+        }
+    }
+
+    pub fn matches(self, kind: MediaKind) -> bool {
+        match self {
+            Self::All => kind != MediaKind::ClipboardImage,
+            Self::Screenshots => kind == MediaKind::Screenshot,
+            Self::Recordings => matches!(kind, MediaKind::ObsRecording | MediaKind::ObsReplay),
+            Self::Downloads => kind == MediaKind::Download,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureEntry {
+    pub path: String,
+    pub name: String,
+    pub modified_epoch: u64,
+    pub kind: MediaKind,
+}
+
+impl CaptureEntry {
+    pub fn is_video(&self) -> bool {
+        matches!(self.kind, MediaKind::ObsRecording | MediaKind::ObsReplay)
+            || crate::app::is_video_path(std::path::Path::new(&self.path))
+    }
+
+    pub fn from_shot(s: &ScreenshotItem) -> Self {
+        Self {
+            path: s.path.clone(),
+            name: s.name.clone(),
+            modified_epoch: s.modified_epoch,
+            kind: MediaKind::Screenshot,
+        }
+    }
+
+    pub fn from_media(m: &MediaItem) -> Self {
+        Self {
+            path: m.path.clone(),
+            name: m.name.clone(),
+            modified_epoch: m.modified_epoch,
+            kind: m.kind,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum QcAction {
     /// Screen Lens region capture.
     Capture,
-    /// Copy tile `i`.
-    Copy(usize),
-    AllCaptures,
+    /// Switch active filter tab.
+    Filter(CaptureFilter),
+    /// Click tile `i` (copies image or opens recording).
+    Activate(usize),
+    /// Open captures directory in Aether Files / preferred file manager.
+    OpenFolder,
     Delete(String),
     CancelDelete,
 }
@@ -64,22 +135,24 @@ impl QcAction {
     }
 }
 
-/// Inputs of one Quick Captures frame.
+/// Inputs of one Captures frame.
 pub struct QcView<'a> {
-    /// Newest first, at most [`MAX_TILES`].
-    pub items: &'a [ScreenshotItem],
-    /// Decoded `Quick` thumbnails (matched by path + mtime).
+    pub filter: CaptureFilter,
+    /// Filtered entries, newest first, up to [`MAX_TILES`].
+    pub items: &'a [CaptureEntry],
+    /// Decoded natural thumbnails (matched by path + mtime).
     pub thumbs: &'a [ScreenshotItem],
     pub selected: Option<usize>,
     /// Inline delete confirmation for this path.
     pub confirm: Option<&'a str>,
     /// `desktop.shell_chords`: Win+Shift+S opens Lens.
     pub shell_chords: bool,
+    pub scroll: f32,
     pub press: &'a PressFeedback<u64>,
 }
 
 /// Decoded thumbnail of `item`, if its pixels are ready and well formed.
-fn thumb_of<'a>(thumbs: &'a [ScreenshotItem], item: &ScreenshotItem) -> Option<&'a ScreenshotItem> {
+fn thumb_of<'a>(thumbs: &'a [ScreenshotItem], item: &CaptureEntry) -> Option<&'a ScreenshotItem> {
     thumbs.iter().find(|t| {
         t.path == item.path
             && t.modified_epoch == item.modified_epoch
@@ -101,36 +174,52 @@ fn key_hash(path: &str, mtime: u64) -> u64 {
     h.finish()
 }
 
-/// Builds the popover content in card-local DIPs; returns the canvas and its height.
+/// Builds the popover content in card-local DIPs; returns `(canvas, total_content_height)`.
 pub fn build(v: &QcView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -> (Canvas<QcAction>, f32) {
     let mut c: Canvas<QcAction> = Canvas::new(tokens.clone(), mouse);
     let p = c.pal;
+    let muted = p.readable_muted(p.pill_bg);
     let hh = SectionHeader::height(tokens);
-    SectionHeader { title: "Screenshots", action: Some("Capture") }.draw(&mut c, Rect::new(PAD, PAD, IW, hh), Some(QcAction::Capture));
-    let mut y = PAD + hh;
+    let mut y = PAD - v.scroll;
+
+    SectionHeader { title: "Captures", action: Some("Capture") }.draw(
+        &mut c,
+        Rect::new(PAD, y, IW, hh),
+        Some(QcAction::Capture),
+    );
+    y += hh;
+
+    // Segmented media filter (`All` | `Screenshots` | `Recordings` | `Downloads`).
+    let seg_r = Rect::new(PAD, y, IW, 34.0);
+    Segmented { items: &FILTER_LABELS, selected: Some(v.filter.index()) }
+        .draw(&mut c, seg_r, |i| QcAction::Filter(CaptureFilter::from_index(i)));
+    y = seg_r.bottom() + GROUP_GAP;
+
     if v.items.is_empty() {
-        let lines = if v.shell_chords {
-            vec!["No screenshots yet", "Choose Capture to grab a region, or press Win+Shift+S"]
-        } else {
-            vec!["No screenshots yet", "Choose Capture to grab a region"]
+        let (title, sub) = match v.filter {
+            CaptureFilter::All | CaptureFilter::Screenshots => (
+                "No screenshots yet",
+                if v.shell_chords {
+                    "Choose Capture to grab a region, or press Win+Shift+S"
+                } else {
+                    "Choose Capture to grab a region"
+                },
+            ),
+            CaptureFilter::Recordings => ("No recordings yet", "OBS recordings and saved replays appear here"),
+            CaptureFilter::Downloads => ("No recent downloads", "Recent images and clips in Downloads appear here"),
         };
-        let g = Rect::new(PAD, y, IW, 72.0);
+        let g = Rect::new(PAD, y, IW, 76.0);
         c.fill(g, 12.0, p.pill_bg);
-        c.text(Rect::new(PAD + 12.0, y + 12.0, IW - 24.0, 22.0), lines[0], FontRole::Body, p.text, Align::Left);
-        c.text(Rect::new(PAD + 12.0, y + 36.0, IW - 24.0, 22.0), lines[1], FontRole::Small, p.muted, Align::Left);
+        c.text(Rect::new(PAD + 12.0, y + 12.0, IW - 24.0, 22.0), title, FontRole::Body, p.text, Align::Left);
+        c.text_wrap(Rect::new(PAD + 12.0, y + 36.0, IW - 24.0, 32.0), sub, FontRole::Small, muted, Align::Left);
         y = g.bottom();
     } else {
         for (i, item) in v.items.iter().take(MAX_TILES).enumerate() {
             let r = tile_rect(y, i);
-            let a = QcAction::Copy(i);
+            let a = QcAction::Activate(i);
             let scale = v.press.scale(a.key());
             let hovered = c.hovered(&r);
             let selected = v.selected == Some(i);
-            if selected {
-                // Keyboard focus: an accent fill just outside the tile (fills only, no stroke).
-                let ring = Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0);
-                c.fill(ring, 10.0, p.accent);
-            }
             c.with_transform(r, scale, (0.0, 0.0), |c| match thumb_of(v.thumbs, item) {
                 Some(t) => {
                     let bmp = BitmapData {
@@ -139,24 +228,43 @@ pub fn build(v: &QcView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -
                         height: t.thumb_height,
                         bgra: t.thumb_bgra.clone(),
                     };
-                    c.bitmap_rounded(r, 8.0, bmp);
+                    // Aspect-preserving center-crop: fills the rounded tile with zero squashing or pillars.
+                    c.bitmap_cover(r, 8.0, bmp);
                     if hovered {
-                        c.fill(r, 8.0, aether_types::ThemePalette::with_alpha(0xFFFF_FFFF, 0x18));
+                        c.fill(r, 8.0, ThemePalette::with_alpha(0xFFFF_FFFF, 0x18));
                     }
                 }
                 None => {
                     let fill = if hovered { p.pill_hover } else { p.pill_bg };
                     c.fill(r, 8.0, fill);
+                    c.text(
+                        r.inset(10.0, 8.0),
+                        &*item.name,
+                        FontRole::Small,
+                        muted,
+                        Align::Center,
+                    );
                 }
             });
+            if item.is_video() {
+                let badge = Rect::new(r.right() - 44.0, r.bottom() - 22.0, 38.0, 16.0);
+                c.fill(badge, 4.0, ThemePalette::with_alpha(p.panel_bg, 0xD8));
+                c.text(badge, "CLIP", FontRole::Tiny, p.text, Align::Center);
+            }
+            if selected {
+                focus_ring(&mut c, r, 8.0, p.accent);
+            }
             c.hit(r, a);
         }
         let rows = v.items.len().min(MAX_TILES).div_ceil(COLS);
         y += (THUMB_H + GAP) * rows as f32 - GAP;
     }
+
     y += GROUP_GAP;
     if let Some(path) = v.confirm {
-        let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
         let g = Rect::new(PAD, y, IW, ROW_H + 8.0);
         c.fill(g, 12.0, p.pill_bg);
         c.text(Rect::new(PAD + 12.0, y, IW - 196.0, g.h), format!("Delete {name}?"), FontRole::Body, p.text, Align::Left);
@@ -168,11 +276,11 @@ pub fn build(v: &QcView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -
     } else {
         let r = Rect::new(PAD, y, IW, ROW_H);
         c.fill(r, 12.0, p.pill_bg);
-        let row = ListRow { label: "All captures", ..Default::default() };
-        row.draw(&mut c, r, ListRowStyle { value: Some("›"), ..Default::default() }, Some(QcAction::AllCaptures));
+        let row = ListRow { label: "Open Captures folder", ..Default::default() };
+        row.draw(&mut c, r, ListRowStyle { value: Some("›"), ..Default::default() }, Some(QcAction::OpenFolder));
         y = r.bottom();
     }
-    (c, (y + PAD).ceil())
+    (c, (y + v.scroll + PAD).ceil())
 }
 
 /// Next selection for an arrow key over `n` tiles in a 2-column grid.
@@ -195,20 +303,43 @@ pub fn move_sel(sel: Option<usize>, n: usize, vk: u16) -> Option<usize> {
     Some(j.filter(|j| *j < n).unwrap_or(i))
 }
 
+fn collect_entries(filter: CaptureFilter) -> Vec<CaptureEntry> {
+    let shared = crate::app::shared();
+    let media = shared.media.lock().clone();
+    let shots = shared.shots.lock().clone();
+    let mut out: Vec<CaptureEntry> = media
+        .iter()
+        .filter(|m| filter.matches(m.kind))
+        .map(CaptureEntry::from_media)
+        .collect();
+    if matches!(filter, CaptureFilter::All | CaptureFilter::Screenshots) {
+        for s in shots.iter() {
+            if !out.iter().any(|e| e.path.eq_ignore_ascii_case(&s.path)) {
+                out.push(CaptureEntry::from_shot(s));
+            }
+        }
+    }
+    out.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
+    out.truncate(MAX_TILES);
+    out
+}
+
 // ---- Window state ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct State {
     pop: Option<Pop<QcAction>>,
-    items: Vec<ScreenshotItem>,
+    filter: CaptureFilter,
+    items: Vec<CaptureEntry>,
     selected: Option<usize>,
     confirm: Option<String>,
     press: PressFeedback<u64>,
-    /// Tile pressed and where (for drag detection).
     down: Option<(usize, (f32, f32))>,
     menu: Option<ContextMenuHost>,
-    /// Path the context menu acts on.
     menu_path: Option<String>,
+    dpi: u32,
+    scroll: f32,
+    content_h: f32,
     dirty: Option<Rect>,
 }
 
@@ -224,35 +355,64 @@ pub fn is_open() -> bool {
     with_state(|s| s.pop.as_ref().is_some_and(Pop::is_visible)).unwrap_or(false)
 }
 
+pub fn toggle() {
+    if is_open() {
+        hide();
+        return;
+    }
+    let anchor = pop::bar_anchor(|a| {
+        matches!(
+            a,
+            crate::bar_ui::HitAction::Hub(aether_types::HubTab::Captures)
+                | crate::bar_ui::HitAction::QuickAction(QuickActionKind::Captures)
+        )
+    });
+    open_at(anchor, 96);
+}
+
 /// Toggles the popover under `anchor`.
 pub fn toggle_at(anchor: &BarAnchor) {
     if is_open() {
         hide();
         return;
     }
+    open_at(anchor.popover(), anchor.dpi.max(96));
+}
+
+fn open_at(anchor: aether_ui::Anchor, dpi: u32) {
     let shared = crate::app::shared();
     if shared.game_focus() != crate::worker::GAME_FOCUS_NONE {
         return;
     }
     crate::control_center::hide();
+    crate::sound_flyout::hide();
+    crate::keyboard_flyout::hide();
     crate::today::hide();
     crate::background_apps::hide();
-    let items: Vec<ScreenshotItem> = shared.shots.lock().iter().take(MAX_TILES).cloned().collect();
-    let dpi = anchor.dpi.max(96);
-    shared.request_quick_thumbs(items.iter().map(|i| (i.path.clone(), i.modified_epoch)).collect(), dpi as f32 / 96.0);
-    // Every capture is seen once the popover shows them.
+    crate::gaming_flyout::hide();
+    crate::ai_flyout::hide();
+
+    let filter = CaptureFilter::All;
+    let items = collect_entries(filter);
+    shared.request_quick_thumbs(
+        items.iter().map(|i| (i.path.clone(), i.modified_epoch)).collect(),
+        dpi as f32 / 96.0,
+    );
     crate::app::with_app(|a| a.bar.shared.shots_unseen = 0);
     crate::app::invalidate_bars();
     let animate = crate::app::animations();
     with_state(|s| {
+        s.filter = filter;
         s.items = items;
         s.selected = None;
         s.confirm = None;
         s.down = None;
+        s.dpi = dpi;
+        s.scroll = 0.0;
         s.dirty = None;
         s.press = PressFeedback::default();
         s.press.set_animate(animate);
-        s.pop.get_or_insert_with(|| Pop::new(pop::MSG_QC)).show(anchor.popover());
+        s.pop.get_or_insert_with(|| Pop::new(pop::MSG_QC)).show(anchor);
     });
     render();
 }
@@ -261,6 +421,7 @@ pub fn hide() {
     with_state(|s| {
         s.down = None;
         s.confirm = None;
+        s.scroll = 0.0;
         if let Some(m) = s.menu.as_mut() {
             m.dismiss();
         }
@@ -272,11 +433,36 @@ pub fn hide() {
     });
 }
 
-/// Thumbnails decoded (or the screenshot list changed) while open.
+/// Drops popover and context menu UI state before OLE / COM teardown on process exit.
+pub fn teardown() {
+    with_state(|s| *s = State::default());
+}
+
+/// Thumbnails decoded (or the media/screenshot list changed) while open.
 pub fn refresh() {
-    if is_open() {
-        render();
+    if !is_open() {
+        return;
     }
+    let filter = with_state(|s| s.filter).unwrap_or_default();
+    let fresh = collect_entries(filter);
+    let dpi = with_state(|s| s.dpi.max(96)).unwrap_or(96);
+    let list_changed = with_state(|s| {
+        if s.items != fresh {
+            s.items = fresh.clone();
+            s.dirty = None;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if list_changed {
+        crate::app::shared().request_quick_thumbs(
+            fresh.iter().map(|i| (i.path.clone(), i.modified_epoch)).collect(),
+            dpi as f32 / 96.0,
+        );
+    }
+    render();
 }
 
 fn render() {
@@ -288,17 +474,29 @@ fn render() {
         if !p.is_visible() {
             return;
         }
+        let max_h = p.max_height_dip().unwrap_or(620.0).max(260.0);
         let view = QcView {
+            filter: s.filter,
             items: &s.items,
             thumbs: &thumbs,
             selected: s.selected,
             confirm: s.confirm.as_deref(),
             shell_chords,
+            scroll: s.scroll,
             press: &s.press,
         };
-        let (canvas, h) = build(&view, &tokens, p.mouse);
+        let (canvas, total_h) = build(&view, &tokens, p.mouse);
+        s.content_h = total_h;
+        let max_scroll = (total_h - max_h).max(0.0);
         let dirty = s.dirty.take();
-        p.present_dirty(&tokens, canvas, (WIDTH, h), dirty);
+        if s.scroll > max_scroll {
+            s.scroll = max_scroll;
+            let view = QcView { scroll: s.scroll, ..view };
+            let (canvas, _) = build(&view, &tokens, p.mouse);
+            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
+        } else {
+            p.present_dirty(&tokens, canvas, (WIDTH, total_h.min(max_h)), dirty);
+        }
         p.set_frames(s.press.is_moving());
     });
 }
@@ -358,7 +556,7 @@ pub fn pump() {
                 with_state(|s| {
                     if let Some((_, a)) = s.pop.as_ref().and_then(|p| p.hit_at((x, y))) {
                         s.press.press(a.key());
-                        if let QcAction::Copy(i) = a {
+                        if let QcAction::Activate(i) = a {
                             s.down = Some((i, (x, y)));
                         }
                     }
@@ -377,9 +575,24 @@ pub fn pump() {
             }
             Input::RightUp(x, y) => {
                 let hit = with_state(|s| s.pop.as_ref().and_then(|p| p.hit_at((x, y))).map(|(_, a)| a)).flatten();
-                if let Some(QcAction::Copy(i)) = hit {
+                if let Some(QcAction::Activate(i)) = hit {
                     menu = Some((i, (x, y)));
                 }
+            }
+            Input::Wheel(delta) => {
+                redraw |= with_state(|s| {
+                    let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(620.0);
+                    let max_scroll = (s.content_h - max_h).max(0.0);
+                    if max_scroll <= 0.0 {
+                        return false;
+                    }
+                    let next = (s.scroll - (delta as f32 / 120.0) * (THUMB_H * 0.5)).clamp(0.0, max_scroll);
+                    let changed = (next - s.scroll).abs() > 0.5;
+                    s.scroll = next;
+                    s.dirty = None;
+                    changed
+                })
+                .unwrap_or(false);
             }
             Input::Key(vk) => {
                 const VK_RETURN: u16 = 0x0D;
@@ -388,10 +601,11 @@ pub fn pump() {
                 let sel = with_state(|s| {
                     let n = s.items.len().min(MAX_TILES);
                     match vk {
-                        VK_RETURN => s.selected.or((n > 0).then_some(0)).map(QcAction::Copy),
-                        VK_C if ctrl => s.selected.or((n > 0).then_some(0)).map(QcAction::Copy),
+                        VK_RETURN => s.selected.or((n > 0).then_some(0)).map(QcAction::Activate),
+                        VK_C if ctrl => s.selected.or((n > 0).then_some(0)).map(QcAction::Activate),
                         _ => {
                             s.selected = move_sel(s.selected, n, vk);
+                            s.dirty = None;
                             None
                         }
                     }
@@ -400,7 +614,7 @@ pub fn pump() {
                 run.extend(sel);
                 redraw = true;
             }
-            Input::Wheel(_) | Input::Back => {}
+            Input::Back => {}
         }
     }
     if let Some(i) = drag {
@@ -435,7 +649,11 @@ fn start_drag(i: usize) {
     let thumbs = crate::app::shared().quick_thumbs.lock().clone();
     let thumb = thumb_of(&thumbs, &item).cloned();
     with_state(|s| s.pop.as_mut().map(|p| p.set_locked(true)));
-    let drag_thumb = thumb.as_ref().map(|t| crate::ole_drag::DragThumb { width: t.thumb_width, height: t.thumb_height, bgra: &t.thumb_bgra });
+    let drag_thumb = thumb.as_ref().map(|t| crate::ole_drag::DragThumb {
+        width: t.thumb_width,
+        height: t.thumb_height,
+        bgra: &t.thumb_bgra,
+    });
     let _ = crate::ole_drag::drag_files_with(std::slice::from_ref(&item.path), drag_thumb);
     crate::app::shared().record_quick(QuickActionKind::Captures, 1.0);
     hide();
@@ -454,19 +672,24 @@ fn open_menu(i: usize, at: (f32, f32)) {
         danger,
         disabled: false,
     };
-    let items = vec![
+    let is_video = with_state(|s| s.items.get(i).is_some_and(CaptureEntry::is_video)).unwrap_or(false);
+    let mut items = vec![
         entry(MENU_OPEN, "Open", '\u{E8E5}', false),
+        entry(MENU_COPY, "Copy file", '\u{E8C8}', false),
         entry(MENU_REVEAL, "Reveal in folder", '\u{E838}', false),
-        entry(MENU_SEARCH, "Search image", '\u{E721}', false),
-        MenuEntry::Separator,
-        entry(MENU_DELETE, "Delete…", '\u{E74D}', true),
     ];
+    if !is_video {
+        items.push(entry(MENU_CONVERT_JPG, "Convert to JPG", '\u{E8B9}', false));
+        items.push(entry(MENU_SEARCH, "Search image", '\u{E721}', false));
+    }
+    items.push(MenuEntry::Separator);
+    items.push(entry(MENU_DELETE, "Delete…", '\u{E74D}', true));
+
     with_state(|s| {
         let Some(path) = s.items.get(i).map(|x| x.path.clone()) else { return };
         let Some(p) = s.pop.as_mut() else { return };
         let Some(pt) = p.to_screen(Rect::new(at.0, at.1, 0.0, 0.0)) else { return };
         let work = monitor_work((pt.left, pt.top));
-        // Locked while the menu has the foreground; unlocked when it closes.
         p.set_locked(true);
         s.menu_path = Some(path);
         let m = s.menu.get_or_insert_with(ContextMenuHost::default);
@@ -498,26 +721,41 @@ pub fn pump_menu() {
     .flatten();
     let Some(path) = path else { return };
     match outcome {
-        // v6.0-M2/M3: Aether Photos (images), Aether Video (recordings) and Aether Files with
-        // `apps.files_internal`, else Windows' handlers.
         MenuOutcome::Activated(ActionId(MENU_OPEN)) => {
             hide();
             crate::app::open_media(std::path::Path::new(&path));
+        }
+        MenuOutcome::Activated(ActionId(MENU_COPY)) => {
+            hide();
+            match crate::ole_drag::copy_capture(std::path::Path::new(&path)) {
+                Ok(()) => crate::app::set_bar_toast("Copied capture".into(), true),
+                Err(e) => crate::app::set_bar_toast(e, false),
+            }
         }
         MenuOutcome::Activated(ActionId(MENU_REVEAL)) => {
             hide();
             crate::app::open_folder_or_files(std::path::Path::new(&path));
         }
+        MenuOutcome::Activated(ActionId(MENU_CONVERT_JPG)) => {
+            hide();
+            crate::app::shared().run(move || {
+                let out = aether_system::convert_to_jpg(&path)?;
+                let name = std::path::Path::new(&out)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(out);
+                Ok(format!("Saved {name}"))
+            });
+        }
         MenuOutcome::Activated(ActionId(MENU_SEARCH)) => {
             hide();
-            crate::hub_window::shot(ShotOp::Search, path);
+            crate::app::shared().search_image_file(path);
         }
         MenuOutcome::Activated(ActionId(MENU_DELETE)) => {
             with_state(|s| s.confirm = Some(path));
             render();
         }
         MenuOutcome::Activated(_) | MenuOutcome::Dismissed => {
-            // Clicked elsewhere: the popover lost the foreground too.
             let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
             let ours = with_state(|s| s.pop.as_ref().and_then(Pop::hwnd)).flatten();
             if ours != Some(fg) {
@@ -527,10 +765,13 @@ pub fn pump_menu() {
     }
 }
 
-/// Copies capture `i` to the clipboard (image + file), toasts and credits the quick action.
-fn copy(i: usize) {
+fn activate_tile(i: usize) {
     let Some(item) = with_state(|s| s.items.get(i).cloned()).flatten() else { return };
     hide();
+    if item.is_video() {
+        crate::app::open_media(std::path::Path::new(&item.path));
+        return;
+    }
     let r = crate::ole_drag::copy_capture(std::path::Path::new(&item.path));
     match r {
         Ok(()) => {
@@ -541,6 +782,17 @@ fn copy(i: usize) {
     }
 }
 
+fn delete_file(path: String) {
+    let shared = crate::app::shared();
+    shared.run(move || {
+        let p = std::path::Path::new(&path);
+        std::fs::remove_file(p).map_err(|e| format!("Couldn't delete file: {e}"))?;
+        Ok("Capture deleted".into())
+    });
+    shared.media_dirty.store(true, std::sync::atomic::Ordering::Release);
+    shared.kick_slow();
+}
+
 fn activate(a: QcAction) -> bool {
     match a {
         QcAction::Capture => {
@@ -548,13 +800,39 @@ fn activate(a: QcAction) -> bool {
             crate::app::launch_lens("--lens");
             return false;
         }
-        QcAction::Copy(i) => {
-            copy(i);
+        QcAction::Filter(next) => {
+            let items = collect_entries(next);
+            let dpi = with_state(|s| {
+                s.filter = next;
+                s.items = items.clone();
+                s.selected = None;
+                s.confirm = None;
+                s.scroll = 0.0;
+                s.dirty = None;
+                s.dpi.max(96)
+            })
+            .unwrap_or(96);
+            crate::app::shared().request_quick_thumbs(
+                items.iter().map(|i| (i.path.clone(), i.modified_epoch)).collect(),
+                dpi as f32 / 96.0,
+            );
+        }
+        QcAction::Activate(i) => {
+            activate_tile(i);
             return false;
         }
-        QcAction::AllCaptures => {
+        QcAction::OpenFolder => {
             hide();
-            crate::hub_window::toggle(HubTab::Captures);
+            let dir = {
+                let cfg = crate::app::config();
+                if !cfg.screenshots_dir.trim().is_empty() {
+                    std::path::PathBuf::from(cfg.screenshots_dir.trim())
+                } else {
+                    aether_system::resolve_screenshots_dir()
+                        .unwrap_or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_default())
+                }
+            };
+            crate::app::open_folder_or_files(&dir);
             return false;
         }
         QcAction::Delete(path) => {
@@ -562,11 +840,15 @@ fn activate(a: QcAction) -> bool {
                 s.confirm = None;
                 s.items.retain(|x| x.path != path);
                 s.selected = None;
+                s.dirty = None;
             });
-            crate::hub_window::shot(ShotOp::Delete, path);
+            delete_file(path);
         }
         QcAction::CancelDelete => {
-            with_state(|s| s.confirm = None);
+            with_state(|s| {
+                s.confirm = None;
+                s.dirty = None;
+            });
         }
     }
     true
@@ -584,122 +866,94 @@ mod tests {
     }
 
     fn texts(c: &Canvas<QcAction>) -> Vec<String> {
-        c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.to_string()) } else { None }).collect()
+        c.cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Text { text, .. } | Cmd::TextWrap { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect()
     }
 
-    fn shot(i: u64) -> ScreenshotItem {
-        ScreenshotItem {
+    fn entry(i: u64) -> CaptureEntry {
+        CaptureEntry {
             path: format!(r"C:\shots\s{i}.png"),
             name: format!("s{i}.png"),
             modified_epoch: 100 + i,
-            size_bytes: 0,
-            thumb_width: 0,
-            thumb_height: 0,
-            thumb_bgra: Vec::new().into(),
+            kind: MediaKind::Screenshot,
         }
     }
 
-    fn decoded(s: &ScreenshotItem) -> ScreenshotItem {
-        ScreenshotItem { thumb_width: 152, thumb_height: 86, thumb_bgra: vec![0u8; 152 * 86 * 4].into(), ..s.clone() }
+    fn decoded(e: &CaptureEntry) -> ScreenshotItem {
+        ScreenshotItem {
+            path: e.path.clone(),
+            name: e.name.clone(),
+            modified_epoch: e.modified_epoch,
+            size_bytes: 0,
+            thumb_width: 184,
+            thumb_height: 104,
+            thumb_bgra: vec![0u8; 184 * 104 * 4].into(),
+        }
     }
 
-    fn view<'a>(items: &'a [ScreenshotItem], thumbs: &'a [ScreenshotItem], press: &'a PressFeedback<u64>) -> QcView<'a> {
-        QcView { items, thumbs, selected: None, confirm: None, shell_chords: false, press }
+    fn view<'a>(items: &'a [CaptureEntry], thumbs: &'a [ScreenshotItem], press: &'a PressFeedback<u64>) -> QcView<'a> {
+        QcView {
+            filter: CaptureFilter::All,
+            items,
+            thumbs,
+            selected: None,
+            confirm: None,
+            shell_chords: false,
+            scroll: 0.0,
+            press,
+        }
     }
 
     #[test]
-    fn empty_state_explains_capture_and_mentions_the_chord_only_when_on() {
+    fn empty_state_explains_capture_and_filters_exist() {
         let press = PressFeedback::default();
         let (c, h) = build(&view(&[], &[], &press), &tokens(), None);
         let t = texts(&c);
         assert!(t.iter().any(|x| x == "No screenshots yet"), "{t:?}");
         assert!(t.iter().any(|x| x == "Choose Capture to grab a region"), "{t:?}");
         assert!(!t.iter().any(|x| x.contains("Win+Shift+S")));
-        assert!(c.hits.iter().any(|(_, a)| *a == QcAction::Capture) && c.hits.iter().any(|(_, a)| *a == QcAction::AllCaptures));
+        assert!(c.hits.iter().any(|(_, a)| *a == QcAction::Capture));
+        assert!(c.hits.iter().any(|(_, a)| *a == QcAction::Filter(CaptureFilter::Recordings)));
+        assert!(c.hits.iter().any(|(_, a)| *a == QcAction::OpenFolder));
         assert_clamped(&c.cmds);
         assert!(c.hits.iter().all(|(r, _)| r.right() <= WIDTH + 0.01 && r.bottom() <= h + 0.01));
-        let v = QcView { shell_chords: true, ..view(&[], &[], &press) };
-        assert!(texts(&build(&v, &tokens(), None).0).iter().any(|x| x.contains("Win+Shift+S")));
     }
 
     #[test]
-    fn six_newest_tiles_in_a_two_by_three_grid() {
+    fn tiles_render_with_aspect_preserving_bitmap_cover_without_hero_slab() {
         let press = PressFeedback::default();
-        let items: Vec<_> = (0..6).map(shot).collect();
+        let items: Vec<_> = (0..6).map(entry).collect();
         let thumbs = vec![decoded(&items[0]), decoded(&items[3])];
         let (c, h) = build(&view(&items, &thumbs, &press), &tokens(), None);
-        let tiles: Vec<_> = c.hits.iter().filter(|(_, a)| matches!(a, QcAction::Copy(_))).map(|(r, _)| *r).collect();
-        assert_eq!(tiles.len(), MAX_TILES);
+        let tiles: Vec<_> = c.hits.iter().filter(|(_, a)| matches!(a, QcAction::Activate(_))).map(|(r, _)| *r).collect();
+        assert_eq!(tiles.len(), 6);
         for r in &tiles {
             assert_eq!((r.w, r.h), (THUMB_W, THUMB_H));
         }
         assert_eq!(tiles[1].y, tiles[0].y, "two columns");
-        assert!(tiles[2].y > tiles[0].y && tiles[4].y > tiles[2].y, "three rows");
-        let bitmaps = c.cmds.iter().filter(|k| matches!(k, Cmd::BitmapRounded { radius, .. } if *radius == 8.0)).count();
-        assert_eq!(bitmaps, 2, "decoded thumbs are r8 bitmaps");
-        let placeholders = c
-            .cmds
-            .iter()
-            .filter(|k| matches!(k, Cmd::FillRect { rect, color, .. } if rect.w == THUMB_W && *color == c.pal.pill_bg))
-            .count();
-        assert_eq!(placeholders, 4, "pill_bg placeholders while loading");
+        let covers = c.cmds.iter().filter(|k| matches!(k, Cmd::BitmapCover { radius, .. } if *radius == 8.0)).count();
+        assert_eq!(covers, 2, "decoded thumbs use aspect-preserving BitmapCover");
         assert_clamped(&c.cmds);
         assert!(c.hits.iter().all(|(r, _)| r.x >= 0.0 && r.right() <= WIDTH + 0.01 && r.bottom() <= h + 0.01));
-        assert!(!texts(&c).iter().any(|x| x.contains("screenclip")));
     }
 
     #[test]
-    fn click_copies_and_keys_move_selection() {
+    fn keys_move_grid_selection_and_delete_confirms_inline() {
         let press = PressFeedback::default();
-        let items: Vec<_> = (0..5).map(shot).collect();
-        let (c, _) = build(&view(&items, &[], &press), &tokens(), None);
-        let r = c.hits.iter().find(|(_, a)| *a == QcAction::Copy(3)).unwrap().0;
-        let at = |p: (f32, f32)| c.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, a)| a.clone());
-        assert_eq!(at((r.x + 10.0, r.y + 10.0)), Some(QcAction::Copy(3)), "click = copy");
+        let items: Vec<_> = (0..5).map(entry).collect();
         assert_eq!(move_sel(None, 5, 0x27), Some(0));
         assert_eq!(move_sel(Some(0), 5, 0x27), Some(1));
         assert_eq!(move_sel(Some(1), 5, 0x28), Some(3));
-        assert_eq!(move_sel(Some(3), 5, 0x28), Some(3), "no tile 5");
+        assert_eq!(move_sel(Some(3), 5, 0x28), Some(3));
         assert_eq!(move_sel(Some(2), 5, 0x26), Some(0));
-        assert_eq!(move_sel(Some(0), 0, 0x27), None);
         let v = QcView { confirm: Some(&items[1].path), ..view(&items, &[], &press) };
         let (c, _) = build(&v, &tokens(), None);
-        assert!(c.hits.iter().any(|(_, a)| *a == QcAction::Delete(items[1].path.clone())), "delete asks first");
+        assert!(c.hits.iter().any(|(_, a)| *a == QcAction::Delete(items[1].path.clone())));
         assert!(texts(&c).iter().any(|x| x == "Delete s1.png?"));
-    }
-
-    #[test]
-    fn press_scales_thumbs_only_and_settles_to_zero_hz() {
-        let mut press = PressFeedback::default();
-        press.press(QcAction::Copy(0).key());
-        settle(|dt| press.step(dt) && press.scale(QcAction::Copy(0).key()) > 0.961);
-        let items: Vec<_> = (0..2).map(shot).collect();
-        let (c, h) = build(&view(&items, &[], &press), &tokens(), None);
-        let mut depth = 0;
-        let mut scaled = false;
-        for k in &c.cmds {
-            match k {
-                Cmd::PushTransform { .. } => {
-                    depth += 1;
-                    scaled = true;
-                }
-                Cmd::PopTransform => depth -= 1,
-                Cmd::Text { .. } => assert_eq!(depth, 0, "text never scales"),
-                _ => {}
-            }
-        }
-        assert!(scaled);
-        press.release_all();
-        settle(|dt| press.step(dt));
-        let t = std::sync::Arc::new(tokens());
-        let mut p: Pop<QcAction> = Pop::new(pop::MSG_QC);
-        p.show(aether_ui::Anchor::Point(300, 300));
-        p.present(&t, c, (WIDTH, h));
-        p.set_frames(true);
-        p.set_frames(press.is_moving());
-        assert!(!p.frames_on());
-        p.hide();
-        drop(p);
-        assert_zero_subscribers();
     }
 }

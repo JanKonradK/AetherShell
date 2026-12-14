@@ -61,6 +61,9 @@ static CLOAKED: AtomicBool = AtomicBool::new(false);
 static PREV_LAYERED: AtomicBool = AtomicBool::new(false);
 /// `TrayPeek` is showing the trays.
 static PEEKING: AtomicBool = AtomicBool::new(false);
+/// `GetTickCount64` deadline before which a foreground change will NOT prematurely end a peek
+/// (prevents hiding our own popover or opening a tray app's context menu from cancelling the peek).
+static PEEK_GRACE_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Escape hatch opened at (`GetTickCount64` ms) / Start seen in front since.
 static HATCH_AT: AtomicU64 = AtomicU64::new(0);
 static HATCH_SEEN: AtomicBool = AtomicBool::new(false);
@@ -390,9 +393,16 @@ pub fn unlock_with(trays: &[HWND], preserve_layered: bool) {
 // ---- Peek ------------------------------------------------------------------------------------
 
 /// `TrayPeek` on: shows (and enables) the trays without activation; ends after [`PEEK_SECS`] or on
-/// the first foreign foreground change. Uncloak, enable and show all run on the guard thread
-/// ([`peek_enforce`]), in that order and never blocking the UI.
+/// a foreign foreground change once the short grace window elapses. Uncloak, enable and show all
+/// run on the guard thread ([`peek_enforce`]), in that order and never blocking the UI.
 pub fn start_peek() {
+    start_peek_with_grace(1_200);
+}
+
+/// Like [`start_peek`], with an extended grace window so a tray app's right-click menu can open
+/// and be interacted with without `on_foreground_change` immediately hiding the tray.
+pub fn start_peek_with_grace(grace_ms: u64) {
+    PEEK_GRACE_UNTIL.store(now_ms().saturating_add(grace_ms), Ordering::Release);
     PEEKING.store(true, Ordering::Release);
     super::post_sync();
 }
@@ -480,6 +490,20 @@ pub(super) fn on_coalesce_timer() {
     }
 }
 
+fn is_tray_popup_or_menu(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    // SAFETY: stack buffer of 64 UTF-16 units.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    if n == 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    matches!(
+        cls.as_str(),
+        "#32768" | "TopLevelWindowForOverflowXamlIsland" | "NotifyIconOverflowWindow" | "Xaml_WindowedPopupClass"
+    )
+}
+
 /// `EVENT_SYSTEM_FOREGROUND`: a tray in front is hidden and the previous window restored; a
 /// foreign window ends a peek and closes the Start escape hatch once Start was left.
 fn on_foreground_change(hwnd: HWND) {
@@ -502,7 +526,10 @@ fn on_foreground_change(hwnd: HWND) {
     let own = window_pid(hwnd) == std::process::id();
     if !own {
         LAST_FG.with(|c| c.set(hwnd.0 as isize));
-        if PEEKING.load(Ordering::Acquire) {
+        if PEEKING.load(Ordering::Acquire)
+            && now_ms() >= PEEK_GRACE_UNTIL.load(Ordering::Acquire)
+            && !is_tray_popup_or_menu(hwnd)
+        {
             end_peek();
         }
     }

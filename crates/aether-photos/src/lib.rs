@@ -54,6 +54,7 @@ pub fn run_role(args: &[String]) -> i32 {
         OleInitialize(None).is_ok()
     };
     let code = host::run(req);
+    aether_ui::overlay::clear_thread_gfx();
     if ole {
         // SAFETY: balances the successful OleInitialize above on this thread.
         unsafe { OleUninitialize() };

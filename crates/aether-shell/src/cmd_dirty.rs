@@ -50,12 +50,13 @@ fn base_key(cmd: &Cmd) -> u64 {
         | Cmd::GradStrokeRect { rect, .. }
         | Cmd::Bitmap { rect, .. }
         | Cmd::BitmapRounded { rect, .. }
+        | Cmd::BitmapCover { rect, .. }
         | Cmd::PushClip(rect) => h_rect(&mut h, rect),
         Cmd::BitmapLive { rect, slot, .. } => {
             h_rect(&mut h, rect);
             h.write_u64(*slot);
         }
-        Cmd::Text { rect, text, .. } => {
+        Cmd::Text { rect, text, .. } | Cmd::TextWrap { rect, text, .. } => {
             h_rect(&mut h, rect);
             text.hash(&mut h);
         }
@@ -109,7 +110,7 @@ fn content(cmd: &Cmd, h: &mut DefaultHasher) {
             h.write_u32(*color);
             h_f(h, *width);
         }
-        Cmd::Text { role, color, align, .. } => {
+        Cmd::Text { role, color, align, .. } | Cmd::TextWrap { role, color, align, .. } => {
             role.hash(h);
             h.write_u32(*color);
             align.hash(h);
@@ -126,7 +127,7 @@ fn content(cmd: &Cmd, h: &mut DefaultHasher) {
             h.write_u64(bitmap.key);
             h.write_usize(bitmap.bgra.as_ptr() as usize);
         }
-        Cmd::BitmapRounded { radius, bitmap, .. } => {
+        Cmd::BitmapRounded { radius, bitmap, .. } | Cmd::BitmapCover { radius, bitmap, .. } => {
             h_f(h, *radius);
             h.write_u64(bitmap.key);
             h.write_usize(bitmap.bgra.as_ptr() as usize);
@@ -157,8 +158,10 @@ fn raw_bounds(cmd: &Cmd) -> Option<Rect> {
         | Cmd::FillRectLive { rect, .. }
         | Cmd::GradRectLive { rect, .. }
         | Cmd::Text { rect, .. }
+        | Cmd::TextWrap { rect, .. }
         | Cmd::Bitmap { rect, .. }
         | Cmd::BitmapRounded { rect, .. }
+        | Cmd::BitmapCover { rect, .. }
         | Cmd::BitmapLive { rect, .. } => Some(*rect),
         Cmd::StrokeRect { rect, width, .. }
         | Cmd::StrokeRectLive { rect, width, .. }

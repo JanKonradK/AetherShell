@@ -264,7 +264,7 @@ fn draw_tile(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>, r: Rect, idx: usiz
     });
     let w = r.w - 8.0;
     for (i, line) in super::wrap(&app.name, Font::Small, w, 2, v.measure).into_iter().enumerate() {
-        let y = r.y + LABEL_Y - lift + i as f32 * LABEL_LINE;
+        let y = r.y + LABEL_Y + i as f32 * LABEL_LINE;
         c.text(Rect::new(r.x + 4.0, y, w, LABEL_LINE), line, Font::Small, pal.text, Align::Center);
     }
 }
@@ -274,7 +274,7 @@ mod tests {
     use super::*;
 
     fn app(name: &str) -> CatalogApp {
-        CatalogApp { name: name.into(), target: format!(r"C:\Apps\{name}.lnk"), packaged: false, last_used: None }
+        CatalogApp { name: name.into(), target: format!(r"C:\Apps\{name}.lnk"), packaged: false, last_used: None, uses: 0 }
     }
 
     fn named(names: &[&str]) -> Vec<CatalogApp> {

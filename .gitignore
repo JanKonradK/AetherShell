@@ -2,3 +2,6 @@
 *.log
 *.tmp
 *.bak
+
+# Local research copies of third-party captions
+/docs/design/transcripts/

@@ -1,4 +1,5 @@
-//! Recursive search under a folder: Everything when it runs, else a bounded background `walkdir`.
+//! Recursive search under a folder: AetherShell's native file index when indexed, else a bounded
+//! background `walkdir`.
 //!
 //! The in-folder name filter is instant and lives in [`crate::folder::FolderData::set_filter`].
 //! A recursive search streams [`SearchEvent`]s; it stops at [`MAX_RESULTS`] or as soon as its
@@ -13,12 +14,12 @@ use aether_files::listing::Entry;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-/// Result cap of the fallback walk.
+/// Result cap of recursive search.
 pub const MAX_RESULTS: usize = 5_000;
 /// Rows per streamed batch.
 pub const BATCH: usize = 256;
-/// Everything's own cap per query (its IPC caps at 1000).
-pub const EVERYTHING_MAX: u32 = 1_000;
+/// Native index cap per folder query.
+pub const INDEX_MAX: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SearchEvent {
@@ -28,7 +29,7 @@ pub enum SearchEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
-    Everything,
+    NativeIndex,
     Walk,
 }
 
@@ -61,37 +62,35 @@ pub fn name_matches_terms(name: &str, terms: &[String]) -> bool {
     !terms.is_empty() && terms.iter().all(|t| n.contains(t.as_str()))
 }
 
-/// Everything query restricted to `root` (`path:"<root>\" <query>`).
-pub fn everything_query(root: &Path, query: &str) -> String {
-    let mut r = root.to_string_lossy().into_owned();
-    if !r.ends_with('\\') {
-        r.push('\\');
-    }
-    format!("path:\"{r}\" {}", query.trim())
-}
-
 /// Starts a search of `root` for `query`. `notify = (raw HWND, msg)` is posted after each event.
-pub fn start(root: PathBuf, query: String, gen: u64, notify: Option<(isize, u32)>, use_everything: bool) -> SearchJob {
+pub fn start(root: PathBuf, query: String, gen: u64, notify: Option<(isize, u32)>, use_index: bool) -> SearchJob {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let token = cancel.clone();
     let spawned = std::thread::Builder::new().name("aether-files-search".into()).spawn(move || {
         let sink = Sink { tx, notify };
-        if use_everything && aether_files::is_everything_running() {
-            if let Ok(found) = aether_files::query_everything_sorted(&everything_query(&root, &query), EVERYTHING_MAX, aether_files::everything::EVERYTHING_IPC_SORT_NAME_ASCENDING) {
+        if use_index {
+            if let Some(found) = aether_files::readonly_index().query_in_dir(&root, &query, INDEX_MAX) {
                 let rows: Vec<Entry> = found
                     .into_iter()
                     .filter_map(|r| {
                         let p = PathBuf::from(&r.full_path);
                         let dir = p.parent()?.to_path_buf();
-                        Some(Entry::new(&dir, &r.name, r.is_dir, r.size_bytes, 0))
+                        let ft = aether_files::index::unix_to_filetime(r.modified_epoch);
+                        Some(Entry::new(&dir, &r.name, r.is_dir, r.size_bytes, ft))
                     })
                     .collect();
                 let total = rows.len();
-                if !token.load(Ordering::Acquire) {
+                if !token.load(Ordering::Acquire) && !rows.is_empty() {
                     sink.send(SearchEvent::Batch { gen, rows });
                 }
-                sink.send(SearchEvent::Done { gen, total, capped: total >= EVERYTHING_MAX as usize, cancelled: token.load(Ordering::Acquire), engine: Engine::Everything });
+                sink.send(SearchEvent::Done {
+                    gen,
+                    total,
+                    capped: total >= INDEX_MAX,
+                    cancelled: token.load(Ordering::Acquire),
+                    engine: Engine::NativeIndex,
+                });
                 return;
             }
         }
@@ -185,12 +184,10 @@ mod tests {
     }
 
     #[test]
-    fn terms_and_everything_query() {
+    fn terms_match_names_case_insensitively() {
         assert!(name_matches_terms("Holiday Photo 2024.JPG", &terms("photo 2024")));
         assert!(!name_matches_terms("Holiday.jpg", &terms("photo")));
         assert!(!name_matches_terms("x", &terms("   ")), "an empty query matches nothing");
-        assert_eq!(everything_query(Path::new(r"C:\Data"), " cat "), r#"path:"C:\Data\" cat"#);
-        assert_eq!(everything_query(Path::new(r"C:\"), "x"), r#"path:"C:\" x"#);
     }
 
     #[test]

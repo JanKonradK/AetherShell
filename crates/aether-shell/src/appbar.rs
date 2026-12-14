@@ -335,6 +335,7 @@ pub fn scale_px(dip: f32, dpi: u32) -> i32 {
 }
 
 /// Origin of a `w`×`h` popup next to the bar, aligned to `anchor_x` and clamped to the monitor.
+#[cfg(test)]
 pub fn popup_origin(mon: RECT, bar: RECT, edge: BarEdge, anchor_x: i32, w: i32, h: i32, gap: i32) -> (i32, i32) {
     let max_x = (mon.right - w - gap).max(mon.left + gap);
     let x = anchor_x.clamp(mon.left + gap, max_x);

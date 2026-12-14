@@ -220,7 +220,8 @@ pub fn toggle() {
     let auto = auto_profile();
     with_app(|a| a.overlay.dismissed = if on { None } else { auto });
     sync();
-    app::invalidate(app::windows().hub);
+    app::invalidate_bars();
+    crate::gaming_flyout::refresh();
 }
 
 /// Keeps at least part of the window reachable after monitor changes.

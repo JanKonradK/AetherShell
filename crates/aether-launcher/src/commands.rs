@@ -54,6 +54,7 @@ pub const COMMANDS: &[BuiltinCommand] = &[
     cmd!("obs", ["capture"], "Open the OBS hub", hub(HubTab::Obs)),
     cmd!("gaming", ["games", "rtss", "fps"], "Open the Gaming hub", hub(HubTab::Gaming)),
     cmd!("settings", ["preferences", "customize", "bar", "aether settings", "open aethershell settings"], "Open AetherShell Settings", LauncherAction::OpenSettings),
+    cmd!("manage widgets", ["widgets", "launcher widgets", "configure widgets"], "Configure Spotlight launcher widgets", LauncherAction::ManageWidgets),
     cmd!("schedule", ["dayforce", "calendar"], "Open the Schedule hub", hub(HubTab::Schedule)),
     cmd!("network", ["vpn", "devices", "localsend"], "Open the Network hub", hub(HubTab::Network)),
     cmd!("files", ["recent", "downloads"], "Open the Files hub", hub(HubTab::Files)),
@@ -72,7 +73,7 @@ pub const COMMANDS: &[BuiltinCommand] = &[
     cmd!("toggle record", [], "Start or stop OBS recording", LauncherAction::ObsToggleRecord),
     cmd!("input overlay", ["key overlay"], "Toggle the OBS input overlay", LauncherAction::ObsToggleOverlay),
     cmd!("launch obs", [], "Launch OBS Studio", LauncherAction::ObsLaunch(None)),
-    cmd!("start everything", [], "Start Everything Search", LauncherAction::StartEverything),
+    cmd!("reindex files", ["rebuild file index", "refresh file index"], "Rebuild the native file index", LauncherAction::StartEverything),
     cmd!("open localsend", [], "Launch LocalSend", LauncherAction::LaunchLocalSend),
     cmd!("refresh ai", [], "Refresh AI usage", LauncherAction::RefreshAiUsage),
     cmd!("refresh calendar", [], "Refresh calendar feeds", LauncherAction::RefreshCalendars),
@@ -86,7 +87,7 @@ fn category(action: &LauncherAction) -> LauncherCategory {
     match action {
         LauncherAction::OpenHub(_) => LauncherCategory::Hub,
         LauncherAction::OpenTerminal { .. } => LauncherCategory::Terminal,
-        LauncherAction::OpenSettings => LauncherCategory::Settings,
+        LauncherAction::OpenSettings | LauncherAction::ManageWidgets => LauncherCategory::Settings,
         LauncherAction::LensCapture | LauncherAction::LensColorPick => LauncherCategory::Lens,
         LauncherAction::ObsSaveReplay
         | LauncherAction::ObsToggleReplay
@@ -334,7 +335,7 @@ mod tests {
             ("input overlay", A::ObsToggleOverlay, C::Obs),
             ("key overlay", A::ObsToggleOverlay, C::Obs),
             ("launch obs", A::ObsLaunch(None), C::Obs),
-            ("start everything", A::StartEverything, C::Command),
+            ("reindex files", A::StartEverything, C::Command),
             ("open localsend", A::LaunchLocalSend, C::Command),
             ("refresh ai", A::RefreshAiUsage, C::Command),
             ("refresh calendar", A::RefreshCalendars, C::Command),

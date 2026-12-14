@@ -50,6 +50,10 @@ pub const IND_ACTIVE: f32 = 16.0;
 pub const CAP_STEP: usize = 4;
 /// Pulling a pinned tile this far inwards (× icon) removes it on release.
 pub const UNPIN_PULL: f32 = 0.75;
+/// Extra cross-axis height for optional inline app labels (`dock.show_labels && !pure_macos`).
+pub const LABEL_STRIP_H: f32 = 14.0;
+/// Extra main-axis width per slot when inline app labels are shown on a horizontal Dock.
+pub const LABEL_SLOT_EXTRA: f32 = 18.0;
 /// Gap drop zones reach this far into the neighbouring tiles (DIP).
 pub const GAP_REACH: f32 = 10.0;
 
@@ -69,9 +73,15 @@ pub fn snap_icon(size: f32) -> f32 {
     best
 }
 
+/// Body thickness: 68 DIP at a 48 DIP icon (82 DIP when inline labels are shown).
+pub fn thickness_with_labels(icon: f32, show_labels: bool) -> f32 {
+    OUTER_PAD + icon + INNER_PAD + if show_labels { LABEL_STRIP_H } else { 0.0 }
+}
+
 /// Body thickness: 68 DIP at a 48 DIP icon.
+#[cfg(test)]
 pub fn thickness(icon: f32) -> f32 {
-    OUTER_PAD + icon + INNER_PAD
+    thickness_with_labels(icon, false)
 }
 
 pub fn is_vertical(pos: DockPosition) -> bool {
@@ -87,9 +97,9 @@ pub fn headroom(pos: DockPosition) -> f32 {
     }
 }
 
-/// Body main-axis length for `tiles` slots and `seps` separators.
-pub fn body_len(icon: f32, tiles: usize, seps: usize) -> f32 {
-    2.0 * END_PAD + tiles as f32 * (icon + SLOT_PAD) + seps as f32 * SEP_ZONE
+/// Body main-axis length for `tiles` slots of width `slot_w` and `seps` separators.
+pub fn body_len_with_slot(slot_w: f32, tiles: usize, seps: usize) -> f32 {
+    2.0 * END_PAD + tiles as f32 * slot_w + seps as f32 * SEP_ZONE
 }
 
 /// Separators between non-empty neighbouring sections.
@@ -110,6 +120,10 @@ pub struct DockGeom {
     pub dpi: u32,
     pub icon: f32,
     pub thick: f32,
+    /// Inline app labels enabled on this horizontal Dock.
+    pub show_labels: bool,
+    /// Extra main-axis slot padding when `show_labels` is on.
+    pub slot_extra: f32,
     /// Canvas size in DIPs / physical px and its screen origin.
     pub canvas: (f32, f32),
     pub phys: (i32, i32),
@@ -134,7 +148,7 @@ impl DockGeom {
     }
 
     pub fn slot(&self) -> f32 {
-        self.icon + SLOT_PAD
+        self.icon + SLOT_PAD + self.slot_extra
     }
 
     /// Rect at cross offset `c` (from the screen-edge side) and main offset `m`.
@@ -154,7 +168,14 @@ impl DockGeom {
 
     /// Icon rect at main start `m`, lifted `lift` DIP inwards.
     pub fn icon_rect(&self, m: f32, lift: f32) -> Rect {
-        self.place(MARGIN + OUTER_PAD + lift, m + SLOT_PAD * 0.5, self.icon, self.icon)
+        let label_off = if self.show_labels { LABEL_STRIP_H } else { 0.0 };
+        let main_off = (self.slot() - self.icon) * 0.5;
+        self.place(MARGIN + OUTER_PAD + label_off + lift, m + main_off, self.icon, self.icon)
+    }
+
+    /// Compact inline label strip under the icon (above the running indicator) when `show_labels` is on.
+    pub fn inline_label_rect(&self, m: f32) -> Rect {
+        self.place(MARGIN + OUTER_PAD - 2.0, m + 2.0, LABEL_STRIP_H, (self.slot() - 4.0).max(8.0))
     }
 
     /// Running indicator centred on main `center`, `w` long.
@@ -283,27 +304,48 @@ pub struct Screen {
     pub seam: bool,
 }
 
-/// Lays out `tiles` (in order) on `screen`. Shrinks icons down to 40 DIP, then overflows running
-/// and then pinned apps into a More tile placed after the running section.
+/// Lays out `tiles` (in order) on `screen`. Shrinks icons down to 40 DIP, then overflows inactive
+/// pinned apps before running apps into a More tile placed after the running section.
+#[cfg(test)]
 pub fn compute(tiles: &[Tile], screen: Screen, pos: DockPosition, icon_size: f32, prev_cap: usize) -> DockGeom {
+    compute_with_labels(tiles, screen, pos, icon_size, prev_cap, false)
+}
+
+/// Like [`compute`], with optional compact inline labels beneath horizontal Bottom Dock icons.
+pub fn compute_with_labels(
+    tiles: &[Tile],
+    screen: Screen,
+    pos: DockPosition,
+    icon_size: f32,
+    prev_cap: usize,
+    show_labels: bool,
+) -> DockGeom {
     let scale = screen.dpi.max(96) as f32 / 96.0;
     let work = screen.work;
     let vertical = is_vertical(pos);
+    let inline_labels = show_labels && !vertical;
+    let slot_extra = if inline_labels { LABEL_SLOT_EXTRA } else { 0.0 };
     let extent_px = if vertical { work.bottom - work.top } else { work.right - work.left };
     let extent = (extent_px as f32 / scale).max(200.0);
     let max_body = extent - 2.0 * MARGIN;
 
     let mut icon = snap_icon(icon_size);
-    let fits = |icon: f32, t: &[Tile]| body_len(icon, t.len(), separator_count(t)) <= max_body;
+    let fits = |icon: f32, t: &[Tile]| body_len_with_slot(icon + SLOT_PAD + slot_extra, t.len(), separator_count(t)) <= max_body;
     while !fits(icon, tiles) && icon > ICON_SIZES[0] {
         icon = ICON_SIZES.iter().rev().copied().find(|s| *s < icon).unwrap_or(ICON_SIZES[0]);
     }
     let mut shown: Vec<Tile> = tiles.to_vec();
     let mut hidden: Vec<usize> = Vec::new();
     if !fits(icon, &shown) {
-        let more = Tile { key: TileKey::More, section: Section::Running, group: None };
+        let more = Tile { key: TileKey::More, section: Section::Running, group: None, running: false };
         loop {
-            let victim = shown.iter().rposition(|t| t.section == Section::Running && t.key.is_app()).or_else(|| shown.iter().rposition(|t| t.key.is_app()));
+            // Keep open/running apps visible longer: evict inactive pinned shortcuts first, then
+            // oldest/trailing unpinned running apps, then any remaining app tile.
+            let victim = shown
+                .iter()
+                .rposition(|t| t.section == Section::Pinned && t.key.is_app() && !t.running)
+                .or_else(|| shown.iter().rposition(|t| t.section == Section::Running && t.key.is_app()))
+                .or_else(|| shown.iter().rposition(|t| t.key.is_app()));
             let Some(i) = victim else { break };
             if let Some(g) = shown[i].group {
                 hidden.insert(0, g);
@@ -324,15 +366,15 @@ pub fn compute(tiles: &[Tile], screen: Screen, pos: DockPosition, icon_size: f32
         hidden.sort_unstable();
     }
 
-    let thick = thickness(icon);
-    let slot = icon + SLOT_PAD;
+    let thick = thickness_with_labels(icon, inline_labels);
+    let slot = icon + SLOT_PAD + slot_extra;
     let seps_n = separator_count(&shown);
     let cap = capacity(shown.len(), prev_cap);
-    let cap_len = body_len(icon, cap, 2) + 2.0 * slot;
+    let cap_len = body_len_with_slot(slot, cap, 2) + 2.0 * slot;
     let main_len = cap_len.min(extent);
     let cross_len = MARGIN + thick + headroom(pos);
     let canvas = if vertical { (cross_len, main_len) } else { (main_len, cross_len) };
-    let blen = body_len(icon, shown.len(), seps_n);
+    let blen = body_len_with_slot(slot, shown.len(), seps_n);
     let body_m = ((main_len - blen) * 0.5).max(0.0);
 
     let mut geom = DockGeom {
@@ -340,6 +382,8 @@ pub fn compute(tiles: &[Tile], screen: Screen, pos: DockPosition, icon_size: f32
         dpi: screen.dpi.max(96),
         icon,
         thick,
+        show_labels: inline_labels,
+        slot_extra,
         canvas,
         phys: ((canvas.0 * scale).round().max(1.0) as i32, (canvas.1 * scale).round().max(1.0) as i32),
         origin: (0, 0),
@@ -370,8 +414,14 @@ pub fn compute(tiles: &[Tile], screen: Screen, pos: DockPosition, icon_size: f32
 }
 
 /// Reserved AppBar strip (physical px) for a locked Dock: margin + body + margin.
+pub fn reserve_thickness_with_labels(icon: f32, dpi: u32, show_labels: bool) -> i32 {
+    ((thickness_with_labels(snap_icon(icon), show_labels) + 2.0 * MARGIN) * dpi.max(96) as f32 / 96.0).round() as i32
+}
+
+/// Reserved AppBar strip (physical px) for a locked Dock: margin + body + margin.
+#[cfg(test)]
 pub fn reserve_thickness(icon: f32, dpi: u32) -> i32 {
-    ((thickness(snap_icon(icon)) + 2.0 * MARGIN) * dpi.max(96) as f32 / 96.0).round() as i32
+    reserve_thickness_with_labels(icon, dpi, false)
 }
 
 #[cfg(test)]
@@ -382,15 +432,15 @@ mod tests {
     const ALL: [DockPosition; 3] = [DockPosition::Bottom, DockPosition::Left, DockPosition::Right];
 
     fn tiles(pinned: usize, running: usize, utility: usize) -> Vec<Tile> {
-        let mut v = vec![Tile { key: TileKey::Apps, section: Section::Pinned, group: None }];
+        let mut v = vec![Tile { key: TileKey::Apps, section: Section::Pinned, group: None, running: false }];
         for i in 0..pinned {
-            v.push(Tile { key: TileKey::App(100 + i as u64), section: Section::Pinned, group: Some(i) });
+            v.push(Tile { key: TileKey::App(100 + i as u64), section: Section::Pinned, group: Some(i), running: false });
         }
         for i in 0..running {
-            v.push(Tile { key: TileKey::App(500 + i as u64), section: Section::Running, group: Some(pinned + i) });
+            v.push(Tile { key: TileKey::App(500 + i as u64), section: Section::Running, group: Some(pinned + i), running: true });
         }
         for k in [TileKey::Stack(crate::dock::state::StackKind::Downloads), TileKey::Trash].into_iter().take(utility) {
-            v.push(Tile { key: k, section: Section::Utility, group: None });
+            v.push(Tile { key: k, section: Section::Utility, group: None, running: false });
         }
         v
     }
@@ -528,7 +578,7 @@ mod tests {
             assert!(!g.hidden.is_empty());
             let shown_apps = g.tiles.iter().filter(|(t, _)| t.key.is_app()).count();
             assert_eq!(shown_apps + g.hidden.len(), 60);
-            assert_eq!(*g.hidden.last().unwrap(), 59, "running tiles overflow first");
+            assert!(g.hidden.contains(&0), "inactive pinned shortcuts overflow before running apps");
             let extent = if is_vertical(pos) { 720.0 } else { 1280.0 };
             assert!(if is_vertical(pos) { g.body.h } else { g.body.w } <= extent - 2.0 * MARGIN);
             assert!(g.phys.0 <= 1280 && g.phys.1 <= 720);

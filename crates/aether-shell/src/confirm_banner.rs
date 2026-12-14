@@ -24,7 +24,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetWindowPos, ShowWindow, CS_DROPSHADOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW, SetWindowPos, ShowWindow, CS_DROPSHADOW,
     EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     WINEVENT_OUTOFCONTEXT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -304,6 +304,22 @@ pub fn hide() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+/// Destroys the banner window and drops its Direct2D surface before OLE / COM teardown.
+pub fn teardown() {
+    let taken = with_banner(|b| std::mem::take(b));
+    let Some(b) = taken else { return };
+    // SAFETY: own window and WinEvent hook created on this thread.
+    unsafe {
+        if let Some(h) = b.fg_hook {
+            let _ = UnhookWinEvent(h);
+        }
+        if !b.hwnd.is_invalid() {
+            let _ = DestroyWindow(b.hwnd);
+        }
+    }
+    drop(b);
 }
 
 /// Whether the banner is on screen.

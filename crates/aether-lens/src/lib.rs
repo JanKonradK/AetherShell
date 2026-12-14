@@ -24,6 +24,7 @@ struct ComApartment(bool);
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
+        aether_ui::overlay::clear_thread_gfx();
         if self.0 {
             // SAFETY: balances the successful CoInitializeEx on this thread.
             unsafe { CoUninitialize() };

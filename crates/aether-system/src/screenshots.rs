@@ -173,6 +173,19 @@ impl ScreenshotStore {
         Some(t)
     }
 
+    /// Aspect-preserved thumbnail scaled to fit within `(max_w, max_h)` WITHOUT baked transparent
+    /// letterboxing (for `Cmd::BitmapCover` cards — zero dark pillars and zero portrait squashing).
+    pub fn thumbnail_natural(&mut self, path: &Path, mtime: u64, max_w: u32, max_h: u32) -> Option<Thumb> {
+        let (mw, mh) = (max_w.max(16), max_h.max(16));
+        let key = (format!("nat:{}", path.to_string_lossy()), mtime, (mw, mh));
+        if let Some(t) = self.cache.get(&key) {
+            return Some(t);
+        }
+        let t = make_thumb_natural(path, mw, mh)?;
+        self.cache.insert(key, t.clone());
+        Some(t)
+    }
+
     fn item_for(&mut self, p: &Path, mtime: u64, size: u64) -> ScreenshotItem {
         let (tw, th) = self.size.px(self.dpi_scale);
         let thumb = self
@@ -271,6 +284,49 @@ fn make_thumb_sized(p: &Path, w: u32, h: u32) -> Option<Thumb> {
     }
     let img = image::open(p).ok()?;
     Some(fit_bgra(&img, w, h))
+}
+
+/// Shell thumbnail first, `image` decode fallback (images only), keeping natural aspect ratio
+/// without baked transparent letterboxing so `BitmapCover` fills cards cleanly.
+fn make_thumb_natural(p: &Path, max_w: u32, max_h: u32) -> Option<Thumb> {
+    if let Some(t) = shell_thumb_natural(p, max_w, max_h) {
+        return Some(t);
+    }
+    if !is_image(p) {
+        return None;
+    }
+    let img = image::open(p).ok()?;
+    Some(natural_bgra(&img, max_w, max_h))
+}
+
+/// `IShellItemImageFactory::GetImage` keeping the bitmap's natural aspect dimensions.
+fn shell_thumb_natural(p: &Path, max_w: u32, max_h: u32) -> Option<Thumb> {
+    let _com = ComScope::enter();
+    let wide = HSTRING::from(p.as_os_str());
+    // SAFETY: COM calls with valid arguments; HBITMAP is deleted after pixel readback.
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None::<&IBindCtx>).ok()?;
+        let edge = max_w.max(max_h) as i32;
+        let flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY;
+        let hbmp = factory.GetImage(SIZE { cx: edge, cy: edge }, flags).ok()?;
+        let out = hbitmap_bgra(hbmp);
+        let _ = DeleteObject(hbmp.into());
+        let (bw, bh, px) = out?;
+        Some((bw, bh, px.into()))
+    }
+}
+
+/// Aspect-preserving premultiplied BGRA thumbnail without transparent padding.
+pub(crate) fn natural_bgra(img: &DynamicImage, max_w: u32, max_h: u32) -> Thumb {
+    let small = img.thumbnail(max_w, max_h).to_rgba8();
+    let (w, h) = small.dimensions();
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for px in small.pixels() {
+        let [r, g, b, a] = px.0;
+        let pm = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+        out.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
+    }
+    (w, h, out.into())
 }
 
 /// Balanced COM initialisation for shell calls on threads that may not have COM yet.
@@ -456,6 +512,53 @@ pub fn open_file(path: &str) -> Result<(), String> {
     let hpath = HSTRING::from(path);
     // SAFETY: valid null-terminated wide strings.
     let r = unsafe { ShellExecuteW(None, w!("open"), &hpath, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW failed (code {})", r.0 as isize))
+    }
+}
+
+/// Launches a game by direct `.exe` path (passing `working_dir` and optional `args`) OR by
+/// storefront / shell URI (`steam://`, `com.epicgames.launcher://`, `shell:AppsFolder\...`).
+pub fn launch_game(target: &str, working_dir: Option<&str>, args: Option<&str>) -> Result<(), String> {
+    use windows::core::{HSTRING, PCWSTR, w};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("empty game launch target".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_uri = trimmed.contains("://") || lower.starts_with("shell:") || lower.starts_with("ms-");
+    if !is_uri && !Path::new(trimmed).exists() {
+        return Err(format!("game executable not found: {trimmed}"));
+    }
+    let fallback_cwd = if !is_uri {
+        Path::new(trimmed).parent().map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let cwd_owned = working_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(fallback_cwd);
+    let h_target = HSTRING::from(trimmed);
+    let h_args = args.map(str::trim).filter(|s| !s.is_empty()).map(HSTRING::from);
+    let h_cwd = cwd_owned.as_deref().map(HSTRING::from);
+    // SAFETY: valid null-terminated wide strings for ShellExecuteW.
+    let r = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &h_target,
+            h_args.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
+            h_cwd.as_ref().map_or(PCWSTR::null(), |s| PCWSTR(s.as_ptr())),
+            SW_SHOWNORMAL,
+        )
+    };
     if r.0 as isize > 32 {
         Ok(())
     } else {

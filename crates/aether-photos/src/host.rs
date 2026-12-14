@@ -343,9 +343,9 @@ pub fn run(first: Request) -> i32 {
     APP.with(|a| *a.borrow_mut() = Some(App { gfx, tokens, thumbs, wins: HashMap::new() }));
     open_window(&first);
     let mut msg = MSG::default();
-    // SAFETY: standard message loop on this thread.
+    // SAFETY: standard message loop on this thread (`> 0` exits on both WM_QUIT and error -1).
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

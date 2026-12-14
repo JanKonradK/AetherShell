@@ -42,7 +42,6 @@ use crate::appbar::{self, Monitor};
 use crate::bar_ui::{self, BarData, HitAction};
 use crate::d2d::{Gfx, Retained, Surface};
 use crate::hotkeys::{self, Binding};
-use crate::hub_window::{self, Hub};
 use crate::launcher_window::{self, Launcher};
 use crate::overlay_window::{self, Overlay};
 use crate::scene::{Font, Rect};
@@ -328,7 +327,6 @@ pub struct App {
     pub gfx: Gfx,
     pub tray: Tray,
     pub tray_menu: aether_ui::overlay::menu::ContextMenuHost,
-    pub hub_menu: aether_ui::overlay::menu::ContextMenuHost,
     pub hub_tooltip: aether_ui::overlay::tooltip::TooltipHost,
     pub bindings: Vec<Binding>,
     pub win_key: crate::win_key::WinKeyGuard,
@@ -339,7 +337,6 @@ pub struct App {
     /// Captures held back while the user was busy, shown as one summary card afterwards.
     pub quiet_captures: Vec<CaptureCard>,
     pub bar: Bar,
-    pub hub: Hub,
     pub launcher: Launcher,
     pub overlay: Overlay,
     pub notes: sys::NotesStore,
@@ -348,7 +345,6 @@ pub struct App {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Windows {
     pub bar: HWND,
-    pub hub: HWND,
     pub launcher: HWND,
     pub overlay: HWND,
 }
@@ -362,7 +358,6 @@ thread_local! {
     static WINDOWS: Cell<Windows> = const {
         Cell::new(Windows {
             bar: HWND(std::ptr::null_mut()),
-            hub: HWND(std::ptr::null_mut()),
             launcher: HWND(std::ptr::null_mut()),
             overlay: HWND(std::ptr::null_mut()),
         })
@@ -380,10 +375,36 @@ pub fn install(app: App, windows: Windows) {
     APP.with(|a| *a.borrow_mut() = Some(app));
 }
 
-/// Drops all UI state (COM objects must go before `CoUninitialize`).
+/// Drops all UI state (windows, popovers, Direct2D surfaces and COM objects must go before `OleUninitialize`).
 pub fn uninstall() {
+    crate::ai_flyout::teardown();
+    crate::background_apps::teardown();
+    crate::confirm_banner::teardown();
+    crate::gaming_flyout::teardown();
+    crate::island::teardown();
+    crate::keyboard_flyout::teardown();
+    crate::osd::teardown();
+    crate::quick_captures::teardown();
+    crate::sound_flyout::teardown();
+    crate::today::teardown();
+    crate::control_center::teardown();
+    crate::dock::teardown();
+    crate::settings_window::teardown();
+    let wins = WINDOWS.get();
+    for h in [wins.launcher, wins.overlay] {
+        if !h.is_invalid() {
+            // SAFETY: own shell windows on the UI thread.
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+    stop_wm();
+    crate::frame::uninstall();
     let app = APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.take()));
     drop(app);
+    // Final release of the UI thread's shared Direct2D / DirectWrite factories before OleUninitialize.
+    aether_ui::overlay::clear_thread_gfx();
 }
 
 pub fn windows() -> Windows {
@@ -444,7 +465,7 @@ pub fn sync_config_mirrors() {
 }
 
 pub fn animations() -> bool {
-    shared().config.lock().animations_enabled
+    shared().config.lock().animations_enabled && aether_ui::motion::enabled()
 }
 
 pub fn invalidate(hwnd: HWND) {
@@ -537,23 +558,6 @@ pub fn fg_class(fg: HWND, self_hwnd: HWND) -> crate::autohide::Fg {
     }
 }
 
-/// Returns the root top-level HWND currently under the cursor (0 when none), used after OLE drops.
-pub fn drop_target_root_at_cursor() -> isize {
-    // SAFETY: stateless cursor & window lookup.
-    unsafe {
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
-            return 0;
-        }
-        let h = WindowFromPoint(pt);
-        if h.is_invalid() {
-            return 0;
-        }
-        let root = GetAncestor(h, GA_ROOT);
-        if root.is_invalid() { h.0 as isize } else { root.0 as isize }
-    }
-}
-
 /// Moves a window without resizing, activating or restacking it. Call with nothing borrowed.
 pub fn move_window(hwnd: HWND, x: i32, y: i32) {
     // SAFETY: own window.
@@ -599,6 +603,21 @@ pub fn create_window(class: PCWSTR, title: PCWSTR, ex: WINDOW_EX_STYLE, proc: WN
 }
 
 /// Client coordinates in `lp` converted to DIPs.
+/// Requests `WM_MOUSELEAVE` for `hwnd` when the pointer leaves its client area.
+pub fn track_leave(hwnd: HWND) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: valid struct pointing at our own window.
+    unsafe {
+        let _ = TrackMouseEvent(&mut tme);
+    }
+}
+
 pub fn mouse_dip(lp: LPARAM, scale: f32) -> (f32, f32) {
     let (x, y) = lparam_point(lp);
     (x as f32 / scale, y as f32 / scale)
@@ -902,7 +921,7 @@ fn quick_tick() {
     let busy = crate::control_center::is_open() || crate::today::is_open();
     let now = chrono::Utc::now().timestamp();
     let changed = with_app(|a| {
-        let idle = !busy && !a.hub.visible && !a.launcher.visible && a.bar.slots.iter().all(|s| s.hover.is_none());
+        let idle = !busy && !a.launcher.visible && a.bar.slots.iter().all(|s| s.hover.is_none());
         let changed = idle && a.bar.shared.quick.reevaluate(now);
         a.bar.shared.quick.flush_if_due();
         changed
@@ -942,6 +961,12 @@ pub fn record_quick(kind: QuickActionKind) {
     let pref = config().bar_layout.quick_action.clone();
     let now = chrono::Utc::now().timestamp();
     with_app(|a| a.bar.shared.quick.record_for(&pref, kind, crate::quick_action::OPEN_WEIGHT, now));
+}
+
+/// Live in-memory Quick Action resolved for the current bar preference (never re-reads disk).
+pub fn current_quick_action() -> Option<QuickActionKind> {
+    let pref = config().bar_layout.quick_action.clone();
+    with_app(|a| a.bar.shared.quick.current(&pref)).flatten()
 }
 
 /// Settings ▸ "Clear usage history": forgets the bar engine's scores and deletes `usage.json`.
@@ -1068,8 +1093,14 @@ impl App {
         let pomo = s.pomodoro_snapshot();
         let overlay_on = cfg.obs.overlay_enabled || obs.input_overlay_visible;
         let live = bar_ui::BarLive::current();
-        let (hub, launcher) = (self.hub.visible.then_some(self.hub.tab), self.launcher.visible);
+        let launcher = self.launcher.visible;
         let (cc_open, today_open) = (crate::control_center::is_open(), crate::today::is_open());
+        let sound_open = crate::sound_flyout::is_open();
+        let kb_open = crate::keyboard_flyout::is_open();
+        let tray_open = crate::background_apps::is_open();
+        let qc_open = crate::quick_captures::is_open();
+        let gaming_open = crate::gaming_flyout::is_open();
+        let ai_open = crate::ai_flyout::is_open();
         let win_key_active = self.win_key.is_active();
 
         let App { gfx, bar, .. } = self;
@@ -1113,9 +1144,14 @@ impl App {
         let active = |a: HitAction| -> f32 {
             let on = is_anchor
                 && match a {
-                    bar_ui::STATUS_ACTION => cc_open || hub == Some(HubTab::Network),
-                    bar_ui::CLOCK_ACTION => today_open || hub == Some(HubTab::Productivity),
-                    HitAction::Hub(t) => hub == Some(t),
+                    bar_ui::STATUS_ACTION => cc_open,
+                    bar_ui::CLOCK_ACTION | HitAction::Hub(HubTab::Schedule) => today_open,
+                    HitAction::Sound | HitAction::Hub(HubTab::Audio) => sound_open,
+                    HitAction::KeyboardLayout => kb_open,
+                    HitAction::TrayPeek => tray_open,
+                    HitAction::Hub(HubTab::Captures) | HitAction::QuickAction(QuickActionKind::Captures) => qc_open,
+                    HitAction::Hub(HubTab::Gaming | HubTab::Obs) => gaming_open,
+                    HitAction::Hub(HubTab::AiUsage) => ai_open,
                     HitAction::Launcher => launcher,
                     _ => false,
                 };
@@ -1412,6 +1448,73 @@ pub fn bar_action(action: HitAction) {
     bar_action_at(action, &anchor_for(action));
 }
 
+/// Routes a [`HubTab`] request (bar pill, hotkey, launcher action, tray menu, island) to its
+/// dedicated focused flyout or standalone app — the monolithic Hub window has been retired.
+pub fn open_hub_tab(tab: HubTab) {
+    match tab {
+        HubTab::Audio => crate::sound_flyout::toggle(),
+        HubTab::Network => crate::control_center::toggle(false),
+        HubTab::Captures => open_captures(),
+        HubTab::Gaming | HubTab::Obs => crate::gaming_flyout::toggle(),
+        HubTab::AiUsage => crate::ai_flyout::toggle(),
+        HubTab::Schedule | HubTab::Productivity => crate::today::toggle(),
+        HubTab::Files => open_files_app(),
+        HubTab::Metrics => open_target("taskmgr.exe".into()),
+    }
+}
+
+/// Like [`open_hub_tab`], anchoring bar popovers directly beneath `anchor`.
+pub fn open_hub_tab_at(tab: HubTab, anchor: &BarAnchor) {
+    match tab {
+        HubTab::Audio => crate::sound_flyout::toggle_at(anchor),
+        HubTab::Network => crate::control_center::toggle_at(anchor, aether_types::CcPage::Main),
+        HubTab::Captures => open_captures_at(anchor),
+        HubTab::Gaming | HubTab::Obs => crate::gaming_flyout::toggle_at(anchor),
+        HubTab::AiUsage => crate::ai_flyout::toggle_at(anchor),
+        HubTab::Schedule | HubTab::Productivity => crate::today::toggle_at(anchor, false),
+        HubTab::Files => open_files_app(),
+        HubTab::Metrics => open_target("taskmgr.exe".into()),
+    }
+}
+
+/// Opens the standalone Aether Files role window (or the user's home folder in preferred manager).
+pub fn open_files_app() {
+    if config().apps.files_internal {
+        if let Err(e) = launch_role(aether_types::AppRole::Files, &[]) {
+            set_bar_toast(e, false);
+        }
+    } else {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
+        open_folder_or_files(&home);
+    }
+}
+
+/// Hides every floating bar popover at once (reload config, display change, game focus).
+pub fn hide_all_popovers() {
+    crate::control_center::hide();
+    crate::sound_flyout::hide();
+    crate::keyboard_flyout::hide();
+    crate::today::hide();
+    crate::quick_captures::hide();
+    crate::background_apps::hide();
+    crate::gaming_flyout::hide();
+    crate::ai_flyout::hide();
+}
+
+/// Launches a discovered game directly via its executable (skipping storefront launchers when
+/// enabled for that game) with proper working directory, or via its storefront URI/command.
+pub fn launch_discovered_game(game: &aether_types::DiscoveredGame) {
+    let name = game.name.clone();
+    let (target, cwd, args) =
+        aether_games::resolve_launch_target(game, &config().gaming.direct_launch_overrides);
+    shared().record_app_use(name.clone(), 2);
+    shared().run_shell(move || {
+        sys::launch_game(&target, cwd.as_deref(), args.as_deref())
+            .map(|()| format!("Launched {name}"))
+            .map_err(|e| format!("Couldn't launch {name}: {e}"))
+    });
+}
+
 /// Click on `action`, anchoring popovers at `anchor` (the clicked pill).
 pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
     match action {
@@ -1419,7 +1522,9 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
         HitAction::QuickAction(kind) => quick_open(kind, anchor),
         bar_ui::STATUS_ACTION => crate::control_center::toggle_at(anchor, aether_types::CcPage::Main),
         bar_ui::CLOCK_ACTION => crate::today::toggle_at(anchor, false),
-        HitAction::Hub(tab) => hub_window::toggle(tab),
+        HitAction::Sound => crate::sound_flyout::toggle_at(anchor),
+        HitAction::KeyboardLayout => crate::keyboard_flyout::toggle_at(anchor),
+        HitAction::Hub(tab) => open_hub_tab_at(tab, anchor),
         // The Aether mark opens the App Menu.
         HitAction::Launcher => launcher_window::toggle_mode(aether_types::LauncherMode::Apps),
         HitAction::Lens => launch_lens("--lens"),
@@ -1428,7 +1533,6 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
             if crate::island::toggle_popover() {
                 return;
             }
-            // Activities without actions open their hub tab.
             let tab = with_app(|a| match a.bar.shared.island.state.activity.kind {
                 crate::island::IslandKind::Recording { .. } | crate::island::IslandKind::Alert { .. } => HubTab::Obs,
                 crate::island::IslandKind::GameArmed { .. } => HubTab::Gaming,
@@ -1437,7 +1541,7 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
                 _ => HubTab::Metrics,
             })
             .unwrap_or(HubTab::Metrics);
-            hub_window::toggle(tab);
+            open_hub_tab_at(tab, anchor);
         }
         HitAction::ObsRecord => obs_toggle_record(true),
         HitAction::ObsSaveReplay => obs_save_replay(true),
@@ -1452,7 +1556,6 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
             arm_clock();
             repaint_all();
         }
-        HitAction::MuteMaster => toggle_mute(),
         HitAction::Settings => crate::settings_window::open(),
         HitAction::Notifications => {
             if config().desktop.win_n_button {
@@ -1460,7 +1563,7 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
                     set_bar_toast(e, false);
                 }
             } else {
-                crate::settings_window::open_section("launcher");
+                crate::settings_window::open_section("desktop");
             }
         }
         HitAction::Dock => shared().post(crate::worker::WM_APP_DOCK),
@@ -1469,24 +1572,24 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
 
 /// Opens the Quick Action `kind` and records the use.
 fn quick_open(kind: QuickActionKind, anchor: &BarAnchor) {
-    use aether_types::CcPage;
     match kind {
         QuickActionKind::Captures => return open_captures_at(anchor),
         // `launch_lens` records Lens runs.
         QuickActionKind::Lens => return launch_lens("--lens"),
         QuickActionKind::Clipboard => launcher_window::show(launcher_window::CLIP_PREFIX),
-        QuickActionKind::Files => hub_window::toggle(HubTab::Files),
-        QuickActionKind::Media => crate::control_center::toggle_at(anchor, CcPage::Main),
+        QuickActionKind::Files => open_files_app(),
+        QuickActionKind::Media => crate::sound_flyout::toggle_at(anchor),
         QuickActionKind::Notes => crate::today::toggle_at(anchor, true),
     }
     record_quick(kind);
 }
 
-/// Right click: mute on the volume pill, OBS and Shots menus, the Quick Action preference menu,
+/// Right click: mute on the volume pill, cycle keyboard layout, OBS and Shots menus, the Quick Action preference menu,
 /// else the tray menu.
 pub fn bar_secondary(action: Option<HitAction>) {
     match action {
-        Some(HitAction::MuteMaster | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
+        Some(HitAction::Sound | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
+        Some(HitAction::KeyboardLayout) => cycle_keyboard_layout(),
         Some(HitAction::Hub(HubTab::Obs | HubTab::Gaming)) => {
             let obs = shared().obs.lock().clone();
             let overlay_on = config().obs.overlay_enabled || obs.input_overlay_visible;
@@ -1497,16 +1600,17 @@ pub fn bar_secondary(action: Option<HitAction>) {
         // Clock: Windows Notification Center.
         Some(bar_ui::CLOCK_ACTION) => open_target("ms-actioncenter:".into()),
         Some(HitAction::Lens) => launch_lens("--pick"),
-        Some(HitAction::Hub(HubTab::Files)) => hub_window::toggle(HubTab::Captures),
+        Some(HitAction::Hub(HubTab::Files)) => open_captures(),
         _ => tray::show_menu(windows().bar),
     }
 }
 
-/// Middle click: mute on volume pill, toggle Win key on Start jewel, save the replay on OBS,
+/// Middle click: mute on volume pill, cycle keyboard layout, toggle Win key on Start jewel, save the replay on OBS,
 /// reveal the latest capture on Shots, Lens on the Captures Quick Action.
 pub fn bar_middle(action: Option<HitAction>) {
     match action {
-        Some(HitAction::MuteMaster | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
+        Some(HitAction::Sound | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
+        Some(HitAction::KeyboardLayout) => cycle_keyboard_layout(),
         Some(HitAction::Hub(HubTab::Obs)) => obs_save_replay(true),
         Some(HitAction::Hub(HubTab::Captures)) => run_bar_menu(BarMenuCmd::RevealLatest),
         Some(HitAction::QuickAction(QuickActionKind::Captures)) => launch_lens("--lens"),
@@ -1517,6 +1621,13 @@ pub fn bar_middle(action: Option<HitAction>) {
         Some(HitAction::TrayPeek) => crate::taskbar_ctl::peek_tray(!crate::taskbar_ctl::is_peeking()),
         _ => {}
     }
+}
+
+/// Cycles the foreground window's keyboard layout and updates the top bar immediately.
+pub fn cycle_keyboard_layout() {
+    let next = aether_system::cycle_keyboard_layout_for(None);
+    shared().set_keyboard_layout_hint(next.map(|l| l.short_label), None);
+    invalidate_bars();
 }
 
 /// Sends a media key to the current SMTC session (blocking: shell worker).
@@ -1717,17 +1828,23 @@ pub fn cycle_theme() {
 pub fn repaint_all() {
     let w = windows();
     invalidate_bars();
-    invalidate(w.hub);
     invalidate(w.launcher);
     invalidate(w.overlay);
+    crate::control_center::refresh();
+    crate::sound_flyout::refresh();
+    crate::today::refresh();
+    crate::quick_captures::refresh();
+    crate::background_apps::refresh();
+    crate::gaming_flyout::refresh();
+    crate::ai_flyout::refresh();
     crate::dock::refresh_config();
     crate::settings_window::refresh_config();
 }
 
 fn audio_changed() {
-    let w = windows();
     invalidate_bars();
-    invalidate(w.hub);
+    crate::control_center::refresh();
+    crate::sound_flyout::refresh();
 }
 
 /// Toggles the master mute; the bar updates at once and is corrected by the audio lane.
@@ -1838,22 +1955,6 @@ pub fn open_target(target: String) {
     shared().run_shell(move || shell_open(&target, None).map(|_| "Opened".into()));
 }
 
-pub fn cycle_layout() {
-    const HKL_NEXT: isize = 1;
-    let w = windows();
-    // While the hub has focus, also switch the window the user will return to.
-    let previous = with_app(|a| a.hub.previous).unwrap_or_default();
-    // SAFETY: posting a standard message; stale handles are rejected by IsWindow.
-    unsafe {
-        if GetForegroundWindow() == w.hub && IsWindow(Some(previous)).as_bool() {
-            let _ = PostMessageW(Some(previous), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(HKL_NEXT));
-        }
-    }
-    sys::cycle_keyboard_layout();
-    // The switch is asynchronous, so read it back shortly after.
-    crate::frame::arm_timer(w.bar, TIMER_LAYOUT, 150, None);
-}
-
 pub fn refresh_layout() {
     let layout = sys::get_keyboard_layout();
     Arc::make_mut(&mut *shared().snapshot.lock()).keyboard_layout = layout;
@@ -1895,12 +1996,15 @@ pub fn pomodoro_phase_changed() {
     repaint_all();
 }
 
-/// Shows background-job results: as a hub toast when open, else errors and loud outcomes as
-/// notifications.
+/// Shows background-job results as bar toasts (loud outcomes and errors).
 pub fn drain_results() {
     let results = std::mem::take(&mut *shared().results.lock());
     for r in results {
-        hub_window::toast(r.result, r.loud);
+        match r.result {
+            Ok(msg) if r.loud && !msg.is_empty() => set_bar_toast(msg, true),
+            Err(err) if !err.is_empty() => set_bar_toast(err, false),
+            _ => {}
+        }
     }
 }
 
@@ -1934,7 +2038,7 @@ pub fn reload_config() {
     }
     *s.config.lock() = Arc::new(config);
     sync_config_mirrors();
-    hub_window::hide();
+    hide_all_popovers();
     reposition_bar();
     register_hotkeys();
     arm_clock();
@@ -2075,8 +2179,8 @@ pub fn image_route(internal: bool, path: &std::path::Path, edit: bool) -> OpenRo
 
 // ---- v6.0-M3: Aether Video routing (`apps.files_internal`) ----------------------------------
 
-/// Video extensions AetherShell hands to Aether Video, and the set "Register Aether Video" offers
-/// Windows (System ▸ About & defaults). The same list Aether Video's playlist uses.
+/// Video extensions AetherShell hands to Aether Video (same list Aether Video's playlist uses).
+#[cfg(test)]
 pub const VIDEO_EXTENSIONS: [&str; 10] = aether_video::playlist::VIDEO_EXTENSIONS;
 
 /// Whether Aether Video opens `path` (by extension, any case).
@@ -2311,9 +2415,9 @@ pub fn dispatch_corner_action(action: aether_types::CornerAction) {
         CornerAction::None => {}
         CornerAction::Launcher => launcher_window::toggle(),
         CornerAction::Dock => crate::dock::toggle(),
-        CornerAction::Captures => hub_window::toggle(HubTab::Captures),
-        CornerAction::Obs => hub_window::toggle(HubTab::Obs),
-        CornerAction::Gaming => hub_window::toggle(HubTab::Gaming),
+        CornerAction::Captures => open_hub_tab(HubTab::Captures),
+        CornerAction::Obs => open_hub_tab(HubTab::Obs),
+        CornerAction::Gaming => open_hub_tab(HubTab::Gaming),
         CornerAction::Settings => crate::settings_window::open(),
         CornerAction::NotificationCenter => {
             if let Err(e) = crate::taskbar_ctl::trigger_notification_center() {
@@ -2477,7 +2581,7 @@ pub fn tray_command(cmd: TrayCommand) {
         TrayCommand::Lens => launch_lens("--lens"),
         TrayCommand::ColorPick => launch_lens("--pick"),
         TrayCommand::Dock => crate::dock::toggle(),
-        TrayCommand::Hub(tab) => hub_window::show(tab),
+        TrayCommand::Hub(tab) => open_hub_tab(tab),
         TrayCommand::Overlay => overlay_window::toggle(),
         TrayCommand::SaveReplay => obs_save_replay(true),
         TrayCommand::CycleTheme => cycle_theme(),
@@ -2491,16 +2595,6 @@ pub fn tray_command(cmd: TrayCommand) {
             }
         }
     }
-}
-
-/// Popup anchor: left edge of the tab's pill in screen pixels.
-pub fn pill_anchor(app: &App, tab: HubTab) -> i32 {
-    let owner = |a: &HitAction| match a {
-        HitAction::Hub(t) => *t == tab,
-        _ => false,
-    };
-    let x = app.bar.hits.iter().find(|(_, a)| owner(a)).map_or(8.0, |(r, _)| r.x);
-    app.bar.rect.left + (x * app.bar.monitor.scale()).round() as i32
 }
 
 /// Elevated foreground windows do not receive our synthesized input (UIPI).
@@ -2875,8 +2969,8 @@ pub fn on_capture(ev: worker::CaptureNotification) {
         });
         invalidate_bars();
     }
-    // (c) Hub Captures refresh.
-    hub_window::on_capture();
+    // (c) Captures flyout refresh.
+    crate::quick_captures::refresh();
     // (d) The card, or a held summary while the user is busy there.
     if !config().media.capture_popups {
         return;
@@ -2989,7 +3083,7 @@ fn latest_shot() -> Option<String> {
 fn open_captures() {
     with_app(|a| a.bar.shared.shots_unseen = 0);
     invalidate_bars();
-    hub_window::toggle(HubTab::Captures);
+    crate::quick_captures::toggle();
 }
 
 /// Opens Quick Captures under `anchor`, marks every capture as seen and records the use.

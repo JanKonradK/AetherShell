@@ -3,7 +3,8 @@
 use aether_types::AudioSnapshot;
 use std::ffi::c_void;
 use windows::core::{Interface, GUID, HRESULT};
-use windows::Win32::Foundation::{LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SLOCALIZEDDISPLAYNAME};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
@@ -13,11 +14,12 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, HKL,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KLF_SETFORPROCESS, VIRTUAL_KEY,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
 };
 
 /// Event context tagged on every volume/mute write, so the volume watcher (and the OSD) can tell
@@ -254,27 +256,200 @@ pub(crate) fn langid_label(langid: u16) -> String {
     s.to_string()
 }
 
+/// One installed Windows keyboard input layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardLayoutInfo {
+    /// Raw Win32 `HKL` handle value.
+    pub hkl: isize,
+    /// Compact 2-4 letter bar badge (e.g. `"US"`, `"PL"`, `"JP"`).
+    pub short_label: String,
+    /// Human-readable localized name (e.g. `"Polish (Poland)"`).
+    pub display_name: String,
+    /// Whether this layout is active on the target window/thread.
+    pub active: bool,
+}
+
+/// Maps a LANGID to a readable English fallback name when `GetLocaleInfoW` is unavailable.
+fn langid_fallback_name(langid: u16) -> String {
+    match langid {
+        0x0409 => "English (United States)".into(),
+        0x0809 => "English (United Kingdom)".into(),
+        0x1009 => "English (Canada)".into(),
+        0x0C0C => "French (Canada)".into(),
+        0x0415 => "Polish (Poland)".into(),
+        0x0407 => "German (Germany)".into(),
+        0x0807 => "German (Switzerland)".into(),
+        0x0C07 => "German (Austria)".into(),
+        0x040C => "French (France)".into(),
+        0x080C => "French (Belgium)".into(),
+        0x0410 => "Italian (Italy)".into(),
+        0x040A | 0x0C0A => "Spanish (Spain)".into(),
+        0x0416 => "Portuguese (Brazil)".into(),
+        0x0816 => "Portuguese (Portugal)".into(),
+        0x0419 => "Russian (Russia)".into(),
+        0x0422 => "Ukrainian (Ukraine)".into(),
+        0x0405 => "Czech (Czechia)".into(),
+        0x041B => "Slovak (Slovakia)".into(),
+        0x040E => "Hungarian (Hungary)".into(),
+        0x0413 => "Dutch (Netherlands)".into(),
+        0x041D => "Swedish (Sweden)".into(),
+        0x0414 => "Norwegian (Norway)".into(),
+        0x0406 => "Danish (Denmark)".into(),
+        0x040B => "Finnish (Finland)".into(),
+        0x0411 => "Japanese (Japan)".into(),
+        0x0412 => "Korean (Korea)".into(),
+        0x0804 => "Chinese (Simplified)".into(),
+        0x0404 => "Chinese (Traditional)".into(),
+        0x041F => "Turkish (Turkey)".into(),
+        0x0408 => "Greek (Greece)".into(),
+        _ => langid_label(langid),
+    }
+}
+
+/// Localized display name for a Win32 `LANGID`.
+pub(crate) fn langid_display_name(langid: u16) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: stack buffer of 128 UTF-16 code units; `GetLocaleInfoW` returns count including NUL.
+    let n = unsafe { GetLocaleInfoW(u32::from(langid), LOCALE_SLOCALIZEDDISPLAYNAME, Some(&mut buf)) };
+    if n > 1 {
+        let len = (n as usize).saturating_sub(1).min(buf.len());
+        let name = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    langid_fallback_name(langid)
+}
+
+fn hkl_langid(hkl: isize) -> u16 {
+    (hkl as usize & 0xFFFF) as u16
+}
+
+fn target_thread_id(target_hwnd: Option<isize>) -> u32 {
+    // SAFETY: read-only window/thread lookup.
+    unsafe {
+        let hwnd = match target_hwnd {
+            Some(raw) if raw != 0 => {
+                let h = HWND(raw as *mut _);
+                if IsWindow(Some(h)).as_bool() { h } else { GetForegroundWindow() }
+            }
+            _ => GetForegroundWindow(),
+        };
+        if hwnd.is_invalid() { 0 } else { GetWindowThreadProcessId(hwnd, None) }
+    }
+}
+
+/// Active keyboard layout short badge for `target_hwnd` (or the foreground window when `None`).
+pub fn get_keyboard_layout_for(target_hwnd: Option<isize>) -> String {
+    // SAFETY: read-only query on the target window's thread.
+    let hkl = unsafe { GetKeyboardLayout(target_thread_id(target_hwnd)) };
+    langid_label(hkl_langid(hkl.0 as isize))
+}
+
 pub fn get_keyboard_layout() -> String {
-    // SAFETY: read-only queries on the foreground window's thread.
-    let langid = unsafe {
-        let hwnd = GetForegroundWindow();
-        let tid = if hwnd.is_invalid() { 0 } else { GetWindowThreadProcessId(hwnd, None) };
-        let hkl = GetKeyboardLayout(tid);
-        (hkl.0 as usize & 0xFFFF) as u16
+    get_keyboard_layout_for(None)
+}
+
+/// Enumerates every installed Windows keyboard layout and marks the one active on `target_hwnd`.
+pub fn list_keyboard_layouts(target_hwnd: Option<isize>) -> Vec<KeyboardLayoutInfo> {
+    // SAFETY: read-only Win32 queries into stack/vec buffers.
+    let (hkls, active_hkl) = unsafe {
+        let count = GetKeyboardLayoutList(None);
+        if count <= 0 {
+            let active = GetKeyboardLayout(target_thread_id(target_hwnd)).0 as isize;
+            return if active == 0 {
+                Vec::new()
+            } else {
+                let langid = hkl_langid(active);
+                vec![KeyboardLayoutInfo {
+                    hkl: active,
+                    short_label: langid_label(langid),
+                    display_name: langid_display_name(langid),
+                    active: true,
+                }]
+            };
+        }
+        let mut buf = vec![HKL::default(); count as usize];
+        let written = GetKeyboardLayoutList(Some(&mut buf)).max(0) as usize;
+        buf.truncate(written.min(buf.len()));
+        let active = GetKeyboardLayout(target_thread_id(target_hwnd)).0 as isize;
+        let list: Vec<isize> = buf.into_iter().map(|h| h.0 as isize).collect();
+        (list, active)
     };
-    langid_label(langid)
+    let mut lang_counts = std::collections::HashMap::<u16, usize>::new();
+    for &h in &hkls {
+        *lang_counts.entry(hkl_langid(h)).or_insert(0) += 1;
+    }
+    let mut seen_lang = std::collections::HashMap::<u16, usize>::new();
+    let mut out = Vec::with_capacity(hkls.len());
+    for hkl in hkls {
+        let langid = hkl_langid(hkl);
+        let short_label = langid_label(langid);
+        let mut display_name = langid_display_name(langid);
+        if lang_counts.get(&langid).copied().unwrap_or(0) > 1 {
+            let idx = seen_lang.entry(langid).or_insert(0);
+            *idx += 1;
+            let dev = ((hkl as usize >> 16) & 0xFFFF) as u16;
+            if dev != 0 && dev != langid {
+                display_name = format!("{display_name} ({dev:04X})");
+            } else if *idx > 1 {
+                display_name = format!("{display_name} #{idx}");
+            }
+        }
+        out.push(KeyboardLayoutInfo { hkl, short_label, display_name, active: hkl == active_hkl });
+    }
+    // If active HKL matched only by low-word langid (e.g. IME variant), mark that entry active.
+    if !out.iter().any(|x| x.active) {
+        let active_lang = hkl_langid(active_hkl);
+        if let Some(first) = out.iter_mut().find(|x| hkl_langid(x.hkl) == active_lang) {
+            first.active = true;
+        }
+    }
+    out
+}
+
+/// Switches `target_hwnd` (or the foreground window when `None`) to keyboard layout `hkl`.
+pub fn set_keyboard_layout(hkl: isize, target_hwnd: Option<isize>) -> bool {
+    if hkl == 0 {
+        return false;
+    }
+    // SAFETY: standard Win32 input language change request to a valid top-level window plus
+    // process-local layout activation for consistent UI thread reads.
+    unsafe {
+        let hwnd = match target_hwnd {
+            Some(raw) if raw != 0 => {
+                let h = HWND(raw as *mut _);
+                if IsWindow(Some(h)).as_bool() { h } else { GetForegroundWindow() }
+            }
+            _ => GetForegroundWindow(),
+        };
+        let _ = ActivateKeyboardLayout(HKL(hkl as *mut _), KLF_SETFORPROCESS);
+        if !hwnd.is_invalid() {
+            return PostMessageW(Some(hwnd), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(hkl)).is_ok();
+        }
+        true
+    }
+}
+
+/// Cycles `target_hwnd` (or the foreground window) to the next installed keyboard layout and
+/// returns the newly selected layout when more than one is installed.
+pub fn cycle_keyboard_layout_for(target_hwnd: Option<isize>) -> Option<KeyboardLayoutInfo> {
+    let layouts = list_keyboard_layouts(target_hwnd);
+    if layouts.len() < 2 {
+        return layouts.into_iter().next();
+    }
+    let cur = layouts.iter().position(|l| l.active).unwrap_or(0);
+    let next = layouts[(cur + 1) % layouts.len()].clone();
+    if set_keyboard_layout(next.hkl, target_hwnd) {
+        Some(KeyboardLayoutInfo { active: true, ..next })
+    } else {
+        None
+    }
 }
 
 /// Asks the foreground window to switch to the next installed input language.
 pub fn cycle_keyboard_layout() {
-    const HKL_NEXT: isize = 1;
-    // SAFETY: posting a standard message to a valid top-level window.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if !hwnd.is_invalid() {
-            let _ = PostMessageW(Some(hwnd), WM_INPUTLANGCHANGEREQUEST, WPARAM(0), LPARAM(HKL_NEXT));
-        }
-    }
+    let _ = cycle_keyboard_layout_for(None);
 }
 
 #[cfg(test)]

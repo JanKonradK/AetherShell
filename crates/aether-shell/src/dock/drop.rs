@@ -148,12 +148,12 @@ mod tests {
 
     fn geom(pos: DockPosition) -> DockGeom {
         let tiles = vec![
-            Tile { key: TileKey::Apps, section: Section::Pinned, group: None },
-            Tile { key: TileKey::App(1), section: Section::Pinned, group: Some(0) },
-            Tile { key: TileKey::App(2), section: Section::Pinned, group: Some(1) },
-            Tile { key: TileKey::App(3), section: Section::Running, group: Some(2) },
-            Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None },
-            Tile { key: TileKey::Trash, section: Section::Utility, group: None },
+            Tile { key: TileKey::Apps, section: Section::Pinned, group: None, running: false },
+            Tile { key: TileKey::App(1), section: Section::Pinned, group: Some(0), running: false },
+            Tile { key: TileKey::App(2), section: Section::Pinned, group: Some(1), running: false },
+            Tile { key: TileKey::App(3), section: Section::Running, group: Some(2), running: true },
+            Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, running: false },
+            Tile { key: TileKey::Trash, section: Section::Utility, group: None, running: false },
         ];
         compute(&tiles, Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 120, seam: false }, pos, 48.0, 0)
     }

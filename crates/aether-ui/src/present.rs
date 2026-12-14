@@ -687,16 +687,22 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
         let keep = depth > 0
             || match c {
                 Cmd::FillRect { rect, .. }
-                | Cmd::StrokeRect { rect, .. }
                 | Cmd::GradRect { rect, .. }
                 | Cmd::FillRectLive { rect, .. }
-                | Cmd::StrokeRectLive { rect, .. }
                 | Cmd::GradRectLive { rect, .. }
-                | Cmd::GradStrokeRect { rect, .. }
                 | Cmd::Bitmap { rect, .. }
                 | Cmd::BitmapRounded { rect, .. }
+                | Cmd::BitmapCover { rect, .. }
                 | Cmd::BitmapLive { rect, .. } => hits_rect(rect),
-                Cmd::Text { rect, .. } => hits(f32::NEG_INFINITY, rect.y, f32::INFINITY, rect.bottom()),
+                Cmd::StrokeRect { rect, width, .. }
+                | Cmd::StrokeRectLive { rect, width, .. }
+                | Cmd::GradStrokeRect { rect, width, .. } => {
+                    let pad = width.max(0.0);
+                    hits(rect.x - pad, rect.y - pad, rect.right() + pad, rect.bottom() + pad)
+                }
+                Cmd::Text { rect, .. } | Cmd::TextWrap { rect, .. } => {
+                    hits(f32::NEG_INFINITY, rect.y, f32::INFINITY, rect.bottom())
+                }
                 Cmd::Line { a, b, width, .. } => {
                     let pad = width.abs();
                     hits(a.0.min(b.0) - pad, a.1.min(b.1) - pad, a.0.max(b.0) + pad, a.1.max(b.1) + pad)
@@ -742,6 +748,9 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
             Cmd::Text { rect, text, role, color, align } => {
                 Cmd::Text { rect: mv(rect), text: text.clone(), role: *role, color: *color, align: *align }
             }
+            Cmd::TextWrap { rect, text, role, color, align } => {
+                Cmd::TextWrap { rect: mv(rect), text: text.clone(), role: *role, color: *color, align: *align }
+            }
             Cmd::Spark { points, color, fill, base_y } => Cmd::Spark {
                 points: points.iter().map(|p| pt(*p)).collect(),
                 color: *color,
@@ -751,6 +760,9 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
             Cmd::Bitmap { rect, bitmap } => Cmd::Bitmap { rect: mv(rect), bitmap: bitmap.clone() },
             Cmd::BitmapRounded { rect, radius, bitmap } => {
                 Cmd::BitmapRounded { rect: mv(rect), radius: *radius, bitmap: bitmap.clone() }
+            }
+            Cmd::BitmapCover { rect, radius, bitmap } => {
+                Cmd::BitmapCover { rect: mv(rect), radius: *radius, bitmap: bitmap.clone() }
             }
             Cmd::BitmapLive { rect, src, slot, gen, bitmap } => {
                 Cmd::BitmapLive { rect: mv(rect), src: *src, slot: *slot, gen: *gen, bitmap: bitmap.clone() }
@@ -1577,8 +1589,8 @@ mod tests {
         assert_gate("squircles + 12 rounded thumbnails", &gfx, &tokens, &c.cmds);
     }
 
-    /// Window-open frame: root scaled to 0.975 and moved 10 DIP, with 30 hover-lifted, partly
-    /// pressed buttons on top of the squircle scene. Unoptimised builds render this scene at ~3.5 ms
+    /// Window-open frame: root scaled to 0.975 and moved 10 DIP, with 30 transformed items
+    /// on top of the squircle scene. Unoptimised builds render this scene at ~3.5 ms
     /// p50 (also before v5), so the 4.0 ms gate runs in release (`--release --test-threads=1`).
     #[test]
     #[cfg_attr(debug_assertions, ignore = "4.0 ms gate is a release-build gate; debug p50 is ~3.5 ms")]
@@ -1595,17 +1607,19 @@ mod tests {
                 let (col, row) = ((i % 3) as f32, (i / 3) as f32);
                 let r = Rect::new(228.0 + col * 210.0, 24.0 + row * 60.0, 196.0, 34.0);
                 let style = [ButtonStyle::Primary, ButtonStyle::Secondary, ButtonStyle::Ghost][i as usize % 3];
-                Button::new("Hover lifted", style)
-                    .icon("\u{E74E}")
-                    .glow(1.0)
-                    .press(if i % 4 == 0 { 0.6 } else { 0.0 })
-                    .draw(c, r, Some(i));
+                c.with_transform(r, if i % 4 == 0 { 0.985 } else { 1.0 }, (0.0, -1.0), |c| {
+                    Button::new("Button item", style)
+                        .icon("\u{E74E}")
+                        .glow(1.0)
+                        .press(if i % 4 == 0 { 0.6 } else { 0.0 })
+                        .draw(c, r, Some(i));
+                });
             }
         });
         let pushes = c.cmds.iter().filter(|x| matches!(x, Cmd::PushTransform { .. })).count();
-        assert_eq!(pushes, 31, "root plus one lift per button");
+        assert_eq!(pushes, 31, "root plus 30 nested transforms");
         crate::scene::assert_transforms_balanced(&c.cmds);
-        assert_gate("transformed root + 30 lifted buttons", &gfx, &tokens, &c.cmds);
+        assert_gate("transformed root + 30 transformed items", &gfx, &tokens, &c.cmds);
     }
 
     #[test]
