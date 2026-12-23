@@ -244,6 +244,54 @@ fn watcher_finds_new_deep_file_within_two_seconds() {
     let _ = stdfs::remove_dir_all(&cache);
 }
 
+/// An index over `root` without threads: change batches are fed in by hand.
+fn hand_fed(root: &Path) -> Inner {
+    let opts = IndexOptions { roots: Some(vec![root.to_path_buf()]), ..IndexOptions::default() };
+    Inner::new(opts, false, false)
+}
+
+#[test]
+fn a_replaced_folder_keeps_nothing_from_before() {
+    let root = temp_root("replaced");
+    let out = root.join("out");
+    let touch = |i: &Inner, paths: &[&Path]| i.apply_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect());
+    stdfs::create_dir_all(&out).unwrap();
+    stdfs::write(out.join("zq_first.js"), b"x").unwrap();
+    let i = hand_fed(&root);
+    touch(&i, &[&out]);
+    assert_eq!(i.index.search("zq_first", None, 5).len(), 1);
+
+    // Folder and file in one batch, as when a build empties and refills its output folder.
+    stdfs::rename(out.join("zq_first.js"), out.join("zq_second.js")).unwrap();
+    touch(&i, &[&out, &out.join("zq_first.js"), &out.join("zq_second.js")]);
+    assert!(i.index.search("zq_first", None, 5).is_empty(), "renamed inside a rescanned folder");
+    assert_eq!(i.index.search("zq_second", None, 5).len(), 1);
+
+    // Folder moved away and made again: only the folder itself is reported.
+    stdfs::rename(&out, root.join("elsewhere")).unwrap();
+    stdfs::create_dir_all(&out).unwrap();
+    touch(&i, &[&out]);
+    assert!(i.index.search("zq_second", None, 5).is_empty(), "left with the moved folder");
+    let _ = stdfs::remove_dir_all(&root);
+}
+
+/// Windows may report a path by its short name (`PROGRA~1`), also when the item is already gone.
+#[test]
+fn a_gone_path_under_a_short_folder_name_is_expanded() {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let Some(long) = std::env::var_os("ProgramFiles").map(|p| p.to_string_lossy().into_owned()) else { return };
+    let mut buf = [0u16; 260];
+    // SAFETY: NUL-terminated input, writable buffer.
+    let n = unsafe { GetShortPathNameW(&windows::core::HSTRING::from(long.as_str()), Some(&mut buf)) } as usize;
+    let short = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    if !short.contains('~') {
+        return; // short names are off on this drive
+    }
+    assert_eq!(fs::long_name(&short), long);
+    assert_eq!(fs::long_name(&format!(r"{short}\zq gone\zq gone.txt")), format!(r"{long}\zq gone\zq gone.txt"));
+    assert_eq!(fs::long_name(r"C:\zq~gone.txt"), r"C:\zq~gone.txt");
+}
+
 #[test]
 fn startup_catch_up_finds_files_created_while_not_running() {
     let root = temp_root("catchup");

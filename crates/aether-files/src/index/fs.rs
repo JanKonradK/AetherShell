@@ -241,19 +241,29 @@ pub(crate) fn list_dir(dir: &str, mut f: impl FnMut(&str, Stat)) -> bool {
     true
 }
 
-/// Expands 8.3 short components (`PROGRA~1`) that change notifications sometimes report.
+/// Expands 8.3 short components (`PROGRA~1`) that change notifications sometimes report. For an
+/// item that is already gone, expands the nearest folder that still exists.
 pub(crate) fn long_name(path: &str) -> String {
-    if !path.contains('~') {
-        return path.to_owned();
+    let mut end = path.len();
+    while path[..end].contains('~') {
+        if let Some(s) = expand_short(&path[..end]) {
+            return s + &path[end..];
+        }
+        let Some(i) = path[..end].rfind('\\') else { break };
+        end = i;
     }
+    path.to_owned()
+}
+
+fn expand_short(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::GetLongPathNameW;
     let w = HSTRING::from(long_path(path).as_ref());
     let mut buf = vec![0u16; 1024];
     // SAFETY: `w` is NUL-terminated; `buf` is a writable UTF-16 buffer.
     let n = unsafe { GetLongPathNameW(PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
     if n == 0 || n >= buf.len() {
-        return path.to_owned();
+        return None;
     }
     let s = String::from_utf16_lossy(&buf[..n]);
-    s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s)
+    Some(s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s))
 }

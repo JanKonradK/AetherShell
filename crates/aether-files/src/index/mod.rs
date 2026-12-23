@@ -541,7 +541,9 @@ impl Inner {
     }
 
     /// Plans mutations for touched paths (stat + subtree crawl, outside the lock), then applies them.
-    fn apply_paths(&self, mut paths: Vec<String>) {
+    fn apply_paths(&self, paths: Vec<String>) {
+        // One spelling per path, or a removal would miss the entry stored under its long name.
+        let mut paths: Vec<String> = paths.iter().map(|p| fs::long_name(p)).collect();
         paths.sort_by_key(String::len);
         let mut crawled: Vec<String> = Vec::new();
         let mut ops: Vec<Op> = Vec::new();
@@ -558,7 +560,6 @@ impl Inner {
                     if self.rules.excluded(&key, st.is_dir()) {
                         continue;
                     }
-                    let full = fs::long_name(&raw);
                     let mut flags = self.index.live.read().parent_flags(&key);
                     if self.user.iter().any(|u| path_under(&key, u)) {
                         flags |= FLAG_USER;
@@ -573,9 +574,13 @@ impl Inner {
                         }
                     }
                     let crawl = st.is_dir() && !st.is_link();
-                    ops.push(Op::Upsert(Entry::new(full.clone(), flags, if st.is_dir() { 0 } else { st.size }, st.time)));
                     if crawl {
-                        self.crawl_ops(&full, flags, &mut ops);
+                        // The crawl lists all there is now: forget what the folder held before.
+                        ops.push(Op::Remove(raw.clone()));
+                    }
+                    ops.push(Op::Upsert(Entry::new(raw.clone(), flags, if st.is_dir() { 0 } else { st.size }, st.time)));
+                    if crawl {
+                        self.crawl_ops(&raw, flags, &mut ops);
                         crawled.push(key);
                     }
                 }
@@ -760,13 +765,13 @@ impl Inner {
 
     fn crawl_roots(&self) -> (Vec<String>, Vec<String>) {
         if let Some(r) = &self.opts.roots {
-            return (r.iter().map(|p| p.to_string_lossy().into_owned()).collect(), Vec::new());
+            return (r.iter().map(|p| fs::long_name(&p.to_string_lossy())).collect(), Vec::new());
         }
         let (watched, mut extra) = drive_roots(self.opts.removable_drives);
-        for f in &self.opts.favorites {
-            let k = fold_path(f);
-            if !k.is_empty() && !watched.iter().chain(&extra).any(|r| path_under(&k, &fold_path(r))) && Path::new(f).is_dir() {
-                extra.push(f.clone());
+        for f in self.opts.favorites.iter().map(|f| fs::long_name(f)) {
+            let k = fold_path(&f);
+            if !k.is_empty() && !watched.iter().chain(&extra).any(|r| path_under(&k, &fold_path(r))) && Path::new(&f).is_dir() {
+                extra.push(f);
             }
         }
         (watched, extra)
