@@ -1,15 +1,14 @@
-//! Dedicated Gaming (+ conditional OBS) popover anchored below the Gaming / OBS top bar pill.
+//! Dedicated Gaming popover anchored below the Gaming top bar pill.
 //!
 //! - Shows live FPS / 1% low / frametime and quick RTSS cap controls when a game is running.
-//! - Shows direct-launch Game Library (click launches immediately; right-click toggles direct
-//!   `.exe` vs storefront launcher for that game).
-//! - Folds OBS controls here ONLY when OBS is running or installed (hidden completely otherwise).
+//! - Shows the game library. A click starts a game its default way, the button on its row opens it
+//!   the other way (launcher or direct), and a right-click lists both and what the default is.
 
 use std::cell::RefCell;
 
-use aether_types::{
-    DesignTokens, DiscoveredGame, GameState, GameStatus, ObsSnapshot, ThemePalette,
-};
+use aether_launcher::GameCommand;
+use aether_types::{ActionId, DesignTokens, DiscoveredGame, GameState, GameStatus, GamingConfig, LauncherAction, ThemePalette};
+use aether_ui::overlay::menu::{ContextMenuHost, MenuEntry, MenuOutcome, MenuState};
 use aether_ui::scene::{Align, Canvas, FontRole, Rect};
 use aether_ui::widgets::{focus_ring, Button, ButtonStyle, ListRow, ListRowStyle, SectionHeader};
 
@@ -23,50 +22,67 @@ const GAP: f32 = 8.0;
 const GROUP_GAP: f32 = 16.0;
 const GROUP_R: f32 = 12.0;
 const ROW_H: f32 = 44.0;
+/// Button that opens a game the other way.
+const OTHER_W: f32 = 84.0;
+const OTHER_H: f32 = 28.0;
 
 const GLYPH_GAME: &str = "\u{E7FC}";
-const GLYPH_OBS: &str = "\u{E714}";
-const GLYPH_REC: &str = "\u{E7C8}";
-const GLYPH_REPLAY: &str = "\u{E72C}";
-const GLYPH_OVERLAY: &str = "\u{E765}";
 const GLYPH_BOOST: &str = "\u{E945}";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum GamingAction {
     LaunchGame(String),
-    ToggleDirect(String),
+    /// Runs an `aether:game-*` command.
+    Command(String),
     RescanGames,
     ToggleGameMode,
     SetCap(Option<u32>),
-    ObsRecord,
-    ObsReplayToggle,
-    ObsSaveReplay,
-    ObsLaunch,
-    ToggleOverlay,
-    ObsScene(String),
     OpenGamingSettings,
 }
 
 pub struct GamingView<'a> {
     pub game: &'a GameStatus,
     pub state: &'a GameState,
-    pub obs: &'a ObsSnapshot,
-    pub obs_available: bool,
-    pub overlay_on: bool,
-    pub direct_overrides: &'a std::collections::HashMap<String, bool>,
+    pub gaming: &'a GamingConfig,
     pub focused: Option<usize>,
     pub scroll: f32,
 }
 
-/// Effective direct-exe preference for `g`, honoring user overrides.
-pub fn wants_direct_exe(g: &DiscoveredGame, overrides: &std::collections::HashMap<String, bool>) -> bool {
-    if let Some(&forced) = overrides.get(&g.id) {
-        return forced && !g.exe_path.is_empty();
-    }
-    g.prefer_direct_exe && !g.exe_path.is_empty()
+/// The other way to open `g` as `(button label, command)`.
+fn other_way(g: &DiscoveredGame, gaming: &GamingConfig) -> Option<(&'static str, String)> {
+    let steam = matches!(g.launcher_route(), Some(aether_types::GameLauncher::SteamPage(_)));
+    aether_launcher::game_choices(g, gaming).into_iter().find_map(|(_, action)| {
+        let LauncherAction::RunCommand(cmd) = action else { return None };
+        let label = match GameCommand::parse(&cmd)?.0 {
+            GameCommand::Launcher if steam => "Steam",
+            GameCommand::Launcher => "Launcher",
+            GameCommand::Direct => "Direct",
+            GameCommand::AlwaysLauncher | GameCommand::AlwaysDirect => return None,
+        };
+        Some((label, cmd))
+    })
 }
 
-/// Builds the Gaming (+ conditional OBS) flyout canvas in card-local DIPs.
+/// Right-click menu of `g`: Open (its default way), then the other ways. `id` = index of the action.
+fn game_menu(g: &DiscoveredGame, gaming: &GamingConfig) -> (Vec<MenuEntry>, Vec<GamingAction>) {
+    let mut entries = Vec::new();
+    let mut actions = Vec::new();
+    let mut add = |label: String, glyph: &str, action: GamingAction| {
+        let (id, icon) = (ActionId(actions.len() as u32), glyph.chars().next());
+        entries.push(MenuEntry::Action { id, label, shortcut: None, icon, danger: false, disabled: false });
+        actions.push(action);
+    };
+    add("Open".into(), GLYPH_GAME, GamingAction::LaunchGame(g.id.clone()));
+    for (label, action) in aether_launcher::game_choices(g, gaming) {
+        let glyph = crate::start_deck::action_glyph(&action);
+        if let LauncherAction::RunCommand(cmd) = action {
+            add(label, glyph, GamingAction::Command(cmd));
+        }
+    }
+    (entries, actions)
+}
+
+/// Builds the Gaming flyout canvas in card-local DIPs.
 pub fn build(v: &GamingView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -> (Canvas<GamingAction>, f32) {
     let mut c: Canvas<GamingAction> = Canvas::new(tokens.clone(), mouse);
     let p = c.pal;
@@ -153,107 +169,26 @@ pub fn build(v: &GamingView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)
         c.fill(g, GROUP_R, p.pill_bg);
         for (i, game) in shown.iter().enumerate() {
             let r = Rect::new(PAD, y + ROW_H * i as f32, IW, ROW_H);
-            let direct = wants_direct_exe(game, v.direct_overrides);
-            let badge = if direct {
-                format!("Direct · {}", game.launcher.label())
-            } else {
-                game.launcher.label().to_string()
-            };
+            let other = other_way(game, v.gaming);
             let row = ListRow { label: &game.name, icon: Some(GLYPH_GAME), ..Default::default() };
             let style = ListRowStyle {
-                value: Some(&badge),
+                trailing_w: if other.is_some() { OTHER_W } else { 0.0 },
                 separator: i + 1 < shown.len(),
                 ..Default::default()
             };
-            row.draw(&mut c, r, style, Some(GamingAction::LaunchGame(game.id.clone())));
+            let slot = row.draw(&mut c, r, style, Some(GamingAction::LaunchGame(game.id.clone()))).trailing;
             draw_focus(&mut c, r, 8.0);
+            if let Some((label, cmd)) = other {
+                let b = Rect::new(slot.x, r.y + (ROW_H - OTHER_H) * 0.5, OTHER_W, OTHER_H);
+                c.fill(b, 8.0, p.pill_hover);
+                Button::new(label, ButtonStyle::Ghost).draw(&mut c, b, Some(GamingAction::Command(cmd)));
+                draw_focus(&mut c, b, 8.0);
+            }
         }
         y = g.bottom();
     }
 
-    // 3. Conditional OBS Studio section (hidden completely when OBS is absent per A1).
-    if v.obs_available {
-        y += GROUP_GAP;
-        SectionHeader::new("OBS Studio").draw(&mut c, Rect::new(PAD, y, IW, hh), None::<GamingAction>);
-        y += hh;
-
-        if v.obs.running {
-            let has_scenes = v.obs.scenes.len() > 1;
-            let btn_h = 34.0;
-            let card_h = if has_scenes { 100.0 + ROW_H * v.obs.scenes.len().min(4) as f32 } else { 100.0 };
-            let g = Rect::new(PAD, y, IW, card_h);
-            c.fill(g, GROUP_R, p.pill_bg);
-
-            let half = (IW - 24.0 - GAP) * 0.5;
-            let rec_r = Rect::new(PAD + 12.0, y + 12.0, half, btn_h);
-            let rec_lbl = if v.obs.recording {
-                if v.obs.record_timecode.is_empty() { "Stop rec".to_string() } else { format!("Stop · {}", v.obs.record_timecode) }
-            } else {
-                "Record".to_string()
-            };
-            let rec_style = if v.obs.recording { ButtonStyle::Danger } else { ButtonStyle::Secondary };
-            Button::new(&rec_lbl, rec_style).icon(GLYPH_REC).draw(&mut c, rec_r, Some(GamingAction::ObsRecord));
-            draw_focus(&mut c, rec_r, 8.0);
-
-            let rep_r = Rect::new(rec_r.right() + GAP, y + 12.0, half, btn_h);
-            let (rep_lbl, rep_act) = if v.obs.replay_active {
-                ("Save replay", GamingAction::ObsSaveReplay)
-            } else {
-                ("Start replay", GamingAction::ObsReplayToggle)
-            };
-            Button::new(rep_lbl, if v.obs.replay_active { ButtonStyle::Primary } else { ButtonStyle::Secondary })
-                .icon(GLYPH_REPLAY)
-                .draw(&mut c, rep_r, Some(rep_act));
-            draw_focus(&mut c, rep_r, 8.0);
-
-            let ovl_r = Rect::new(PAD + 12.0, y + 54.0, IW - 24.0, btn_h);
-            let ovl_lbl = if v.overlay_on { "Input overlay · On" } else { "Input overlay · Off" };
-            Button::new(ovl_lbl, ButtonStyle::Secondary)
-                .icon(GLYPH_OVERLAY)
-                .draw(&mut c, ovl_r, Some(GamingAction::ToggleOverlay));
-            draw_focus(&mut c, ovl_r, 8.0);
-
-            if has_scenes {
-                let mut sy = y + 100.0;
-                for (i, sc) in v.obs.scenes.iter().take(4).enumerate() {
-                    let sr = Rect::new(PAD, sy, IW, ROW_H);
-                    let row = ListRow { label: sc, icon: Some(GLYPH_OBS), ..Default::default() };
-                    let style = ListRowStyle {
-                        selected: *sc == v.obs.current_scene,
-                        separator: i + 1 < v.obs.scenes.len().min(4),
-                        ..Default::default()
-                    };
-                    row.draw(&mut c, sr, style, Some(GamingAction::ObsScene(sc.clone())));
-                    draw_focus(&mut c, sr, 8.0);
-                    sy += ROW_H;
-                }
-            }
-            y = g.bottom();
-        } else {
-            let g = Rect::new(PAD, y, IW, ROW_H * 2.0);
-            c.fill(g, GROUP_R, p.pill_bg);
-            let r1 = Rect::new(PAD, y, IW, ROW_H);
-            ListRow { label: "Launch OBS Studio", icon: Some(GLYPH_OBS), ..Default::default() }.draw(
-                &mut c,
-                r1,
-                ListRowStyle { value: Some("›"), separator: true, ..Default::default() },
-                Some(GamingAction::ObsLaunch),
-            );
-            draw_focus(&mut c, r1, 8.0);
-            let r2 = Rect::new(PAD, y + ROW_H, IW, ROW_H);
-            let ovl_val = if v.overlay_on { "On" } else { "Off" };
-            ListRow { label: "Input overlay", icon: Some(GLYPH_OVERLAY), ..Default::default() }.draw(
-                &mut c,
-                r2,
-                ListRowStyle { value: Some(ovl_val), ..Default::default() },
-                Some(GamingAction::ToggleOverlay),
-            );
-            draw_focus(&mut c, r2, 8.0);
-            y = g.bottom();
-        }
-    }
-
-    // 4. Quick footer: Game Mode + Settings.
+    // 3. Quick footer: Game Mode + Settings.
     y += GROUP_GAP;
     let g_foot = Rect::new(PAD, y, IW, ROW_H * 2.0);
     c.fill(g_foot, GROUP_R, p.pill_bg);
@@ -267,7 +202,7 @@ pub fn build(v: &GamingView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)
     );
     draw_focus(&mut c, gm_r, 8.0);
     let set_r = Rect::new(PAD, y + ROW_H, IW, ROW_H);
-    ListRow { label: "Gaming & OBS settings", ..Default::default() }.draw(
+    ListRow { label: "Gaming settings", ..Default::default() }.draw(
         &mut c,
         set_r,
         ListRowStyle { value: Some("›"), ..Default::default() },
@@ -281,7 +216,7 @@ pub fn build(v: &GamingView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)
         let hint_muted = ThemePalette::with_alpha(muted, 0xCC);
         c.text(
             Rect::new(PAD + 4.0, y + 6.0, IW - 8.0, 16.0),
-            "Right-click a game to toggle Direct .exe vs Launcher",
+            "Right-click a game for more ways to open it",
             FontRole::Small,
             hint_muted,
             Align::Left,
@@ -292,27 +227,16 @@ pub fn build(v: &GamingView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)
     (c, (y + v.scroll + PAD).ceil())
 }
 
-fn obs_is_installed() -> bool {
-    let cfg = crate::app::config();
-    if !cfg.obs.exe_path.trim().is_empty() && std::path::Path::new(cfg.obs.exe_path.trim()).exists() {
-        return true;
-    }
-    let candidates = [
-        r"C:\Program Files\obs-studio\bin\64bit\obs64.exe",
-        r"C:\Program Files (x86)\Steam\steamapps\common\OBS Studio\bin\64bit\obs64.exe",
-    ];
-    candidates.iter().any(|p| std::path::Path::new(p).exists())
-}
-
 // ---- Window state ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct State {
     pop: Option<Pop<GamingAction>>,
+    menu: Option<ContextMenuHost>,
+    menu_actions: Vec<GamingAction>,
     focused: Option<usize>,
     scroll: f32,
     content_h: f32,
-    obs_installed: Option<bool>,
 }
 
 thread_local! {
@@ -333,7 +257,7 @@ pub fn toggle() {
         return;
     }
     let anchor = pop::bar_anchor(|a| {
-        matches!(a, crate::bar_ui::HitAction::Hub(aether_types::HubTab::Gaming | aether_types::HubTab::Obs))
+        matches!(a, crate::bar_ui::HitAction::Hub(aether_types::HubTab::Gaming))
     });
     open_at(anchor);
 }
@@ -348,21 +272,12 @@ pub fn toggle_at(anchor: &BarAnchor) {
 
 fn open_at(anchor: aether_ui::Anchor) {
     let shared = crate::app::shared();
-    if shared.game_focus() != crate::worker::GAME_FOCUS_NONE {
+    if crate::app::game_on_panel_monitor(anchor) {
         return;
     }
-    crate::control_center::hide();
-    crate::sound_flyout::hide();
-    crate::keyboard_flyout::hide();
-    crate::today::hide();
-    crate::quick_captures::hide();
-    crate::background_apps::hide();
-    crate::ai_flyout::hide();
+    pop::hide_all_except("gaming_flyout");
 
     with_state(|s| {
-        if s.obs_installed.is_none() {
-            s.obs_installed = Some(obs_is_installed());
-        }
         s.focused = None;
         s.scroll = 0.0;
         s.pop.get_or_insert_with(|| Pop::new(pop::MSG_GAMING)).show(anchor);
@@ -376,8 +291,12 @@ pub fn hide() {
     let was = with_state(|s| {
         s.focused = None;
         s.scroll = 0.0;
+        if let Some(m) = s.menu.as_mut() {
+            m.dismiss();
+        }
         s.pop.as_mut().is_some_and(|p| {
             let v = p.is_visible();
+            p.set_locked(false);
             p.hide();
             v
         })
@@ -402,9 +321,7 @@ fn render() {
     let shared = crate::app::shared();
     let game = shared.game.lock().clone();
     let state = shared.game_state.lock().clone();
-    let obs = shared.obs.lock().clone();
     let cfg = crate::app::config();
-    let overlay_on = cfg.obs.overlay_enabled || obs.input_overlay_visible;
     let tokens = pop::tokens();
 
     with_state(|s| {
@@ -412,29 +329,22 @@ fn render() {
         if !p.is_visible() {
             return;
         }
-        let obs_available = obs.running || obs.ws_connected || s.obs_installed.unwrap_or(false);
         let max_h = p.max_height_dip().unwrap_or(620.0).max(240.0);
         let view = GamingView {
             game: &game,
             state: &state,
-            obs: &obs,
-            obs_available,
-            overlay_on,
-            direct_overrides: &cfg.gaming.direct_launch_overrides,
+            gaming: &cfg.gaming,
             focused: s.focused,
             scroll: s.scroll,
         };
-        let (canvas, total_h) = build(&view, &tokens, p.mouse);
+        let (mut canvas, total_h) = build(&view, &tokens, p.mouse);
         s.content_h = total_h;
         let max_scroll = (total_h - max_h).max(0.0);
         if s.scroll > max_scroll {
             s.scroll = max_scroll;
-            let view = GamingView { scroll: s.scroll, ..view };
-            let (canvas, _) = build(&view, &tokens, p.mouse);
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
-        } else {
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
+            canvas = build(&GamingView { scroll: s.scroll, ..view }, &tokens, p.mouse).0;
         }
+        p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
     });
 }
 
@@ -449,22 +359,18 @@ fn activate(a: GamingAction) -> bool {
                 return false;
             }
         }
-        GamingAction::ToggleDirect(id) => {
-            let game = shared.game_state.lock().discovered.iter().find(|g| g.id == id).cloned();
-            if let Some(g) = game {
-                if g.exe_path.is_empty() {
-                    crate::app::set_bar_toast(format!("No direct .exe detected for {}", g.name), false);
-                } else {
-                    let cur = wants_direct_exe(&g, &crate::app::config().gaming.direct_launch_overrides);
-                    let next = !cur;
-                    crate::app::edit_config(|c| {
-                        c.gaming.direct_launch_overrides.insert(g.id.clone(), next);
-                    });
-                    crate::app::set_bar_toast(
-                        format!("{}: {}", g.name, if next { "Direct .exe launch" } else { "Storefront launcher" }),
-                        true,
-                    );
-                }
+        GamingAction::Command(cmd) => {
+            let opens = matches!(GameCommand::parse(&cmd), Some((GameCommand::Launcher | GameCommand::Direct, ..)));
+            let run = move || crate::worker::run_game_command(crate::app::shared(), &cmd).unwrap_or_else(|| Ok(String::new()));
+            if opens {
+                hide();
+                shared.run_shell(run);
+                return false;
+            }
+            // Swapping the default only edits the config; this panel then shows the result.
+            match run() {
+                Ok(done) => crate::app::set_bar_toast(done, true),
+                Err(e) => crate::app::set_bar_toast(e, false),
             }
         }
         GamingAction::RescanGames => {
@@ -485,14 +391,6 @@ fn activate(a: GamingAction) -> bool {
                 r
             });
         }
-        GamingAction::ObsRecord => crate::app::obs_toggle_record(true),
-        GamingAction::ObsReplayToggle => crate::app::obs_toggle_replay(true),
-        GamingAction::ObsSaveReplay => crate::app::obs_save_replay(true),
-        GamingAction::ObsLaunch => crate::app::obs_launch(None, None, true),
-        GamingAction::ToggleOverlay => crate::overlay_window::toggle(),
-        GamingAction::ObsScene(scene) => {
-            shared.obs_lane.run(false, move |o, _| o.switch_scene(&scene).map(|_| format!("Scene: {scene}")));
-        }
         GamingAction::OpenGamingSettings => {
             hide();
             crate::settings_window::open_section("gaming");
@@ -502,10 +400,63 @@ fn activate(a: GamingAction) -> bool {
     true
 }
 
+/// Right-click menu of game `id` at card point `at`.
+fn open_menu(id: &str, at: (f32, f32)) {
+    let shared = crate::app::shared();
+    let Some(game) = shared.game_state.lock().discovered.iter().find(|g| g.id == id).cloned() else { return };
+    let (Some(owner), Ok(gfx)) = (pop::owner(), aether_ui::overlay::thread_gfx()) else { return };
+    let tokens = pop::tokens();
+    let (entries, actions) = game_menu(&game, &crate::app::config().gaming);
+    with_state(|s| {
+        let Some(p) = s.pop.as_mut() else { return };
+        let Some(pt) = p.to_screen(Rect::new(at.0, at.1, 0.0, 0.0)) else { return };
+        let (work, dpi) = crate::quick_captures::monitor_work((pt.left, pt.top));
+        // The panel stays while its own menu has the focus.
+        p.set_locked(true);
+        s.menu_actions = actions;
+        let m = s.menu.get_or_insert_with(ContextMenuHost::default);
+        m.set_notify(owner, pop::MSG_GAMING_MENU);
+        let state = MenuState::new(entries, (pt.left as f32, pt.top as f32), work, dpi);
+        if m.show(&gfx, &tokens, state).is_err() || !m.is_open() {
+            p.set_locked(false);
+        }
+    });
+}
+
+/// Context menu input.
+pub fn pump_menu() {
+    let Ok(gfx) = aether_ui::overlay::thread_gfx() else { return };
+    let tokens = pop::tokens();
+    let Some(outcome) = with_state(|s| s.menu.as_mut().and_then(|m| m.pump(&gfx, &tokens))).flatten() else { return };
+    let actions = with_state(|s| {
+        if let Some(p) = s.pop.as_mut() {
+            p.set_locked(false);
+        }
+        std::mem::take(&mut s.menu_actions)
+    })
+    .unwrap_or_default();
+    match outcome {
+        MenuOutcome::Activated(ActionId(i)) => {
+            if actions.get(i as usize).cloned().is_some_and(activate) && is_open() {
+                render();
+            }
+        }
+        MenuOutcome::Dismissed => {
+            // SAFETY: plain query.
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            let ours = with_state(|s| s.pop.as_ref().and_then(Pop::hwnd)).flatten();
+            if ours != Some(fg) {
+                hide();
+            }
+        }
+    }
+}
+
 pub fn pump() {
     let Some(inputs) = with_state(|s| s.pop.as_mut().map(Pop::inputs)).flatten() else { return };
     let mut redraw = false;
     let mut run = Vec::new();
+    let mut menu = None;
     for ev in inputs {
         match ev {
             Input::Dismissed => {
@@ -537,58 +488,41 @@ pub fn pump() {
                 if let Some(GamingAction::LaunchGame(id)) =
                     with_state(|s| s.pop.as_ref().and_then(|p| p.hit_at((x, y))).map(|(_, a)| a)).flatten()
                 {
-                    run.push(GamingAction::ToggleDirect(id));
+                    menu = Some((id, (x, y)));
                 }
             }
             Input::Wheel(delta) => {
                 redraw |= with_state(|s| {
                     let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(620.0);
-                    let max_scroll = (s.content_h - max_h).max(0.0);
-                    if max_scroll <= 0.0 {
-                        return false;
-                    }
-                    let next = (s.scroll - (delta as f32 / 120.0) * ROW_H).clamp(0.0, max_scroll);
-                    let changed = (next - s.scroll).abs() > 0.5;
-                    s.scroll = next;
-                    changed
+                    pop::wheel_scroll(&mut s.scroll, delta, ROW_H, s.content_h, max_h)
                 })
                 .unwrap_or(false);
             }
-            Input::Key(vk) => {
-                const VK_UP: u16 = 0x26;
-                const VK_DOWN: u16 = 0x28;
-                const VK_RETURN: u16 = 0x0D;
-                const VK_SPACE: u16 = 0x20;
-                match vk {
-                    VK_UP | VK_DOWN => {
-                        redraw |= with_state(|s| {
-                            let count = s.pop.as_ref().map_or(0, Pop::hit_count);
-                            if count == 0 {
-                                return false;
-                            }
-                            s.focused = Some(match (s.focused, vk == VK_UP) {
-                                (None, false) => 0,
-                                (None, true) => count - 1,
-                                (Some(i), false) => (i + 1) % count,
-                                (Some(i), true) => (i + count - 1) % count,
-                            });
+            Input::Key(vk) => match vk {
+                pop::VK_UP | pop::VK_DOWN => {
+                    redraw |= with_state(|s| {
+                        let count = s.pop.as_ref().map_or(0, Pop::hit_count);
+                        let next = pop::step_focus(s.focused, count, vk == pop::VK_UP);
+                        next.is_some_and(|i| {
+                            s.focused = Some(i);
                             true
                         })
-                        .unwrap_or(false);
-                    }
-                    VK_RETURN | VK_SPACE => {
-                        if let Some(a) = with_state(|s| {
-                            let i = s.focused?;
-                            s.pop.as_ref()?.hit_action_at_index(i)
-                        })
-                        .flatten()
-                        {
-                            run.push(a);
-                        }
-                    }
-                    _ => {}
+                    })
+                    .unwrap_or(false);
                 }
-            }
+                pop::VK_RETURN | pop::VK_SPACE => {
+                    if let Some(a) = with_state(|s| s.pop.as_ref()?.hit_action_at_index(s.focused?)).flatten() {
+                        run.push(a);
+                    }
+                }
+                pop::VK_APPS | pop::VK_F10 | pop::VK_RIGHT => {
+                    let row = with_state(|s| s.pop.as_ref()?.hit_rect_at_index(s.focused?)).flatten();
+                    if let Some((r, GamingAction::LaunchGame(id))) = row {
+                        menu = Some((id, (r.x + PAD, r.bottom())));
+                    }
+                }
+                _ => {}
+            },
             Input::Down(..) | Input::Frame(_) | Input::Back => {}
         }
     }
@@ -597,6 +531,9 @@ pub fn pump() {
     }
     if redraw && is_open() {
         render();
+    }
+    if let Some((id, at)) = menu {
+        open_menu(&id, at);
     }
 }
 
@@ -622,7 +559,47 @@ mod tests {
     }
 
     #[test]
-    fn hides_obs_when_absent_and_lists_direct_games() {
+    fn a_game_row_opens_it_both_ways() {
+        let mut state = GameState::default();
+        state.discovered.push(DiscoveredGame {
+            id: "kuro:wuwa".into(), name: "Wuthering Waves".into(), exe_path: r"C:\W\w.exe".into(), launcher_exe: r"C:\W\launcher.exe".into(),
+            launcher: GameLauncherKind::Kuro, prefer_direct_exe: true, ..DiscoveredGame::default()
+        });
+        state.discovered.push(DiscoveredGame { id: "x".into(), name: "Bare".into(), exe_path: r"C:\X\x.exe".into(), prefer_direct_exe: true, ..DiscoveredGame::default() });
+        let mut gaming = GamingConfig::default();
+        let game = GameStatus::default();
+        for (label, command) in [("Launcher", GameCommand::Launcher), ("Direct", GameCommand::Direct)] {
+            let (c, _) = build(&GamingView { game: &game, state: &state, gaming: &gaming, focused: None, scroll: 0.0 }, &tokens(), None);
+            assert!(texts(&c).iter().any(|t| t == label), "{label}");
+            assert_clamped(&c.cmds);
+            let commands: Vec<_> = c.hits.iter().filter_map(|(r, a)| if let GamingAction::Command(cmd) = a { Some((*r, cmd)) } else { None }).collect();
+            assert_eq!(commands.len(), 1, "a game without a launcher gets no button");
+            assert_eq!(GameCommand::parse(commands[0].1).unwrap().0, command);
+            // The button lies on its row and wins the click there.
+            let row = c.hits.iter().find(|(_, a)| *a == GamingAction::LaunchGame("kuro:wuwa".into())).unwrap().0;
+            let b = commands[0].0;
+            assert!(b.x > row.x && b.right() <= row.right() && b.y >= row.y && b.bottom() <= row.bottom());
+            let (first, second) = (c.hits.iter().position(|(r, _)| *r == row), c.hits.iter().position(|(r, _)| *r == b));
+            assert!(first < second);
+            if std::env::var_os("AETHER_DISPLAY_PROOFS").is_some() {
+                let gfx = aether_ui::gfx::Gfx::new().unwrap();
+                for theme in [aether_types::ThemeName::Hearth, aether_types::ThemeName::Snow] {
+                    let t = DesignTokens::from_config(&Config { theme, ..Config::default() });
+                    let (c, h) = build(&GamingView { game: &game, state: &state, gaming: &gaming, focused: None, scroll: 0.0 }, &t, None);
+                    crate::d2d::review_scene(&gfx, &t, &c.cmds, (WIDTH, h), 144, &format!("gaming-{}-{label}", t.theme.label().to_lowercase()));
+                }
+            }
+            let (entries, actions) = game_menu(&state.discovered[0], &gaming);
+            assert_eq!((entries.len(), actions.len()), (3, 3), "open, the other way, make it the default");
+            assert_eq!(actions[0], GamingAction::LaunchGame("kuro:wuwa".into()));
+            assert_eq!(actions[1], GamingAction::Command(commands[0].1.clone()));
+            assert_eq!(game_menu(&state.discovered[1], &gaming).1.len(), 1);
+            gaming.direct_launch_overrides.insert("kuro:wuwa".into(), false);
+        }
+    }
+
+    #[test]
+    fn lists_direct_games() {
         let game = GameStatus::default();
         let mut state = GameState::default();
         state.discovered.push(DiscoveredGame {
@@ -637,23 +614,19 @@ mod tests {
             icon_path: None,
             launcher: GameLauncherKind::HoYoPlay,
             prefer_direct_exe: true,
+            ..DiscoveredGame::default()
         });
-        let obs = ObsSnapshot::default();
-        let overrides = std::collections::HashMap::new();
+        let gaming = GamingConfig::default();
         let v = GamingView {
             game: &game,
             state: &state,
-            obs: &obs,
-            obs_available: false,
-            overlay_on: false,
-            direct_overrides: &overrides,
+            gaming: &gaming,
             focused: None,
             scroll: 0.0,
         };
         let (c, h) = build(&v, &tokens(), None);
         let t = texts(&c);
         assert!(t.iter().any(|x| x == "Genshin Impact"));
-        assert!(!t.iter().any(|x| x == "OBS Studio"), "OBS section hidden when absent");
         assert!(c.hits.iter().any(|(_, a)| *a == GamingAction::LaunchGame("hoyo:genshin".into())));
         assert_clamped(&c.cmds);
         assert!(c.hits.iter().all(|(r, _)| r.x >= 0.0 && r.right() <= WIDTH + 0.01 && r.bottom() <= h + 0.01));

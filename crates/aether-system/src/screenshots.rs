@@ -8,19 +8,18 @@ use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use aether_types::{MediaItem, MediaKind, ScreenshotItem};
+use aether_types::ScreenshotItem;
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, RgbImage};
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, SIZE};
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_MULTITHREADED};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::UI::Shell::{
     FOLDERID_Pictures, FOLDERID_Screenshots, IShellItemImageFactory, SHCreateItemFromParsingName,
     SHGetKnownFolderPath, KF_FLAG_DEFAULT, SIIGBF_BIGGERSIZEOK, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
@@ -30,8 +29,8 @@ use windows::Win32::UI::Shell::{
 pub const THUMB_W: u32 = 160;
 pub const THUMB_H: u32 = 90;
 pub const MAX_ITEMS: usize = 12;
-/// RAM budget of the thumbnail LRU.
-pub const THUMB_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// RAM budget of the thumbnail LRU (kept tight to minimize idle RAM).
+pub const THUMB_CACHE_BYTES: usize = 6 * 1024 * 1024;
 const EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
 type Thumb = (u32, u32, Arc<[u8]>);
@@ -227,16 +226,6 @@ impl ScreenshotStore {
         self.set_items(files)
     }
 
-    /// Builds the newest screenshots from an existing [`MediaItem`] index (no directory read).
-    pub fn refresh_from_items(&mut self, items: &[MediaItem]) -> &[ScreenshotItem] {
-        let files = items
-            .iter()
-            .filter(|i| i.kind == MediaKind::Screenshot)
-            .map(|i| (PathBuf::from(&i.path), i.modified_epoch, i.size_bytes))
-            .collect();
-        self.set_items(files)
-    }
-
     fn set_items(&mut self, mut files: Vec<(PathBuf, u64, u64)>) -> &[ScreenshotItem] {
         files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         files.truncate(MAX_ITEMS);
@@ -268,10 +257,6 @@ fn is_image(p: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
         .unwrap_or(false)
-}
-
-fn make_thumb(p: &Path) -> Option<Thumb> {
-    make_thumb_sized(p, THUMB_W, THUMB_H)
 }
 
 /// Shell thumbnail first, `image` decode fallback (images only), letterboxed into `w × h`.
@@ -431,35 +416,6 @@ fn letterbox(sw: u32, sh: u32, src: &[u8], w: u32, h: u32) -> Thumb {
     (w, h, out.into())
 }
 
-/// Decodes 160x90 thumbnails for image entries inside a browsed folder (capped to `max_thumbs`).
-pub fn load_folder_thumbs(entries: &[aether_types::FileEntry], max_thumbs: usize) -> Vec<ScreenshotItem> {
-    let mut out = Vec::new();
-    for entry in entries {
-        if out.len() >= max_thumbs {
-            break;
-        }
-        if entry.is_dir {
-            continue;
-        }
-        let p = Path::new(&entry.path);
-        if !is_image(p) {
-            continue;
-        }
-        if let Some((w, h, bgra)) = make_thumb(p) {
-            out.push(ScreenshotItem {
-                name: entry.name.clone(),
-                path: entry.path.clone(),
-                modified_epoch: entry.modified_epoch,
-                size_bytes: entry.size_bytes,
-                thumb_width: w,
-                thumb_height: h,
-                thumb_bgra: bgra,
-            });
-        }
-    }
-    out
-}
-
 /// Aspect-fit `img` centered into a `w x h` transparent canvas, as premultiplied BGRA.
 pub(crate) fn fit_bgra(img: &DynamicImage, w: u32, h: u32) -> Thumb {
     let small = img.thumbnail(w, h).to_rgba8();
@@ -564,107 +520,6 @@ pub fn launch_game(target: &str, working_dir: Option<&str>, args: Option<&str>) 
     } else {
         Err(format!("ShellExecuteW failed (code {})", r.0 as isize))
     }
-}
-
-fn app_path(root: HKEY, exe: &str) -> Option<PathBuf> {
-    let key = HSTRING::from(format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe}"));
-    let mut buf = [0u16; 520];
-    let mut size = (buf.len() * 2) as u32;
-    // SAFETY: fixed UTF-16 buffer with its byte size; REG_SZ default value only.
-    let rc = unsafe { RegGetValueW(root, &key, None, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) };
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let s = String::from_utf16_lossy(&buf[..len]);
-    let p = PathBuf::from(s.trim().trim_matches('"'));
-    (rc == ERROR_SUCCESS && p.is_file()).then_some(p)
-}
-
-/// FPilot via App Paths (HKCU, HKLM), the WinGet links folder, then `where FPilot.exe`. Cached.
-fn file_pilot_exe() -> Option<PathBuf> {
-    static FPILOT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    FPILOT
-        .get_or_init(|| {
-            use std::os::windows::process::CommandExt;
-            [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
-                .into_iter()
-                .find_map(|root| app_path(root, "FPilot.exe"))
-                .or_else(|| {
-                    std::env::var_os("LOCALAPPDATA")
-                        .map(|d| PathBuf::from(d).join(r"Microsoft\WinGet\Links\FPilot.exe"))
-                        .filter(|p| p.is_file())
-                })
-                .or_else(|| {
-                    let out = std::process::Command::new("where")
-                        .arg("FPilot.exe")
-                        .creation_flags(crate::CREATE_NO_WINDOW)
-                        .output()
-                        .ok()?;
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    out.status
-                        .success()
-                        .then(|| text.lines().map(str::trim).map(PathBuf::from).find(|p| p.is_file()))
-                        .flatten()
-                })
-        })
-        .clone()
-}
-
-fn preferred_manager() -> &'static parking_lot::Mutex<String> {
-    static P: OnceLock<parking_lot::Mutex<String>> = OnceLock::new();
-    P.get_or_init(|| parking_lot::Mutex::new("explorer.exe".into()))
-}
-
-/// Mirrors `Config::preferred_file_manager` so [`reveal_in_file_pilot`] honours it.
-pub fn set_preferred_file_manager(manager: &str) {
-    *preferred_manager().lock() = manager.trim().to_string();
-}
-
-/// Reveals `path` in the preferred file manager ([`set_preferred_file_manager`], default Explorer).
-pub fn reveal_in_file_pilot(path: &str) -> Result<(), String> {
-    let manager = preferred_manager().lock().clone();
-    reveal_in_file_manager(&manager, path)
-}
-
-/// Which file manager a `preferred_file_manager` value names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Manager {
-    Explorer,
-    FilePilot(Option<PathBuf>),
-    Other(PathBuf),
-}
-
-fn classify_manager(manager: &str) -> Manager {
-    let m = manager.trim().trim_matches('"');
-    let stem = Path::new(m).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-    match stem.as_str() {
-        "" | "explorer" => Manager::Explorer,
-        "fpilot" => Manager::FilePilot(Path::new(m).is_absolute().then(|| PathBuf::from(m))),
-        _ => Manager::Other(PathBuf::from(m)),
-    }
-}
-
-/// Reveals `path` in `manager` (`explorer.exe`, `FPilot.exe`, or any file manager path); Explorer's
-/// `/select,` is the fallback whenever the preferred manager can't be started.
-pub fn reveal_in_file_manager(manager: &str, path: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let started = match classify_manager(manager) {
-        Manager::Explorer => false,
-        Manager::FilePilot(explicit) => explicit
-            .filter(|p| p.is_file())
-            .or_else(file_pilot_exe)
-            .is_some_and(|fp| std::process::Command::new(fp).arg(path).spawn().is_ok()),
-        Manager::Other(exe) => {
-            let dir = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(path));
-            std::process::Command::new(exe).arg(dir).spawn().is_ok()
-        }
-    };
-    if started {
-        return Ok(());
-    }
-    std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{path}\""))
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("explorer: {e}"))
 }
 
 /// Returns `<stem>.jpg`, `<stem> (1).jpg`, ... in `dir`, the first not existing.
@@ -791,33 +646,15 @@ mod tests {
     }
 
     #[test]
-    fn lru_evicts_beyond_48mb() {
+    fn lru_evicts_beyond_the_byte_budget() {
         let mut lru = ThumbLru::default();
-        let big = 20 * 1024 * 1024;
+        let big = THUMB_CACHE_BYTES * 2 / 5;
         for i in 0..3u64 {
             lru.insert((format!("p{i}"), i, (1, 1)), (1, 1, vec![0u8; big].into()));
         }
         assert!(lru.used <= THUMB_CACHE_BYTES);
         assert_eq!(lru.map.len(), 2);
         assert!(!lru.map.contains_key(&("p0".to_string(), 0, (1, 1))));
-    }
-
-    #[test]
-    fn refresh_from_media_items_skips_directory_scan() {
-        let d = tmpdir("items");
-        let mut items = Vec::new();
-        for i in 0..15u64 {
-            let p = d.join(format!("s{i}.png"));
-            RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255])).save(&p).unwrap();
-            items.push(MediaItem { path: p.to_string_lossy().into_owned(), kind: MediaKind::Screenshot, modified_epoch: i, ..Default::default() });
-        }
-        items.push(MediaItem { path: d.join("clip.mp4").to_string_lossy().into_owned(), kind: MediaKind::ObsRecording, modified_epoch: 99, ..Default::default() });
-        let mut s = ScreenshotStore::with_thumb(ThumbSize::Popup, 1.0);
-        let got = s.refresh_from_items(&items);
-        assert_eq!(got.len(), MAX_ITEMS);
-        assert_eq!(got[0].name, "s14.png");
-        assert!(got.iter().all(|i| i.thumb_width == 256 && i.thumb_height == 144));
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -839,16 +676,5 @@ mod tests {
         assert!(items.iter().all(|i| i.name.ends_with(".png") && i.thumb_bgra.len() == 160 * 90 * 4));
         assert!(s.refresh("Z:\\definitely\\missing").is_empty());
         let _ = fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn reveal_respects_preferred_manager() {
-        assert_eq!(classify_manager(""), Manager::Explorer);
-        assert_eq!(classify_manager("explorer.exe"), Manager::Explorer);
-        assert_eq!(classify_manager(r"C:\Windows\EXPLORER.EXE"), Manager::Explorer);
-        assert_eq!(classify_manager("FPilot.exe"), Manager::FilePilot(None));
-        assert_eq!(classify_manager(r"C:\Tools\FPilot.exe"), Manager::FilePilot(Some(r"C:\Tools\FPilot.exe".into())));
-        assert_eq!(classify_manager(r"C:\Apps\Files.exe"), Manager::Other(r"C:\Apps\Files.exe".into()));
-        assert_eq!(preferred_manager().lock().as_str(), "explorer.exe");
     }
 }

@@ -23,9 +23,21 @@ pub enum MonitorTarget {
     Primary,
     Index(usize),
     Device(String),
+    /// Explicit display paths (GDI names when unavailable). Empty keeps the controller hidden.
+    Selected(Vec<String>),
     /// v5.1: one bar per connected monitor (Full Shell). v5.0 builds cannot parse this value.
     #[serde(rename = "all")]
     All,
+}
+
+/// Auto keeps the existing compact clock below a 1000 DIP display width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockDate {
+    #[default]
+    Auto,
+    Always,
+    Never,
 }
 
 /// Screen edge where the passive AppBar reserves space.
@@ -44,9 +56,10 @@ pub enum HubTab {
     Metrics,
     AiUsage,
     Audio,
+    /// `obs` / `obs_gaming` (retired OBS hub) load as Gaming.
+    #[serde(alias = "obs", alias = "obs_gaming")]
     Gaming,
-    #[serde(alias = "obs_gaming")]
-    Obs,
+    /// The Today panel (serialized `schedule` for config compatibility).
     Schedule,
     Network,
     Files,
@@ -76,7 +89,6 @@ impl HubTab {
         Self::AiUsage,
         Self::Audio,
         Self::Gaming,
-        Self::Obs,
         Self::Schedule,
         Self::Network,
         Self::Files,
@@ -91,8 +103,7 @@ impl HubTab {
             Self::AiUsage => "AI Usage",
             Self::Audio => "Audio",
             Self::Gaming => "Gaming",
-            Self::Obs => "OBS",
-            Self::Schedule => "Schedule",
+            Self::Schedule => "Today",
             Self::Network => "Network",
             Self::Files => "Files",
             Self::Captures => "Captures",
@@ -106,6 +117,26 @@ impl HubTab {
 pub struct FavoriteFolder {
     pub name: String,
     pub path: String,
+}
+
+/// Native file index behind Spotlight (`[file_index]`). Local only: nothing leaves the PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileIndexConfig {
+    /// Extra folders to skip: absolute paths (`D:\Scratch`) or bare folder names matched at any
+    /// depth (`node_modules`).
+    pub exclude: Vec<String>,
+    /// Skip system noise: `System Volume Information`, `$Recycle.Bin`, `$Extend`,
+    /// pagefile / hiberfil / swapfile and `Windows\WinSxS` / `Windows\Installer`.
+    pub skip_system_noise: bool,
+    /// Also crawl removable / USB drives present at crawl time (never watched, so they stay ejectable).
+    pub removable_drives: bool,
+}
+
+impl Default for FileIndexConfig {
+    fn default() -> Self {
+        Self { exclude: Vec::new(), skip_system_noise: true, removable_drives: true }
+    }
 }
 
 /// `%USERPROFILE%`, falling back to the temp dir when neither `dirs` nor the env var resolve.
@@ -362,116 +393,6 @@ pub struct AiUsageSnapshot {
     pub last_updated_epoch: u64,
 }
 
-/// Calendar feed source kind.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CalendarKind {
-    Dayforce,
-    Proton,
-    #[default]
-    Custom,
-}
-
-/// Configured calendar feed (ICS HTTPS URL or local `.ics` file path).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CalendarFeedConfig {
-    pub name: String,
-    pub kind: CalendarKind,
-    pub source: String,
-    pub color_hex: u32,
-    pub enabled: bool,
-}
-
-impl Default for CalendarFeedConfig {
-    fn default() -> Self {
-        Self { name: String::new(), kind: CalendarKind::Custom, source: String::new(), color_hex: 0x56CCF2FF, enabled: true }
-    }
-}
-
-/// Normalized calendar event or work shift.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CalendarEvent {
-    pub id: String,
-    pub title: String,
-    pub calendar_name: String,
-    pub kind: CalendarKind,
-    pub color_hex: u32,
-    pub start_epoch: i64,
-    pub end_epoch: i64,
-    pub all_day: bool,
-    pub location: String,
-    pub notes: String,
-}
-
-/// Live schedule summary and upcoming events for the Schedule hub and top bar.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScheduleSnapshot {
-    pub current_event: Option<CalendarEvent>,
-    pub next_event: Option<CalendarEvent>,
-    pub bar_summary: String,
-    pub today: Vec<CalendarEvent>,
-    pub upcoming_7d: Vec<CalendarEvent>,
-    pub feed_errors: Vec<String>,
-    pub last_sync_epoch: u64,
-}
-
-/// Per-game OBS automation profile & optional companion script.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ObsGameProfile {
-    pub name: String,
-    pub process_name: String,
-    pub obs_profile: String,
-    pub obs_collection: String,
-    pub obs_scene: String,
-    pub auto_replay_buffer: bool,
-    pub enable_input_overlay: bool,
-    pub overlay_source_name: Option<String>,
-    pub pre_script: Option<String>,
-    pub post_script: Option<String>,
-}
-
-/// OBS Studio controller configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ObsConfig {
-    pub exe_path: String,
-    pub host: String,
-    pub port: u16,
-    pub auto_read_ws_config: bool,
-    pub overlay_enabled: bool,
-    pub overlay_x: i32,
-    pub overlay_y: i32,
-    pub game_profiles: Vec<ObsGameProfile>,
-}
-
-impl Default for ObsConfig {
-    fn default() -> Self {
-        Self {
-            exe_path: r"C:\Program Files\obs-studio\bin\64bit\obs64.exe".to_string(),
-            host: "127.0.0.1".to_string(),
-            port: 4455,
-            auto_read_ws_config: true,
-            overlay_enabled: false,
-            overlay_x: 40,
-            overlay_y: 40,
-            game_profiles: vec![ObsGameProfile {
-                name: "Default Game Replay (30s)".to_string(),
-                process_name: String::new(),
-                obs_profile: "Game_Replay_30s".to_string(),
-                obs_collection: "Game_Replay_30s".to_string(),
-                obs_scene: "Game".to_string(),
-                auto_replay_buffer: true,
-                enable_input_overlay: false,
-                overlay_source_name: None,
-                pre_script: None,
-                post_script: None,
-            }],
-        }
-    }
-}
-
 /// Custom CLI toggle for any third-party VPN client.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -604,6 +525,28 @@ pub struct AppearanceConfig {
     pub corner_smoothing: f32,
     pub border_width: f32,
     pub shadow_strength: f32,
+    /// Accent override (`theme` keeps the palette's own accent; frozen palettes stay untouched).
+    #[serde(default)]
+    pub accent: AccentChoice,
+    /// `#RRGGBB` used when `accent = "custom"`; an invalid value falls back to the theme accent.
+    #[serde(default = "default_custom_accent")]
+    pub custom_accent: String,
+    /// Show the night sky and its brief snowfall reveal in Hearth.
+    pub winter_scene: bool,
+}
+
+/// Soft snow-sky blue offered as the starting custom accent.
+pub const DEFAULT_CUSTOM_ACCENT: &str = "#6FA8DC";
+
+fn default_custom_accent() -> String {
+    DEFAULT_CUSTOM_ACCENT.into()
+}
+
+impl AppearanceConfig {
+    /// `0xRRGGBB` accent override for `theme`, or `None` for the theme's own accent.
+    pub fn accent_rgb(&self, theme: ThemeName) -> Option<u32> {
+        self.accent.rgb(theme, &self.custom_accent)
+    }
 }
 
 impl Default for AppearanceConfig {
@@ -617,6 +560,9 @@ impl Default for AppearanceConfig {
             corner_smoothing: 0.6,
             border_width: 1.0,
             shadow_strength: 1.0,
+            accent: AccentChoice::Theme,
+            custom_accent: default_custom_accent(),
+            winter_scene: true,
         }
     }
 }
@@ -624,6 +570,8 @@ impl Default for AppearanceConfig {
 /// Clamped runtime design tokens derived from [`Config`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct DesignTokens {
+    pub theme: ThemeName,
+    pub winter_scene: bool,
     pub palette: ThemePalette,
     pub accent2: u32,
     pub surface_hi: u32,
@@ -664,9 +612,22 @@ impl DesignTokens {
 
     /// Derive clamped, validated tokens from a [`Config`].
     pub fn from_config(cfg: &Config) -> Self {
-        let mut pal = cfg.theme.palette();
+        let theme = cfg.resolved_theme();
+        let mut pal = theme.palette;
         let opacity = cfg.opacity.clamp(0.5, 1.0);
+        let light = cfg.theme.is_light();
         match cfg.appearance.surface_style {
+            // Light themes have no true-black variant (dark ink would vanish): OLED reads as Matte.
+            SurfaceStyle::Oled if light => {
+                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, 0xFF);
+                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, 0xFF);
+            }
+            // Dark ink needs a light backing whatever the wallpaper: light glass keeps a high floor.
+            SurfaceStyle::Glass if light => {
+                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, (218.0 * opacity).round().max(0xE6 as f32) as u8);
+                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, (232.0 * opacity).round().max(0xF0 as f32) as u8);
+            }
+            SurfaceStyle::Oled if cfg.theme == ThemeName::Hearth => {}
             SurfaceStyle::Oled => {
                 pal.bar_bg = 0x000000F5;
                 pal.panel_bg = 0x050507FC;
@@ -689,12 +650,14 @@ impl DesignTokens {
         let corner_smoothing = cfg.appearance.corner_smoothing.clamp(0.0, 0.6);
         let window_radius = (corner_radius * 1.5).min(22.0);
         Self {
+            theme: cfg.theme,
+            winter_scene: cfg.theme == ThemeName::Hearth && cfg.appearance.winter_scene,
             palette: pal,
-            accent2: cfg.theme.accent2(),
-            surface_hi: cfg.theme.surface_hi(),
-            control_hi: cfg.theme.control_hi(),
-            selected_bg: cfg.theme.selected_bg(),
-            on_accent: cfg.theme.on_accent(),
+            accent2: theme.accent2,
+            surface_hi: theme.surface_hi,
+            control_hi: theme.control_hi,
+            selected_bg: theme.selected_bg,
+            on_accent: theme.on_accent,
             surface_style: cfg.appearance.surface_style,
             opacity,
             font_family: if cfg.typography.font_family.trim().is_empty() {
@@ -761,8 +724,6 @@ pub enum BarModuleId {
     Audio,
     Keyboard,
     AiUsage,
-    Schedule,
-    Obs,
     Gaming,
     Focus,
     Files,
@@ -782,13 +743,17 @@ pub enum BarModuleId {
     Island,
     /// v5.1: adaptive center action (screenshots, Lens, clipboard, ...), see [`QuickActionPref`].
     QuickAction,
+    Spotlight,
+    WindowPicker,
+    QuickNote,
+    ShowDesktop,
     /// A module id this build does not know; round-trips unchanged.
     Unknown(String),
 }
 
 impl BarModuleId {
     /// Every named (unit) variant with its serialized key.
-    const NAMED: [(&'static str, BarModuleId); 23] = [
+    const NAMED: [(&'static str, BarModuleId); 25] = [
         ("clock", Self::Clock),
         ("cpu", Self::Cpu),
         ("ram", Self::Ram),
@@ -797,8 +762,6 @@ impl BarModuleId {
         ("audio", Self::Audio),
         ("keyboard", Self::Keyboard),
         ("ai_usage", Self::AiUsage),
-        ("schedule", Self::Schedule),
-        ("obs", Self::Obs),
         ("gaming", Self::Gaming),
         ("focus", Self::Focus),
         ("files", Self::Files),
@@ -812,6 +775,10 @@ impl BarModuleId {
         ("tray_peek", Self::TrayPeek),
         ("island", Self::Island),
         ("quick_action", Self::QuickAction),
+        ("spotlight", Self::Spotlight),
+        ("window_picker", Self::WindowPicker),
+        ("quick_note", Self::QuickNote),
+        ("show_desktop", Self::ShowDesktop),
     ];
 
     /// Parses a serialized key; unknown keys map to [`BarModuleId::Unknown`].
@@ -953,6 +920,7 @@ impl BarLayoutConfig {
         use BarModuleId::*;
         use BarZone::{Center, Left, Right};
         let m = bar_module;
+        let retired = |k: &str| BarModuleId::Unknown(k.into());
         Self {
             version: 0,
             quick_action: QuickActionPref::Auto,
@@ -964,10 +932,10 @@ impl BarLayoutConfig {
                 m(Network, Left, 50, true, IconAndText, 60),
                 m(Audio, Left, 60, true, IconAndText, 30),
                 m(Keyboard, Left, 70, true, IconAndText, 70),
-                m(Schedule, Center, 10, true, IconAndText, 10),
+                m(retired("schedule"), Center, 10, true, IconAndText, 10),
                 m(Focus, Center, 20, true, IconAndText, 35),
                 m(Gaming, Right, 10, true, IconAndText, 40),
-                m(Obs, Right, 20, true, IconAndText, 42),
+                m(retired("obs"), Right, 20, true, IconAndText, 42),
                 m(AiUsage, Right, 30, true, IconAndText, 38),
                 m(Captures, Right, 40, true, IconOnly, 55),
                 m(Files, Right, 50, true, IconOnly, 65),
@@ -987,6 +955,7 @@ impl BarLayoutConfig {
         use BarModuleId::*;
         use BarZone::{Center, Left, Right};
         let m = bar_module;
+        let retired = |k: &str| BarModuleId::Unknown(k.into());
         Self {
             version: 5,
             quick_action: QuickActionPref::Auto,
@@ -997,7 +966,7 @@ impl BarLayoutConfig {
                 m(Clock, Center, 10, true, IconAndText, 0),
                 m(Island, Center, 20, true, TextOnly, 1),
                 m(Gaming, Right, 10, true, IconAndText, 40),
-                m(Obs, Right, 20, true, IconAndText, 42),
+                m(retired("obs"), Right, 20, true, IconAndText, 42),
                 m(Captures, Right, 30, true, IconOnly, 55),
                 m(TrayPeek, Right, 40, true, IconOnly, 60),
                 m(StatusCluster, Right, 50, true, IconOnly, 2),
@@ -1007,7 +976,7 @@ impl BarLayoutConfig {
                 m(Network, Left, 130, false, IconAndText, 60),
                 m(Audio, Left, 140, false, IconAndText, 30),
                 m(Keyboard, Left, 150, false, IconAndText, 70),
-                m(Schedule, Center, 100, false, IconAndText, 10),
+                m(retired("schedule"), Center, 100, false, IconAndText, 10),
                 m(AiUsage, Right, 100, false, IconAndText, 38),
                 m(Files, Right, 110, false, IconOnly, 65),
                 m(Lens, Right, 120, false, IconOnly, 50),
@@ -1018,8 +987,8 @@ impl BarLayoutConfig {
     }
 
     /// The v5.1 layout: launcher + app title | clock (text) + quick action + island | status cluster,
-    /// with gaming and tray peek contextual on the right. Telemetry, Focus, Schedule, OBS, Captures
-    /// and the utility pills stay listed but hidden so the composer can re-enable them.
+    /// with gaming and tray peek contextual on the right. Telemetry, Focus, Captures and the utility
+    /// pills stay listed but hidden so the composer can re-enable them.
     pub fn v51_default() -> Self {
         use BarDisplayMode::{IconAndText, IconOnly, TextOnly};
         use BarModuleId::*;
@@ -1044,8 +1013,6 @@ impl BarLayoutConfig {
                 m(Audio, Left, 140, false, IconAndText, 30),
                 m(Keyboard, Left, 150, false, IconAndText, 70),
                 m(Focus, Center, 100, false, IconAndText, 35),
-                m(Schedule, Center, 110, false, IconAndText, 10),
-                m(Obs, Right, 100, false, IconAndText, 42),
                 m(Captures, Right, 110, false, IconOnly, 55),
                 m(AiUsage, Right, 120, false, IconAndText, 38),
                 m(Files, Right, 130, false, IconOnly, 65),
@@ -1054,6 +1021,49 @@ impl BarLayoutConfig {
                 m(Notifications, Right, 160, false, IconOnly, 46),
             ],
         }
+    }
+
+    /// Window overview on the left, live activity in the center, status and clock on the right.
+    pub fn workspace() -> Self {
+        let mut layout = Self::v51_default();
+        let clock = layout.modules.iter_mut().find(|m| m.id == BarModuleId::Clock).unwrap();
+        clock.zone = BarZone::Right;
+        clock.order = 60;
+        for id in Self::SHORTCUTS {
+            layout.set_shortcut(id, true);
+        }
+        // Keep navigation together, capture and notes near live activity,
+        // and leave the right edge for system controls and the clock.
+        for m in &mut layout.modules {
+            match m.id {
+                BarModuleId::Spotlight => { m.zone = BarZone::Left; m.order = 12; }
+                BarModuleId::QuickNote => { m.zone = BarZone::Center; m.order = 50; }
+                _ => {}
+            }
+        }
+        layout
+    }
+
+    pub const SHORTCUTS: [BarModuleId; 4] = [
+        BarModuleId::WindowPicker, BarModuleId::Spotlight, BarModuleId::QuickNote, BarModuleId::ShowDesktop,
+    ];
+
+    /// Add on demand so existing layouts and module ordering survive unchanged.
+    pub fn set_shortcut(&mut self, id: BarModuleId, visible: bool) -> bool {
+        let (zone, order) = match id {
+            BarModuleId::WindowPicker => (BarZone::Left, 15),
+            BarModuleId::Spotlight => (BarZone::Right, 30),
+            BarModuleId::QuickNote => (BarZone::Right, 20),
+            BarModuleId::ShowDesktop => (BarZone::Right, 200),
+            _ => return false,
+        };
+        if let Some(m) = self.modules.iter_mut().find(|m| m.id == id) {
+            return std::mem::replace(&mut m.visible, visible) != visible;
+        }
+        if visible {
+            self.modules.push(bar_module(id, zone, order, true, BarDisplayMode::IconOnly, 45));
+        }
+        visible
     }
 
     /// [`BarLayoutConfig::v51_default`] with CPU, RAM and GPU visible at Left 30/40/50.
@@ -1081,13 +1091,33 @@ pub enum CornerAction {
     Launcher,
     Dock,
     Captures,
-    Obs,
+    /// `obs` (retired OBS hub) loads as Gaming.
+    #[serde(alias = "obs")]
     Gaming,
     Settings,
     NotificationCenter,
     Lens,
     /// Minimizes every app window; the next trigger restores exactly those windows.
     ShowDesktop,
+    ControlCenter,
+    Today,
+    Clipboard,
+    WindowPicker,
+    Files,
+    AppMenu,
+    QuickNote,
+    Sound,
+    BackgroundApps,
+    ColorPicker,
+    PowerUserMenu,
+}
+
+/// A display can replace all four shared actions, including with four "None" choices.
+/// Order is top left, top right, bottom left, bottom right.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayCorners {
+    pub display: String,
+    pub actions: [CornerAction; 4],
 }
 
 /// Hot-corner trigger detection mechanism.
@@ -1111,6 +1141,10 @@ pub struct HotCornersConfig {
     pub bottom_left: CornerAction,
     pub bottom_right: CornerAction,
     pub edge_margin_px: i32,
+    pub overrides: Vec<DisplayCorners>,
+    /// Kept separate from routing until restored for an individual screen.
+    pub saved_overrides: Vec<DisplayCorners>,
+    pub saved_shared: Option<[CornerAction; 4]>,
 }
 
 impl Default for HotCornersConfig {
@@ -1124,6 +1158,9 @@ impl Default for HotCornersConfig {
             bottom_left: CornerAction::Launcher,
             bottom_right: CornerAction::Dock,
             edge_margin_px: 4,
+            overrides: Vec::new(),
+            saved_overrides: Vec::new(),
+            saved_shared: None,
         }
     }
 }
@@ -1147,20 +1184,61 @@ pub struct DockConfig {
     pub hotkey: String,
     pub icon_size: f32,
     pub show_labels: bool,
+    /// Keep pinned apps and utilities, hiding other windows from the tile strip.
+    pub pinned_only: bool,
+    /// Hover zoom as a percentage of the resting size. Capped at 15 to keep tiles disjoint.
+    pub magnification_pct: u8,
     pub pin_apps: Vec<String>,
+    /// Shortcut or launcher -> actual window executable, for multi-game launchers.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub window_exes: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub auto_hide: bool,
     #[serde(default = "default_true")]
     pub stacks: bool,
-    /// Trailing Recycle Bin tile.
-    #[serde(default = "default_true")]
+    /// Trailing Recycle Bin tile (opt-in).
+    #[serde(default)]
     pub trash: bool,
+    /// Unread counts and a sound mark on app icons.
+    #[serde(default = "default_true")]
+    pub activity: bool,
     /// Pure macOS-style dock (icon-only, clean macOS spacing, no persistent title labels).
     #[serde(default)]
     pub pure_macos: bool,
-    /// Show the dock on every connected monitor when always visible.
+    /// Empty uses automatic placement. Explicit paths pin a Dock to each selected screen
+    /// when locked, and limit edge reveal to those screens when auto-hidden.
+    pub displays: Vec<String>,
+    /// Follow the active app in automatic placement mode.
     #[serde(default)]
     pub multi_monitor: bool,
+    /// Keep the Dock on `lock_display` and its current edge, with or without auto-hide.
+    #[serde(default)]
+    pub lock_position: bool,
+    /// Device path of the locked display. Kept while that display is disconnected; empty until
+    /// the shell records where the Dock is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lock_display: String,
+}
+
+impl DockConfig {
+    /// Icon edge range in DIP.
+    pub const ICON_MIN: f32 = 20.0;
+    pub const ICON_MAX: f32 = 60.0;
+    pub const ICON_DEFAULT: f32 = 48.0;
+
+    /// Icon edge in range; not-a-number falls back to the default.
+    pub fn clamp_icon(size: f32) -> f32 {
+        if size.is_nan() { Self::ICON_DEFAULT } else { size.clamp(Self::ICON_MIN, Self::ICON_MAX) }
+    }
+
+    /// Turns the position lock on or off. A change forgets the saved display, so the next lock
+    /// records where the Dock is then.
+    pub fn set_locked(&mut self, on: bool) {
+        if self.lock_position != on {
+            self.lock_position = on;
+            self.lock_display.clear();
+        }
+    }
 }
 
 impl Default for DockConfig {
@@ -1169,15 +1247,21 @@ impl Default for DockConfig {
             enabled: false,
             position: DockPosition::Bottom,
             hotkey: "Win+Alt+D".into(),
-            // v5 grid: 40 / 48 / 56 (`dock::layout::snap_icon` maps older sizes onto it).
-            icon_size: 48.0,
+            icon_size: Self::ICON_DEFAULT,
             show_labels: false,
+            pinned_only: false,
+            magnification_pct: 15,
             pin_apps: default_pinned_apps(),
+            window_exes: Default::default(),
             auto_hide: true,
             stacks: true,
-            trash: true,
+            trash: false,
+            activity: true,
             pure_macos: false,
+            displays: Vec::new(),
             multi_monitor: false,
+            lock_position: false,
+            lock_display: String::new(),
         }
     }
 }
@@ -1238,17 +1322,13 @@ impl Default for DesktopConfig {
     }
 }
 
-/// Unified Media Hub & privacy-first Clipboard configuration.
+/// Capture pop-ups, the Downloads watch and privacy-first Clipboard configuration. Retired media
+/// library / OBS keys in an existing config are ignored on load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaConfig {
-    pub discord_limit_mb: u32,
     pub watch_downloads: bool,
-    pub watch_obs: bool,
     pub downloads_dir: Option<String>,
-    pub obs_recordings_dir: Option<String>,
-    pub replay_toast_enabled: bool,
-    pub replay_toast_secs: u32,
     pub clipboard_max_items: usize,
     pub clipboard_max_ram_mb: usize,
     pub clipboard_disk_cache: bool,
@@ -1259,13 +1339,8 @@ pub struct MediaConfig {
 impl Default for MediaConfig {
     fn default() -> Self {
         Self {
-            discord_limit_mb: 10,
             watch_downloads: true,
-            watch_obs: true,
             downloads_dir: None,
-            obs_recordings_dir: None,
-            replay_toast_enabled: true,
-            replay_toast_secs: 6,
             clipboard_max_items: 40,
             clipboard_max_ram_mb: 24,
             clipboard_disk_cache: false,
@@ -1287,6 +1362,31 @@ pub struct GamingConfig {
     /// Per-game override (`game.id -> true` for direct `.exe` launch, `false` for storefront URI).
     #[serde(default)]
     pub direct_launch_overrides: std::collections::HashMap<String, bool>,
+    /// Start games whose manifest asks for administrator rights but that ship no kernel
+    /// anti-cheat with `__COMPAT_LAYER=RunAsInvoker` in the child environment (no UAC prompt).
+    #[serde(default = "default_true")]
+    pub run_as_invoker: bool,
+    /// Per-game extra command-line arguments for direct launches (`game.id -> args`), replacing
+    /// the detected defaults (for example Wuthering Waves' `-krqlv=hd`).
+    #[serde(default)]
+    pub launch_args_overrides: std::collections::HashMap<String, String>,
+    /// Opt-in prompt-free launches: games that need administrator rights and for which the user
+    /// approved one UAC prompt to register `\AetherShell\Games\<task>` (see SECURITY.md).
+    #[serde(default)]
+    pub elevated_game_tasks: Vec<ElevatedGameTask>,
+}
+
+/// One user-approved elevated launch task (`schtasks` under `\AetherShell\Games`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ElevatedGameTask {
+    /// `DiscoveredGame::id`.
+    pub game_id: String,
+    pub name: String,
+    /// Task name below `\AetherShell\Games`.
+    pub task: String,
+    /// Exact executable the task runs; launches refuse the task if the game resolves elsewhere.
+    pub exe_path: String,
 }
 
 impl Default for GamingConfig {
@@ -1298,6 +1398,9 @@ impl Default for GamingConfig {
             extra_game_dirs: Vec::new(),
             presentmon_fallback: false,
             direct_launch_overrides: std::collections::HashMap::new(),
+            run_as_invoker: true,
+            launch_args_overrides: std::collections::HashMap::new(),
+            elevated_game_tasks: Vec::new(),
         }
     }
 }
@@ -1342,7 +1445,7 @@ fn default_widget_weight() -> u8 {
 }
 
 fn default_widget_items() -> Vec<LauncherWidgetItem> {
-    ["now_playing", "focus", "schedule", "ai_usage"]
+    ["now_playing", "focus", "ai_usage"]
         .into_iter()
         .map(|id| LauncherWidgetItem { id: id.into(), weight: 1 })
         .collect()
@@ -1381,19 +1484,21 @@ pub struct Config {
     pub screenshots_dir: String,
     pub launcher_hotkey: String,
     pub show_seconds: bool,
+    pub twelve_hour_clock: bool,
+    pub clock_date: ClockDate,
     pub pomodoro_focus_mins: u32,
     pub pomodoro_break_mins: u32,
     pub game_executables: Vec<String>,
     pub animations_enabled: bool,
     pub preferred_terminal: String,
+    /// `auto` (default) = File Pilot when installed, else File Explorer; or an exe name / path.
     pub preferred_file_manager: String,
     pub everything_exe: String,
     pub localsend_exe: String,
     pub auto_discover_t3_caches: bool,
     pub favorite_folders: Vec<FavoriteFolder>,
+    pub file_index: FileIndexConfig,
     pub ai_accounts: Vec<AiAccountConfig>,
-    pub calendar_feeds: Vec<CalendarFeedConfig>,
-    pub obs: ObsConfig,
     pub vpn: VpnConfig,
     pub replace_win_key: bool,
     pub lens_hotkey: String,
@@ -1432,31 +1537,45 @@ pub struct Config {
     pub config_version: u32,
 }
 
+impl Config {
+    /// Theme tokens with the user's accent applied (`[appearance] accent`).
+    pub fn resolved_theme(&self) -> ResolvedTheme {
+        self.theme.resolve(self.appearance.accent_rgb(self.theme))
+    }
+
+    /// Accent-aware palette for surfaces that read colors without [`DesignTokens`] (window styler,
+    /// tooltips, Dock indicators). Prefer this over `theme.palette()`.
+    pub fn theme_palette(&self) -> ThemePalette {
+        self.resolved_theme().palette
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
             monitor: MonitorTarget::Primary,
             edge: BarEdge::Top,
             bar_height: 32,
-            theme: ThemeName::Slate,
+            theme: ThemeName::default(),
             opacity: 0.94,
             screenshots_dir: String::new(),
             launcher_hotkey: "Alt+Space".to_string(),
             // v5.1: minute ticks keep the idle bar at 1/60 Hz. Files keep their explicit value.
             show_seconds: false,
+            twelve_hour_clock: false,
+            clock_date: ClockDate::Auto,
             pomodoro_focus_mins: 25,
             pomodoro_break_mins: 5,
             game_executables: Vec::new(),
             animations_enabled: true,
             preferred_terminal: "wt.exe".to_string(),
-            preferred_file_manager: "explorer.exe".into(),
+            preferred_file_manager: "auto".into(),
             everything_exe: String::new(),
             localsend_exe: r"C:\Program Files\LocalSend\localsend_app.exe".to_string(),
             auto_discover_t3_caches: true,
             favorite_folders: default_favorite_folders(),
+            file_index: FileIndexConfig::default(),
             ai_accounts: Vec::new(),
-            calendar_feeds: Vec::new(),
-            obs: ObsConfig::default(),
             vpn: VpnConfig::default(),
             replace_win_key: false,
             lens_hotkey: "Win+Alt+Q".to_string(),
@@ -1590,39 +1709,6 @@ pub struct AudioMixerSnapshot {
     pub outputs: Vec<AudioDeviceItem>,
     pub inputs: Vec<AudioDeviceItem>,
     pub sessions: Vec<AudioSessionItem>,
-}
-
-/// Live OBS Studio state & WebSocket telemetry.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObsSnapshot {
-    pub running: bool,
-    pub ws_connected: bool,
-    pub ws_error: Option<String>,
-    pub recording: bool,
-    pub record_timecode: String,
-    pub streaming: bool,
-    pub replay_active: bool,
-    pub current_scene: String,
-    pub scenes: Vec<String>,
-    pub current_profile: String,
-    pub profiles: Vec<String>,
-    pub active_game_profile: Option<String>,
-    pub input_overlay_visible: bool,
-    pub last_replay_saved: Option<String>,
-}
-
-/// Non-blocking snapshot of keyboard & mouse input for the on-screen HUD overlay.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InputOverlayState {
-    pub pressed_keys: Vec<String>,
-    pub lmb: bool,
-    pub rmb: bool,
-    pub mmb: bool,
-    pub x1: bool,
-    pub x2: bool,
-    pub mouse_dx: i32,
-    pub mouse_dy: i32,
-    pub actions_per_sec: u32,
 }
 
 /// VPN tunnel family.
@@ -1819,6 +1905,8 @@ pub enum GameLauncherKind {
     BattleNet,
     Ea,
     Ubisoft,
+    /// Perfect World / Hotta Studio (Neverness to Everness).
+    PerfectWorld,
     #[default]
     Custom,
 }
@@ -1837,6 +1925,7 @@ impl GameLauncherKind {
             Self::BattleNet => "Battle.net",
             Self::Ea => "EA",
             Self::Ubisoft => "Ubisoft",
+            Self::PerfectWorld => "Perfect World",
             Self::Custom => "Game",
         }
     }
@@ -1864,6 +1953,89 @@ pub struct DiscoveredGame {
     /// Whether launching `exe_path` directly (skipping the storefront launcher) is recommended.
     #[serde(default)]
     pub prefer_direct_exe: bool,
+    /// How the game was recognised (store manifest, uninstall entry, engine layout, ...).
+    #[serde(default)]
+    pub detected_via: String,
+    /// The developer / store launcher, used only as a fallback when the game itself can't start.
+    #[serde(default)]
+    pub launcher_exe: String,
+    /// `exe_path`'s manifest requests administrator rights (`requireAdministrator` / `highestAvailable`).
+    #[serde(default)]
+    pub requires_admin: bool,
+    /// A kernel anti-cheat (ACE, EAC, BattlEye, mhyprot, Vanguard, ...) ships with the game.
+    #[serde(default)]
+    pub kernel_anticheat: bool,
+    /// Direct launch needs the store client (DRM / ownership token): `launch_uri` is used instead.
+    #[serde(default)]
+    pub needs_store_client: bool,
+}
+
+/// How a direct game launch gets the rights its executable asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameElevation {
+    /// The manifest asks for nothing special.
+    Invoker,
+    /// The manifest asks for administrator rights the game doesn't need: started with
+    /// `__COMPAT_LAYER=RunAsInvoker` in its own environment, no UAC prompt.
+    RunAsInvoker,
+    /// Needs administrator rights (kernel anti-cheat): a user-approved `\AetherShell\Games` task.
+    Task,
+    /// Needs administrator rights and no task is registered: one standard UAC prompt.
+    Prompt,
+}
+
+/// Where a game can be opened instead of starting its executable: the place that updates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GameLauncher<'a> {
+    /// Its developer launcher.
+    Program(&'a str),
+    /// Its page in the Steam library, by app id.
+    SteamPage(&'a str),
+    /// Its store's run link, which updates the game before starting it.
+    Store(&'a str),
+}
+
+impl DiscoveredGame {
+    /// The game starts by its own executable under `cfg`: the user's choice, else the recommendation.
+    pub fn starts_direct(&self, cfg: &GamingConfig) -> bool {
+        self.has_exe() && cfg.direct_launch_overrides.get(&self.id).copied().unwrap_or(self.prefer_direct_exe)
+    }
+
+    /// Its executable can be started without the store client.
+    pub fn can_start_direct(&self) -> bool {
+        self.has_exe() && !self.needs_store_client
+    }
+
+    fn has_exe(&self) -> bool {
+        !self.exe_path.trim().is_empty()
+    }
+
+    /// Where this game gets its updates, `None` when nothing but the executable is known.
+    pub fn launcher_route(&self) -> Option<GameLauncher<'_>> {
+        if self.launcher == GameLauncherKind::Steam {
+            let id = self.id.strip_prefix("steam:")?;
+            return (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(GameLauncher::SteamPage(id));
+        }
+        if !self.launcher_exe.is_empty() {
+            return Some(GameLauncher::Program(&self.launcher_exe));
+        }
+        self.launch_uri.contains("://").then_some(GameLauncher::Store(&self.launch_uri))
+    }
+
+    /// The elevation route of a direct launch of `exe_path` under `cfg`.
+    pub fn elevation(&self, cfg: &GamingConfig) -> GameElevation {
+        if !self.requires_admin {
+            GameElevation::Invoker
+        } else if !self.kernel_anticheat && cfg.run_as_invoker {
+            GameElevation::RunAsInvoker
+        } else if cfg.elevated_game_tasks.iter().any(|t| {
+            t.game_id == self.id && !t.task.is_empty() && t.exe_path.eq_ignore_ascii_case(&self.exe_path)
+        }) {
+            GameElevation::Task
+        } else {
+            GameElevation::Prompt
+        }
+    }
 }
 
 /// Where live FPS / frame-time telemetry comes from.
@@ -1937,7 +2109,6 @@ pub struct GameStatus {
     pub active_game: Option<String>,
     pub game_mode_enabled: bool,
     pub rtss_running: bool,
-    pub obs_running: bool,
     pub power_plan_name: String,
 }
 
@@ -1997,55 +2168,6 @@ pub struct GameState {
     pub rtss: RtssLive,
 }
 
-/// Media item source category displayed in the Media & Captures hub.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaKind {
-    #[default]
-    Screenshot,
-    ObsRecording,
-    ObsReplay,
-    Download,
-    ClipboardImage,
-}
-
-/// Visual media item (screenshot, OBS recording/replay, or download) with shared thumbnail bytes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MediaItem {
-    pub id: String,
-    pub path: String,
-    pub name: String,
-    pub kind: MediaKind,
-    pub modified_epoch: u64,
-    pub size_bytes: u64,
-    pub width: u32,
-    pub height: u32,
-    pub duration_ms: Option<u64>,
-    pub thumb_width: u32,
-    pub thumb_height: u32,
-    #[serde(skip)]
-    pub thumb_bgra: Arc<[u8]>,
-}
-
-impl Default for MediaItem {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            path: String::new(),
-            name: String::new(),
-            kind: MediaKind::Screenshot,
-            modified_epoch: 0,
-            size_bytes: 0,
-            width: 0,
-            height: 0,
-            duration_ms: None,
-            thumb_width: 0,
-            thumb_height: 0,
-            thumb_bgra: Arc::from([]),
-        }
-    }
-}
-
 /// Payload type stored in a privacy-filtered clipboard entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2094,15 +2216,6 @@ impl Default for ClipboardEntry {
     }
 }
 
-/// Output event captured from OBS WebSocket v5 (`EventSubscription::Outputs`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ObsOutputEvent {
-    ReplaySaved { path: String },
-    RecordingStopped { path: String },
-    RecordingStarted,
-    ReplayBufferState(bool),
-}
-
 /// Running window / pinned item shown on the floating App Dock.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockAppItem {
@@ -2118,6 +2231,13 @@ pub struct DockAppItem {
     pub app_id: String,
     #[serde(default)]
     pub display_name: String,
+    /// What opens this window again when its program alone would not: a quoted command line or a
+    /// shortcut. Empty for ordinary apps.
+    #[serde(default)]
+    pub relaunch: String,
+    /// Icon file or shortcut that shows this window better than its program does.
+    #[serde(default)]
+    pub icon_path: String,
 }
 
 /// Current phase of the productivity Pomodoro timer.
@@ -2194,7 +2314,6 @@ pub enum LauncherCategory {
     Folder,
     Terminal,
     Vpn,
-    Obs,
     AudioDevice,
     Quicklink,
     Snippet,
@@ -2202,7 +2321,6 @@ pub enum LauncherCategory {
     Lens,
     Settings,
     Game,
-    Media,
 }
 
 impl LauncherCategory {
@@ -2221,7 +2339,6 @@ impl LauncherCategory {
             Self::Folder => "DIR",
             Self::Terminal => "TERM",
             Self::Vpn => "VPN",
-            Self::Obs => "OBS",
             Self::AudioDevice => "AUD",
             Self::Quicklink => "WEB",
             Self::Snippet => "SNIP",
@@ -2229,7 +2346,6 @@ impl LauncherCategory {
             Self::Lens => "LENS",
             Self::Settings => "SET",
             Self::Game => "GAME",
-            Self::Media => "MEDIA",
         }
     }
 
@@ -2248,7 +2364,6 @@ impl LauncherCategory {
             Self::Folder => "Folder",
             Self::Terminal => "Terminal",
             Self::Vpn => "VPN",
-            Self::Obs => "OBS",
             Self::AudioDevice => "Audio",
             Self::Quicklink => "Quicklink",
             Self::Snippet => "Snippet",
@@ -2256,7 +2371,6 @@ impl LauncherCategory {
             Self::Lens => "Screen Lens",
             Self::Settings => "Settings",
             Self::Game => "Game",
-            Self::Media => "Media",
         }
     }
 }
@@ -2278,15 +2392,9 @@ pub enum LauncherAction {
     OpenTerminal { terminal: Option<String>, cwd: Option<String>, admin: bool },
     OpenFileManager { manager: Option<String>, path: String },
     StartEverything,
-    ObsToggleReplay,
-    ObsSaveReplay,
-    ObsToggleRecord,
-    ObsToggleOverlay,
-    ObsLaunch(Option<String>),
     VpnToggle(String),
     LaunchLocalSend,
     RefreshAiUsage,
-    RefreshCalendars,
     SwitchAudioOutput(String),
     OpenUrl(String),
     LaunchAppAdmin { path: String },
@@ -2294,6 +2402,7 @@ pub enum LauncherAction {
     LensColorPick,
     ToggleWinKey,
     OpenSettings,
+    DisplaySettings,
     ManageWidgets,
     LaunchGame(String),
     OpenSystemSetting(String),
@@ -2303,8 +2412,6 @@ pub enum LauncherAction {
     ToggleWindowsTheme,
     SetDisplayRefresh { device: String, hz: u32 },
     ToggleDock,
-    ConvertMedia { path: String, format: String },
-    CopyMediaFile(String),
     /// Win+W picker row: bring this top-level window (raw `HWND`) to the front. Session only.
     #[serde(skip)]
     FocusWindow(isize),
@@ -2358,29 +2465,16 @@ pub struct SettingSpec {
     pub elevated_note: Option<&'static str>,
 }
 
-/// Dirty flags emitted when settings or config reload changes active behavior.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ConfigChangeSet {
-    pub theme_or_tokens: bool,
-    pub bar_layout: bool,
-    pub hotkeys: bool,
-    pub desktop_or_hooks: bool,
-    pub dock_or_corners: bool,
-    pub media: bool,
-    pub gaming_or_obs: bool,
-    pub needs_restart_note: bool,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn slate_is_default_theme_and_cycles_all() {
-        assert_eq!(ThemeName::default(), ThemeName::Slate);
-        assert_eq!(ThemeName::all().len(), 8);
+    fn hearth_is_default_theme_and_cycles_all() {
+        assert_eq!(ThemeName::default(), ThemeName::Hearth);
+        assert_eq!(ThemeName::all().len(), 11);
         let mut t = ThemeName::Slate;
-        for _ in 0..8 {
+        for _ in ThemeName::all() {
             t = t.next();
         }
         assert_eq!(t, ThemeName::Slate);
@@ -2391,14 +2485,60 @@ mod tests {
     }
 
     #[test]
+    fn tokens_apply_accent_and_keep_light_surfaces_readable() {
+        let mut cfg = Config { theme: ThemeName::Snow, ..Config::default() };
+        let base = DesignTokens::from_config(&cfg);
+        assert_eq!(base.palette.accent, ThemeName::Snow.palette().accent);
+        cfg.appearance.accent = AccentChoice::Custom;
+        cfg.appearance.custom_accent = "#E0457B".into();
+        let t = DesignTokens::from_config(&cfg);
+        assert_eq!((t.palette, t.selected_bg, t.on_accent), {
+            let r = cfg.resolved_theme();
+            (r.palette, r.selected_bg, r.on_accent)
+        });
+        assert_ne!(t.palette.accent, base.palette.accent);
+        assert_eq!(cfg.theme_palette().accent, t.palette.accent);
+        // Light themes never go true-black (OLED) or see-through (Glass at minimum opacity).
+        for style in [SurfaceStyle::Oled, SurfaceStyle::Glass, SurfaceStyle::Matte] {
+            cfg.appearance.surface_style = style;
+            cfg.opacity = 0.5;
+            let p = DesignTokens::from_config(&cfg).palette;
+            assert!(p.panel_bg & 0xFF >= 0xF0 && p.bar_bg & 0xFF >= 0xE6, "{style:?}");
+            assert_eq!(p.panel_bg >> 8, ThemeName::Snow.palette().panel_bg >> 8, "{style:?}");
+        }
+        // Dark themes keep the true-black OLED surface.
+        cfg.theme = ThemeName::Glacier;
+        cfg.appearance.surface_style = SurfaceStyle::Oled;
+        assert_eq!(DesignTokens::from_config(&cfg).palette.bar_bg, 0x000000F5);
+    }
+
+    #[test]
+    fn appearance_accent_round_trips_and_tolerates_bad_values() {
+        let mut cfg = Config::default();
+        assert_eq!((cfg.appearance.accent, cfg.appearance.custom_accent.as_str()), (AccentChoice::Theme, DEFAULT_CUSTOM_ACCENT));
+        (cfg.theme, cfg.appearance.accent, cfg.appearance.custom_accent) = (ThemeName::Snow, AccentChoice::Custom, "#123ABC".into());
+        let txt = toml::to_string(&cfg).unwrap();
+        assert!(txt.contains("theme = \"snow\"") && txt.contains("accent = \"custom\"") && txt.contains("custom_accent = \"#123ABC\""));
+        let back: Config = toml::from_str(&txt).unwrap();
+        assert_eq!((back.theme, back.appearance.accent, back.appearance.custom_accent.as_str()), (ThemeName::Snow, AccentChoice::Custom, "#123ABC"));
+        let odd: Config = toml::from_str("theme = \"glacier\"\n[appearance]\naccent = 7\n").unwrap();
+        assert_eq!((odd.theme, odd.appearance.accent, odd.appearance.custom_accent.as_str()), (ThemeName::Glacier, AccentChoice::Theme, DEFAULT_CUSTOM_ACCENT));
+        let future: Config = toml::from_str("[appearance]\naccent = \"neon\"\ncustom_accent = \"zz\"\n").unwrap();
+        assert_eq!(future.appearance.accent, AccentChoice::Theme);
+        assert_eq!(DesignTokens::from_config(&future).palette, ThemeName::Hearth.palette());
+    }
+
+    #[test]
     fn hub_tab_gaming_and_obs_deserialize() {
         let gaming: HubTab = serde_json::from_str("\"gaming\"").unwrap();
         let obs_legacy: HubTab = serde_json::from_str("\"obs_gaming\"").unwrap();
         let obs: HubTab = serde_json::from_str("\"obs\"").unwrap();
         assert_eq!(gaming, HubTab::Gaming);
-        assert_eq!(obs_legacy, HubTab::Obs);
-        assert_eq!(obs, HubTab::Obs);
-        assert_eq!(HubTab::ALL.len(), 10);
+        assert_eq!(obs_legacy, HubTab::Gaming);
+        assert_eq!(obs, HubTab::Gaming);
+        assert_eq!(HubTab::ALL.len(), 9);
+        let corner: CornerAction = serde_json::from_str("\"obs\"").unwrap();
+        assert_eq!(corner, CornerAction::Gaming);
     }
 
     #[test]
@@ -2409,19 +2549,31 @@ edge = "top"
 bar_height = 28
 theme = "obsidian"
 launcher_hotkey = "Alt+Space"
+calendar_feeds = [{ name = "Work", kind = "dayforce", source = "https://example.invalid/a.ics" }]
+
+[obs]
+port = 4455
+
+[media]
+discord_limit_mb = 8
+watch_obs = true
+replay_toast_secs = 6
+
+[apps]
+files_internal = true
 "#;
+        // Retired keys (OBS, calendars, media library, Aether apps) still load.
         let cfg: Config = toml::from_str(old).unwrap();
         assert_eq!(cfg.theme, ThemeName::Obsidian);
         assert_eq!(cfg.preferred_terminal, "wt.exe");
-        assert_eq!(cfg.preferred_file_manager, "explorer.exe");
+        assert_eq!(cfg.preferred_file_manager, "auto");
         assert!(cfg.animations_enabled);
         assert!(cfg.auto_discover_t3_caches);
         assert!(!cfg.favorite_folders.is_empty());
-        assert_eq!(cfg.obs.port, 4455);
         assert_eq!(cfg.desktop.taskbar_mode, TaskbarMode::Untouched);
         assert!(!cfg.hot_corners.enabled);
         assert!(!cfg.dock.enabled);
-        assert_eq!(cfg.media.discord_limit_mb, 10);
+        assert!(cfg.media.watch_downloads);
         assert!(!cfg.media.clipboard_disk_cache);
         let tokens = DesignTokens::from_config(&cfg);
         assert!(tokens.corner_radius <= 16.0);
@@ -2442,7 +2594,6 @@ launcher_hotkey = "Alt+Space"
         assert_eq!(LauncherCategory::Terminal.tag(), "TERM");
         assert_eq!(LauncherCategory::Settings.tag(), "SET");
         assert_eq!(LauncherCategory::Game.tag(), "GAME");
-        assert_eq!(LauncherCategory::Media.tag(), "MEDIA");
     }
 
     fn win(id: &str, kind: &str, mins: u32, used: f32, reset: Option<&str>) -> AiWindowLimit {
@@ -2551,13 +2702,11 @@ launcher_hotkey = "Alt+Space"
         assert!(OsSurfaceState::from_config(&toml::from_str::<Config>("").unwrap()).all_off());
 
         assert_eq!(c.monitor, MonitorTarget::Primary);
-        assert_eq!(c.preferred_file_manager, "explorer.exe");
+        assert_eq!(c.preferred_file_manager, "auto");
         assert!(c.everything_exe.is_empty() && c.game_executables.is_empty());
-        assert_eq!(c.obs.game_profiles.len(), 1);
-        assert_eq!(c.obs.game_profiles[0].name, "Default Game Replay (30s)");
         assert_eq!(c.pinned_apps, ["explorer.exe", "wt.exe", "ms-settings:"]);
         assert!(c.favorite_folders.iter().all(|f| f.name != "AetherShell"));
-        assert!(c.dock.trash && c.dock.stacks && c.dock.auto_hide);
+        assert!(!c.dock.trash && c.dock.stacks && c.dock.auto_hide);
         assert_eq!((c.config_version, c.bar_layout.version), (CONFIG_VERSION, BAR_LAYOUT_VERSION));
         // No developer checkout path is baked into the defaults.
         // `Debug` escapes `\` as `\\`; normalize separators before matching.
@@ -2618,7 +2767,7 @@ id = "clock"
         use BarModuleId::*;
         assert_eq!(visible(BarZone::Left), [Launcher, AppTitle, Focus]);
         assert_eq!(visible(BarZone::Center), [Clock, Island]);
-        assert_eq!(visible(BarZone::Right), [Gaming, Obs, Captures, TrayPeek, StatusCluster]);
+        assert_eq!(visible(BarZone::Right), [Gaming, Unknown("obs".into()), Captures, TrayPeek, StatusCluster]);
         assert!(v5.modules.iter().filter(|m| m.id.is_telemetry()).all(|m| !m.visible));
         // Every v4 module is still listed so the composer can re-enable it.
         assert!(v4.modules.iter().all(|m| v5.modules.iter().any(|n| n.id == m.id)));
@@ -2631,20 +2780,27 @@ id = "clock"
     }
 
     #[test]
-    fn v51_layout_is_the_default_and_lists_every_module() {
+    fn v51_layout_is_unchanged_and_workspace_adds_only_optional_shortcuts() {
         use BarModuleId::*;
         let v51 = BarLayoutConfig::v51_default();
         assert_eq!(BarLayoutConfig::default(), v51);
-        assert_eq!((v51.version, v51.modules.len(), BAR_LAYOUT_VERSION), (6, 23, 6));
+        assert_eq!((v51.version, v51.modules.len(), BAR_LAYOUT_VERSION), (6, 21, 6));
         assert_eq!(v51.quick_action, QuickActionPref::Auto);
         assert_eq!(visible_ids(&v51, BarZone::Left), [Launcher, AppTitle]);
         assert_eq!(visible_ids(&v51, BarZone::Center), [Clock, QuickAction, Island]);
         assert_eq!(visible_ids(&v51, BarZone::Right), [Gaming, TrayPeek, StatusCluster]);
         let clock = v51.modules.iter().find(|m| m.id == Clock).unwrap();
         assert_eq!(clock.display_mode, BarDisplayMode::TextOnly);
-        // Every named id appears exactly once.
+        let workspace = BarLayoutConfig::workspace();
+        assert_eq!(visible_ids(&workspace, BarZone::Left), [Launcher, Spotlight, WindowPicker, AppTitle]);
+        assert_eq!(visible_ids(&workspace, BarZone::Center), [QuickAction, Island, QuickNote]);
+        assert_eq!(visible_ids(&workspace, BarZone::Right), [Gaming, TrayPeek, StatusCluster, Clock, ShowDesktop]);
+        assert_eq!(workspace.modules.len(), v51.modules.len() + BarLayoutConfig::SHORTCUTS.len());
+        let back: BarLayoutConfig = toml::from_str(&toml::to_string(&workspace).unwrap()).unwrap();
+        assert_eq!(back, workspace);
         for (key, id) in BarModuleId::NAMED.iter() {
-            assert_eq!(v51.modules.iter().filter(|m| m.id == *id).count(), 1, "{key}");
+            assert_eq!(workspace.modules.iter().filter(|m| m.id == *id).count(), 1, "{key}");
+            assert_eq!(v51.modules.iter().any(|m| m.id == *id), !BarLayoutConfig::SHORTCUTS.contains(id));
             assert_eq!(BarModuleId::from_key(key), *id);
         }
         assert!(v51.modules.iter().filter(|m| m.id.is_telemetry()).all(|m| !m.visible));

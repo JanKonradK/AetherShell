@@ -61,14 +61,13 @@ pub fn apply_rank(change: &OsChange) -> u8 {
         | OsChange::ShellChords(_)
         | OsChange::ReplaceOsd(_)
         | OsChange::SettingsWinI(_)
-        | OsChange::FilesWinE(_)
         | OsChange::WmTilingChords(_) => 1,
         OsChange::WinNButton(_) | OsChange::HotCorners(_) | OsChange::Dock(_) => 2,
         OsChange::HideDesktopIcons(_) => 3,
         OsChange::BarAllMonitors(_) => 4,
         OsChange::TaskbarMode(_) => 5,
         OsChange::HardLock(true) | OsChange::FreezeStart(true) | OsChange::FreezeSearch(true) | OsChange::FreezeWidgets(true) => 6,
-        OsChange::FilesInternal(_) | OsChange::WmEnabled(_) => 7,
+        OsChange::WmEnabled(_) => 7,
         OsChange::ClipboardDiskCache(_) => 8,
     }
 }
@@ -172,10 +171,8 @@ fn apply_change(change: OsChange) -> Result<(), String> {
         OsChange::HardLock(_) | OsChange::FreezeStart(_) | OsChange::FreezeSearch(_) | OsChange::FreezeWidgets(_) => {
             app::sync_shell_guard()
         }
-        OsChange::SettingsWinI(_) | OsChange::FilesWinE(_) | OsChange::WmTilingChords(_) => app::sync_win_key(),
+        OsChange::SettingsWinI(_) | OsChange::WmTilingChords(_) => app::sync_win_key(),
         OsChange::WmEnabled(_) => app::sync_wm(),
-        // Read live from config by Hub/Dock/Lens.
-        OsChange::FilesInternal(_) => {}
     }
     Ok(())
 }
@@ -220,8 +217,6 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
         OsChange::FreezeSearch(v) => cfg.shell.freeze_search = v,
         OsChange::FreezeWidgets(v) => cfg.shell.freeze_widgets = v,
         OsChange::SettingsWinI(v) => cfg.apps.settings_win_i = v,
-        OsChange::FilesWinE(v) => cfg.apps.files_win_e = v,
-        OsChange::FilesInternal(v) => cfg.apps.files_internal = v,
         OsChange::WmEnabled(v) => cfg.wm.enabled = v,
         OsChange::WmTilingChords(v) => cfg.wm.tiling_chords = v,
         // Same monitor memory as `OsSurfaceState::apply_to` (T4).
@@ -317,8 +312,6 @@ mod tests {
             freeze_search: true,
             freeze_widgets: true,
             settings_win_i: true,
-            files_win_e: true,
-            files_internal: true,
             wm_enabled: true,
             wm_tiling_chords: true,
         };
@@ -382,7 +375,7 @@ mod tests {
     #[test]
     fn apply_rank_matches_the_v60_table_and_diff_is_sorted() {
         use OsChange as C;
-        let table: [(C, u8); 23] = [
+        let table: [(C, u8); 21] = [
             (C::HardLock(false), 0),
             (C::FreezeStart(false), 0),
             (C::FreezeSearch(false), 0),
@@ -392,7 +385,6 @@ mod tests {
             (C::ShellChords(true), 1),
             (C::ReplaceOsd(true), 1),
             (C::SettingsWinI(true), 1),
-            (C::FilesWinE(true), 1),
             (C::WmTilingChords(false), 1),
             (C::WinNButton(true), 2),
             (C::HotCorners(true), 2),
@@ -404,7 +396,6 @@ mod tests {
             (C::FreezeStart(true), 6),
             (C::FreezeSearch(true), 6),
             (C::FreezeWidgets(true), 6),
-            (C::FilesInternal(true), 7),
             (C::WmEnabled(true), 7),
         ];
         for (c, rank) in table {
@@ -429,14 +420,12 @@ mod tests {
             freeze_search: true,
             freeze_widgets: true,
             settings_win_i: true,
-            files_win_e: true,
-            files_internal: true,
             wm_enabled: true,
             wm_tiling_chords: true,
         };
         let off = OsSurfaceState::default();
         for changes in [off.diff(&full), full.diff(&off)] {
-            assert_eq!(changes.len(), 20);
+            assert_eq!(changes.len(), 18);
             let ranks: Vec<u8> = changes.iter().map(apply_rank).collect();
             assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{changes:?}");
             assert_eq!(ordered(&changes), changes);

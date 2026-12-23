@@ -6,7 +6,6 @@ use aether_types::{Config, LauncherAction, LauncherCategory, LauncherItem};
 
 use crate::calc;
 use crate::fuzzy::score_match;
-use crate::media;
 
 /// Active input mode pill inferred from the launcher query prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,14 +332,12 @@ pub fn actions_for(item: &LauncherItem, cfg: &Config) -> Vec<(String, LauncherAc
         LauncherAction::OpenSystemSetting(uri) => {
             out.push(("Copy settings link".into(), LauncherAction::CopyText(uri.clone())));
         }
-        LauncherAction::CopyMediaFile(path) => {
-            out.push(("Open".into(), LauncherAction::OpenPath(path.clone())));
-            out.push(("Open file location".into(), LauncherAction::RevealPath(path.clone())));
-            out.extend(media::convert_formats(path).map(|f| {
-                let action = LauncherAction::ConvertMedia { path: path.clone(), format: f.into() };
-                (format!("Convert to {}", f.to_uppercase()), action)
-            }));
-            out.push(("Copy full path".into(), LauncherAction::CopyText(path.clone())));
+        // Opt-in, one UAC prompt now so later launches of this game skip it (see SECURITY.md).
+        LauncherAction::LaunchGame(target) if item.subtitle.contains(crate::GAME_ADMIN_MARK) => {
+            out.push((
+                "Launch without admin prompt (one-time setup)".into(),
+                LauncherAction::RunCommand(format!("{}{target}", crate::GAME_PROMPT_FREE_PREFIX)),
+            ));
         }
         _ => {}
     }

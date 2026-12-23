@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use aether_types::{
     AiUsageSnapshot, Config, ControlCenterSnapshot, ControlCommand, DesignTokens, LauncherAction, LauncherWidgetItem,
-    LauncherWidgetsConfig, PomodoroPhase, PomodoroSnapshot, ScheduleSnapshot,
+    LauncherWidgetsConfig, PomodoroPhase, PomodoroSnapshot,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -97,14 +97,12 @@ impl Row {
 /// Live data behind the cards of one frame.
 #[derive(Debug, Clone, Default)]
 pub struct WidgetData {
-    pub schedule: Arc<ScheduleSnapshot>,
     pub cc: Arc<ControlCenterSnapshot>,
     pub pomo: PomodoroSnapshot,
     pub ai: Arc<AiUsageSnapshot>,
     /// Unix seconds.
     pub now: i64,
     pub focus_mins: u32,
-    pub has_calendars: bool,
     pub has_ai_accounts: bool,
 }
 
@@ -112,31 +110,26 @@ impl WidgetData {
     /// Copies the shared snapshots, one lock at a time.
     pub fn read(cfg: &Config) -> Self {
         let sh = app::shared();
-        let schedule = sh.schedule.lock().clone();
         let cc = sh.control.lock().clone();
         let pomo = sh.pomodoro_snapshot();
         let ai = sh.ai.lock().clone();
         Self {
-            schedule,
             cc,
             pomo,
             ai,
             now: chrono::Utc::now().timestamp(),
             focus_mins: cfg.pomodoro_focus_mins.max(1),
-            has_calendars: !cfg.calendar_feeds.is_empty(),
             has_ai_accounts: !cfg.ai_accounts.is_empty(),
         }
     }
 
     pub fn card(&self, id: WidgetId, width: f32) -> WidgetCard {
         let snap = WidgetSnapshots {
-            schedule: &self.schedule,
             cc: &self.cc,
             pomo: &self.pomo,
             ai: &self.ai,
             now: self.now,
             focus_mins: self.focus_mins,
-            has_calendars: self.has_calendars,
             has_ai_accounts: self.has_ai_accounts,
         };
         build_card(id, &snap, width)
@@ -148,7 +141,7 @@ impl WidgetData {
 
     /// Footer glance without what a card of this page already says.
     pub fn glance(&self, row: &Row) -> Option<Glance> {
-        filter_glance(glance(&self.schedule, &self.ai, self.now), &row.shown())
+        filter_glance(glance(&self.ai), &row.shown())
     }
 
     /// A visible countdown moves.

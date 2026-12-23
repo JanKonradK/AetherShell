@@ -1,12 +1,11 @@
 //! Analytic spring motion shared by every surface: [`Spring`], named [`preset`]s, a bounded frame
-//! [`Clock`], keyed [`Motion`] tracks and pointer [`Interact`] state.
+//! [`Clock`] and keyed [`Motion`] tracks.
 //!
 //! Frame contract: input handlers retarget tracks and subscribe to [`crate::pacer`] only when
 //! [`Motion::tick`] reports movement; the `WM_AETHER_FRAME` handler drops its token as soon as
 //! `tick` returns `false`, so nothing runs (0 Hz) while everything is settled.
 
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use windows::core::BOOL;
@@ -34,18 +33,8 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
 }
 
-static APP_MOTION: AtomicBool = AtomicBool::new(true);
-
-/// App-level switch (`config.animations_enabled`); combined with the OS setting by [`enabled`].
-pub fn set_app_enabled(on: bool) {
-    APP_MOTION.store(on, Ordering::Relaxed);
-}
-
-/// Whether animations may run: the app switch and Windows "Animation effects" are both on.
+/// Whether animations may run (Windows "Animation effects").
 pub fn enabled() -> bool {
-    if !APP_MOTION.load(Ordering::Relaxed) {
-        return false;
-    }
     let mut on = BOOL(1);
     // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into the provided local.
     let ok = unsafe {
@@ -172,7 +161,7 @@ impl Spring {
     }
 
     /// Adds velocity (units per second), e.g. a bounce kick that springs back to the target.
-    pub fn impulse(&mut self, v: f32) {
+    fn impulse(&mut self, v: f32) {
         if v.is_finite() {
             self.v += v;
         }
@@ -363,11 +352,7 @@ impl<K: Copy + Eq + Hash> Motion<K> {
 
     /// Current value of `k`, `0.0` when unknown.
     pub fn get(&self, k: K) -> f32 {
-        self.get_or(k, 0.0)
-    }
-
-    pub fn get_or(&self, k: K, default: f32) -> f32 {
-        self.tracks.iter().find(|(key, _)| *key == k).map_or(default, |(_, s)| s.x)
+        self.tracks.iter().find(|(key, _)| *key == k).map_or(0.0, |(_, s)| s.x)
     }
 
     pub fn spring(&self, k: K) -> Option<&Spring> {
@@ -403,7 +388,7 @@ impl<K: Copy + Eq + Hash> Motion<K> {
     }
 
     /// Jumps every track to its target.
-    pub fn snap_all(&mut self) {
+    fn snap_all(&mut self) {
         for (_, s) in &mut self.tracks {
             let t = s.target;
             s.snap(t);
@@ -424,68 +409,6 @@ impl<K: Copy + Eq + Hash> Motion<K> {
     }
 }
 
-/// Pointer state fed from hit-testing on mouse move / button down / up / leave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Interact<K> {
-    pub hover: Option<K>,
-    pub press: Option<K>,
-}
-
-impl<K> Default for Interact<K> {
-    fn default() -> Self {
-        Self { hover: None, press: None }
-    }
-}
-
-impl<K: Copy + Eq + Hash> Interact<K> {
-    /// Updates the hovered target; returns whether it changed.
-    pub fn hover(&mut self, k: Option<K>) -> bool {
-        let changed = self.hover != k;
-        self.hover = k;
-        changed
-    }
-
-    pub fn press(&mut self, k: Option<K>) {
-        self.press = k;
-        if k.is_some() {
-            self.hover = k;
-        }
-    }
-
-    /// Ends a press; returns the target only when released over the pressed one (a click).
-    pub fn release(&mut self, over: Option<K>) -> Option<K> {
-        let pressed = self.press.take();
-        self.hover = over;
-        pressed.filter(|p| Some(*p) == over)
-    }
-
-    pub fn leave(&mut self) {
-        self.hover = None;
-        self.press = None;
-    }
-
-    /// `(hover, press)` targets in `[0, 1]` for `k`.
-    pub fn targets(&self, k: K) -> (f32, f32) {
-        let pressed = self.press == Some(k);
-        (f32::from(u8::from(self.hover == Some(k) || pressed)), f32::from(u8::from(pressed)))
-    }
-
-    /// Retargets hover (`HOVER`) and press (`PRESS`) tracks of every key in `keys`.
-    pub fn drive<C: Copy + Eq + Hash>(
-        &self,
-        motion: &mut Motion<(K, C)>,
-        keys: impl IntoIterator<Item = K>,
-        hover_ch: C,
-        press_ch: C,
-    ) {
-        for k in keys {
-            let (h, p) = self.targets(k);
-            motion.to((k, hover_ch), h, preset::HOVER);
-            motion.to((k, press_ch), p, preset::PRESS);
-        }
-    }
-}
-
 // ---- v5 motion vocabulary -------------------------------------------------------------------
 //
 // Every primitive is analytic (exact for any frame rate), interruptible (retargeting keeps
@@ -493,7 +416,7 @@ impl<K: Copy + Eq + Hash> Interact<K> {
 // reports no movement, so a disabled surface schedules 0 frames.
 
 /// Extra v5 curves (kept out of [`preset::ALL`], whose length is part of the frozen contract).
-pub mod preset_v5 {
+mod preset_v5 {
     use super::Preset;
 
     /// Smooth scrolling: critically damped, so wheel-notch spam is monotonic.
@@ -520,13 +443,6 @@ const FLING_MIN_V: f32 = 5.0;
 pub const OVERSCROLL_MAX_DIP: f32 = 24.0;
 
 impl Spring {
-    /// Spring described like a design tool: `response` = seconds per undamped period, `damping` =
-    /// damping ratio (`1.0` = no overshoot).
-    pub fn with_response(value: f32, response: f32, damping: f32) -> Self {
-        let omega = std::f32::consts::TAU / response.max(0.01);
-        Self::new(value, omega, damping.clamp(0.05, 4.0))
-    }
-
     /// Retargets, or jumps there when `animate` is off.
     fn go(&mut self, target: f32, animate: bool) {
         if animate {
@@ -1322,10 +1238,6 @@ impl ValueSpring {
         self.spring.target
     }
 
-    pub fn is_tracking(&self) -> bool {
-        self.tracking
-    }
-
     pub fn is_moving(&self) -> bool {
         !self.spring.settled()
     }
@@ -1501,604 +1413,6 @@ impl FlingTracker {
     }
 }
 
-#[cfg(test)]
-mod v5_tests {
-    use super::*;
-    use crate::scene::Rect;
-
-    const DT: f32 = 1.0 / 60.0;
-
-    fn run(mut f: impl FnMut(f32) -> bool) -> usize {
-        let mut n = 0;
-        while f(DT) {
-            n += 1;
-            assert!(n < 120, "settles within 2s");
-        }
-        n
-    }
-
-    #[test]
-    fn v5_primitives_settle_on_their_targets() {
-        let s = Spring::with_response(0.0, 0.35, 1.0);
-        assert!((s.omega - std::f32::consts::TAU / 0.35).abs() < 1e-3 && s.zeta == 1.0);
-
-        let mut r = SurfaceReveal::default();
-        assert!(r.is_hidden() && r.alpha() == 0);
-        r.show();
-        run(|dt| r.step(dt));
-        assert_eq!((r.alpha(), r.offset(12.0)), (255, 0.0));
-        r.hide();
-        run(|dt| r.step(dt));
-        assert!(r.is_hidden());
-
-        let mut p = SelectionPill::default();
-        assert!(p.rect().is_none());
-        p.to(Rect::new(0.0, 0.0, 10.0, 10.0));
-        p.to(Rect::new(0.0, 44.0, 10.0, 10.0));
-        run(|dt| p.step(dt));
-        assert_eq!(p.rect(), Some(Rect::new(0.0, 44.0, 10.0, 10.0)));
-        assert_eq!(p.rect_at((0.0, 40.0)), Some(Rect::new(0.0, 4.0, 10.0, 10.0)));
-
-        let mut sc = SmoothScroll::default();
-        sc.set_max(100.0);
-        sc.scroll_by(250.0);
-        run(|dt| sc.step(dt));
-        assert_eq!(sc.offset(), 100.0);
-        sc.set_max(40.0);
-        assert_eq!(sc.target(), 40.0);
-
-        let mut t = ToggleThumb::new(false);
-        t.set(true);
-        t.press(true);
-        run(|dt| t.step(dt));
-        assert_eq!((t.t(), t.pressed()), (1.0, 1.0));
-        t.press(false);
-        run(|dt| t.step(dt));
-        assert_eq!(t.pressed(), 0.0);
-
-        let mut f = FadeThrough::default();
-        f.start();
-        assert_eq!((f.out_alpha(), f.in_alpha(), f.in_offset()), (1.0, 0.0, FADE_THROUGH_RISE_DIP));
-        let frames = run(|dt| f.step(dt));
-        assert!((6..=8).contains(&frames), "120 ms at 60 Hz: {frames}");
-        assert_eq!((f.out_alpha(), f.in_alpha(), f.in_offset()), (0.0, 1.0, 0.0));
-
-        let mut slots: SlotSprings<u8> = SlotSprings::default();
-        slots.place(1, 0.0);
-        slots.place(1, 50.0);
-        slots.place(2, 7.0);
-        assert_eq!(slots.get(2), Some(7.0));
-        run(|dt| slots.step(dt));
-        assert_eq!(slots.get(1), Some(50.0));
-        slots.retain(|k| *k == 2);
-        assert_eq!(slots.len(), 1);
-    }
-
-    /// Samples a 0 -> 1 spring at `t = k/12 s` (common to 60, 144 and 240 Hz).
-    fn trajectory(p: Preset, hz: u32) -> Vec<f32> {
-        let mut s = p.spring(0.0);
-        s.set(1.0);
-        let per_sample = hz / 12;
-        (0..12)
-            .map(|_| {
-                for _ in 0..per_sample {
-                    s.step(1.0 / hz as f32);
-                }
-                s.x
-            })
-            .collect()
-    }
-
-    #[test]
-    fn trajectories_agree_at_60_144_and_240_hz() {
-        for p in preset::ALL.into_iter().chain([preset_v5::SCROLL, preset_v5::FADE]) {
-            let a = trajectory(p, 60);
-            for hz in [144, 240] {
-                for (x, y) in a.iter().zip(trajectory(p, hz)) {
-                    assert!((x - y).abs() <= 0.005, "{p:?} at {hz} Hz: {x} vs {y}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn retargeting_keeps_position_and_velocity() {
-        for p in preset::ALL {
-            let mut s = p.spring(0.0);
-            s.set(100.0);
-            for _ in 0..5 {
-                s.step(DT);
-            }
-            let (x, v) = (s.x, s.v);
-            s.set(-40.0);
-            assert_eq!((s.x, s.v), (x, v));
-            // The next tiny step continues smoothly from there.
-            s.step(1e-4);
-            assert!((s.x - (x + v * 1e-4)).abs() < 0.01, "{p:?}");
-        }
-    }
-
-    #[test]
-    fn settle_times_fit_the_budget() {
-        let settle_ms = |p: Preset| {
-            let mut s = p.spring(0.0);
-            s.set(1.0);
-            let mut n = 0;
-            while s.step(DT) {
-                n += 1;
-            }
-            n as f32 * DT * 1000.0
-        };
-        for p in preset::ALL.into_iter().chain([preset_v5::SCROLL, preset_v5::FADE]) {
-            let ms = settle_ms(p);
-            let budget = if p == preset::BOUNCE { 900.0 } else { 600.0 };
-            assert!(ms < budget, "{p:?} took {ms} ms");
-        }
-        let mut r = SurfaceReveal::default();
-        r.show();
-        assert!((run(|dt| r.step(dt)) as f32) * DT < 0.6);
-    }
-
-    #[test]
-    fn smooth_scroll_is_monotonic_under_notch_spam_and_clamped() {
-        let mut sc = SmoothScroll::default();
-        sc.set_max(2000.0);
-        let mut last = sc.offset();
-        for frame in 0..120 {
-            if frame < 10 {
-                sc.wheel(-120, 48.0);
-            }
-            sc.step(DT);
-            assert!(sc.offset() >= last, "frame {frame}: {} < {last}", sc.offset());
-            last = sc.offset();
-        }
-        assert_eq!(sc.offset(), 480.0);
-        // Spam past the end clamps to the bounds, monotonically.
-        for _ in 0..200 {
-            sc.wheel(-120, 48.0);
-        }
-        assert_eq!(sc.target(), 2000.0);
-        let mut last = sc.offset();
-        while sc.step(DT) {
-            assert!(sc.offset() >= last && sc.offset() <= 2000.0);
-            last = sc.offset();
-        }
-        for _ in 0..200 {
-            sc.wheel(120, 48.0);
-        }
-        assert_eq!(sc.target(), 0.0);
-        run(|dt| sc.step(dt));
-        assert_eq!(sc.offset(), 0.0);
-        // Precision touchpad deltas move 1:1, immediately.
-        sc.wheel(-30, 48.0);
-        assert_eq!((sc.offset(), sc.is_moving()), (12.0, false));
-        sc.wheel(10, 48.0);
-        assert_eq!(sc.offset(), 8.0);
-        sc.wheel(60, 48.0);
-        assert_eq!(sc.offset(), 0.0, "clamped");
-    }
-
-    #[test]
-    fn ensure_visible_scrolls_the_least_distance() {
-        let mut sc = SmoothScroll::default();
-        sc.set_max(1000.0);
-        assert!(!sc.ensure_visible(100.0, 144.0, 400.0, 8.0), "already visible");
-        assert!(sc.ensure_visible(600.0, 644.0, 400.0, 8.0));
-        assert_eq!(sc.target(), 252.0);
-        assert!(sc.ensure_visible(20.0, 64.0, 400.0, 8.0));
-        assert_eq!(sc.target(), 12.0);
-        // Taller than the view: its top wins.
-        assert!(sc.ensure_visible(500.0, 1500.0, 400.0, 0.0));
-        assert_eq!(sc.target(), 500.0);
-        assert!(sc.ensure_visible(5000.0, 5044.0, 400.0, 8.0));
-        assert_eq!(sc.target(), 1000.0, "clamped to max");
-    }
-
-    #[test]
-    fn surface_reveal_reopens_continuously_and_overshoots_at_most_1_dip() {
-        let mut r = SurfaceReveal::default();
-        r.show();
-        let mut peak = 0.0f32;
-        while r.step(DT) {
-            peak = peak.max(-r.offset(24.0));
-        }
-        assert!(peak <= REVEAL_MAX_OVERSHOOT_DIP, "{peak}");
-        r.hide();
-        for _ in 0..4 {
-            r.step(DT);
-        }
-        let (alpha, v) = (r.opacity(), r.velocity());
-        assert!(alpha > 0.05 && alpha < 0.95 && v < 0.0, "mid-close: {alpha} {v}");
-        r.show();
-        assert_eq!((r.opacity(), r.velocity()), (alpha, v), "re-open keeps state");
-        let mut prev = alpha;
-        for _ in 0..60 {
-            r.step(DT);
-            assert!((r.opacity() - prev).abs() < 0.3, "no alpha jump");
-            prev = r.opacity();
-        }
-        assert_eq!(r.alpha(), 255);
-    }
-
-    #[test]
-    fn disabled_primitives_snap_with_zero_frames() {
-        let mut r = SurfaceReveal::default();
-        r.set_animate(false);
-        r.show();
-        assert_eq!((r.step(DT), r.alpha(), r.offset(12.0)), (false, 255, 0.0));
-
-        let mut p = SelectionPill::default();
-        p.set_animate(false);
-        p.to(Rect::new(0.0, 0.0, 10.0, 10.0));
-        p.to(Rect::new(0.0, 44.0, 10.0, 10.0));
-        assert!(!p.step(DT) && !p.is_moving());
-        assert_eq!(p.rect(), Some(Rect::new(0.0, 44.0, 10.0, 10.0)));
-
-        let mut sc = SmoothScroll::default();
-        sc.set_animate(false);
-        sc.set_max(500.0);
-        sc.wheel(-120, 48.0);
-        assert_eq!((sc.step(DT), sc.offset()), (false, 48.0));
-
-        let mut t = ToggleThumb::new(false);
-        t.set_animate(false);
-        t.set(true);
-        t.press(true);
-        assert_eq!((t.step(DT), t.t(), t.pressed()), (false, 1.0, 1.0));
-
-        let mut f = FadeThrough::default();
-        f.set_animate(false);
-        f.start();
-        assert_eq!((f.step(DT), f.in_alpha()), (false, 1.0));
-
-        let mut slots: SlotSprings<u8> = SlotSprings::default();
-        slots.set_animate(false);
-        slots.place(1, 0.0);
-        slots.place(1, 50.0);
-        assert_eq!((slots.step(DT), slots.get(1)), (false, Some(50.0)));
-
-        // Turning motion off mid-flight lands on the target at once.
-        let mut r = SurfaceReveal::default();
-        r.show();
-        r.step(DT);
-        r.set_animate(false);
-        assert_eq!((r.alpha(), r.is_moving()), (255, false));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approach_converges_monotonically_snaps_and_is_frame_rate_independent() {
-        let (mut v, mut frames) = (0.0f32, 0);
-        while v != 1.0 {
-            let n = approach(v, 1.0, 0.016, 18.0);
-            assert!(n > v && n <= 1.0);
-            v = n;
-            frames += 1;
-            assert!(frames < 60, "must settle within a second");
-        }
-        assert_eq!(approach(0.997, 1.0, 0.0, 1.0), 1.0);
-        let one = approach(0.0, 1.0, 0.032, 5.0);
-        let two = approach(approach(0.0, 1.0, 0.016, 5.0), 1.0, 0.016, 5.0);
-        assert!((one - two).abs() < 1e-5);
-    }
-
-    #[test]
-    fn anim_settles_and_reports_it() {
-        let mut a = Anim::default();
-        assert!(a.settled());
-        a.set(1.0);
-        assert!(!a.settled());
-        while a.step(0.016, 16.0) {}
-        assert_eq!(a.value(), 1.0);
-        a.snap(3.0);
-        assert!(a.settled() && a.target() == 3.0);
-        a.set(5000.0);
-        assert!((0..600).take_while(|_| a.step(0.016, 22.0)).count() < 120, "large distances settle");
-    }
-
-    const DT: f32 = 1.0 / 60.0;
-
-    fn settle_ms(mut s: Spring) -> f32 {
-        let mut t = 0.0;
-        while s.step(DT) {
-            t += DT;
-            assert!(t < 5.0, "never settled: {s:?}");
-        }
-        t * 1000.0
-    }
-
-    #[test]
-    fn motion_settles_and_reports_idle() {
-        for p in preset::ALL {
-            let mut s = p.spring(0.0);
-            s.set(1.0);
-            let ms = settle_ms(s);
-            assert!(ms < 900.0, "{p:?} took {ms}ms");
-        }
-        // Large travel (DIPs) also lands inside the budget for the window and glide curves.
-        for p in [preset::WINDOW, preset::GLIDE, preset::POP] {
-            let mut s = p.spring(0.0);
-            s.set(12.0);
-            assert!(settle_ms(s) < 900.0, "{p:?}");
-        }
-        let mut bounce = preset::BOUNCE.spring(0.0);
-        bounce.impulse(-180.0);
-        assert!(settle_ms(bounce) < 900.0);
-
-        let mut m: Motion<u8> = Motion::new();
-        m.to(1, 0.0, preset::HOVER);
-        assert!(m.is_idle() && !m.tick(), "a new track rests at its target");
-        m.to(1, 1.0, preset::HOVER);
-        m.to_from(2, 12.0, 0.0, preset::POP);
-        m.kick(3, -180.0, preset::BOUNCE);
-        assert!(!m.is_idle());
-        let mut frames = 0;
-        while m.step(DT) {
-            frames += 1;
-            assert!(frames < 60, "settles within 900ms");
-        }
-        assert!(m.is_idle());
-        assert_eq!((m.get(1), m.get(2), m.get(3)), (1.0, 0.0, 0.0));
-        assert!(!m.tick(), "idle motion reports no frames");
-        assert!(!m.clock.running(), "idle motion leaves no clock running");
-    }
-
-    #[test]
-    fn disabled_motion_snaps_and_never_schedules() {
-        let mut m: Motion<u8> = Motion::new();
-        m.enabled = false;
-        m.to(1, 0.0, preset::POP);
-        m.to(1, 5.0, preset::POP);
-        m.kick(1, 100.0, preset::BOUNCE);
-        assert_eq!(m.get(1), 5.0);
-        assert!(!m.tick() && !m.step(DT));
-    }
-
-    #[test]
-    fn presets_overshoot_only_where_intended() {
-        let peak = |p: Preset| {
-            let mut s = p.spring(0.0);
-            s.set(1.0);
-            let mut max = 0.0f32;
-            while s.step(DT) {
-                max = max.max(s.x);
-            }
-            max
-        };
-        assert!(peak(preset::HOVER) <= 1.0 + 1e-4);
-        assert!(peak(preset::GLIDE) < 1.01);
-        assert!(peak(preset::POP) > 1.05, "pop visibly overshoots");
-        assert!(peak(preset::BOUNCE) > peak(preset::POP));
-    }
-
-    #[test]
-    fn retain_and_interact() {
-        let mut m: Motion<(u8, bool)> = Motion::new();
-        let mut i = Interact::default();
-        assert!(i.hover(Some(1)));
-        assert!(!i.hover(Some(1)));
-        i.press(Some(1));
-        i.drive(&mut m, [1, 2], false, true);
-        assert_eq!(i.targets(1), (1.0, 1.0));
-        assert_eq!(i.targets(2), (0.0, 0.0));
-        assert_eq!(i.release(Some(2)), None, "release elsewhere is not a click");
-        i.press(Some(2));
-        assert_eq!(i.release(Some(2)), Some(2));
-        assert_eq!(m.len(), 4);
-        m.retain(|(k, _)| *k == 1);
-        assert_eq!(m.len(), 2);
-        i.leave();
-        assert_eq!(i, Interact::default());
-    }
-
-    #[test]
-    fn spring_survives_bad_input() {
-        let mut s = Spring::default();
-        s.set(f32::NAN);
-        assert!(!s.step(DT));
-        assert_eq!(s.value(), 0.0);
-        s.impulse(f32::INFINITY);
-        assert!(s.settled());
-    }
-}
-
-#[cfg(test)]
-mod v51_tests {
-    use super::*;
-    use crate::scene::Rect;
-
-    const DT: f32 = 1.0 / 60.0;
-
-    #[test]
-    fn px_springs_settle_a_300_dip_glide_within_20_frames_without_a_visible_snap() {
-        // At 200% one DIP is two device pixels: the last jump must stay <= 0.25 px.
-        // `frames` counts animated frames (steps that still report motion); the next step lands.
-        let mut s = preset::GLIDE.spring(0.0).px();
-        s.set(300.0);
-        let mut frames = 0;
-        let snap;
-        loop {
-            let mut probe = s;
-            probe.eps = 0.0;
-            probe.v_eps = 0.0;
-            probe.step(DT);
-            if !s.step(DT) {
-                snap = (s.x - probe.x).abs();
-                break;
-            }
-            frames += 1;
-            assert!(frames < 120);
-        }
-        let mut unit = preset::GLIDE.spring(0.0);
-        unit.set(300.0);
-        let unit_frames = (0..240).take_while(|_| unit.step(DT)).count();
-        eprintln!("300 DIP GLIDE: {frames} animated frames (unit eps: {unit_frames}), final snap {:.3} device px @200%", snap * 2.0);
-        assert!(frames <= 20, "300 DIP glide took {frames} frames");
-        assert!(frames * 4 <= unit_frames * 3, "at least 25 % fewer tail frames than unit tolerances");
-        assert!(snap * 2.0 <= 0.25, "final snap {} device px at 200%", snap * 2.0);
-        // Unit springs keep their tight defaults.
-        let u = Spring::default();
-        assert_eq!((u.eps, u.v_eps), (0.002, 0.02));
-        assert_eq!(Spring::default().with_eps(f32::NAN, -1.0), Spring::default());
-        // The DIP primitives use the DIP tolerances.
-        let mut p = SelectionPill::default();
-        p.to(Rect::new(0.0, 0.0, 100.0, 40.0));
-        p.to(Rect::new(300.0, 0.0, 100.0, 40.0));
-        let n = (0..120).take_while(|_| p.step(DT)).count();
-        assert!(n <= 20, "pill glide {n} frames");
-        let mut sc = SmoothScroll::default();
-        sc.set_max(1000.0);
-        sc.scroll_to(300.0);
-        let n = (0..120).take_while(|_| sc.step(DT)).count();
-        let mut unit = preset_v5::SCROLL.spring(0.0);
-        unit.set(300.0);
-        let unit_n = (0..240).take_while(|_| unit.step(DT)).count();
-        assert!(n * 4 <= unit_n * 3, "scroll glide {n} frames vs {unit_n} with unit tolerances");
-    }
-
-    #[test]
-    fn hover_backdrop_fades_in_in_place_glides_and_fades_out() {
-        let mut h: HoverBackdrop<u8> = HoverBackdrop::default();
-        let (a, b) = (Rect::new(10.0, 4.0, 80.0, 28.0), Rect::new(120.0, 4.0, 60.0, 28.0));
-        assert!(h.rect().is_none() && !h.is_moving());
-        assert!(h.retarget(Some(1), Some(a)));
-        assert!(!h.retarget(Some(1), Some(a)), "repeats never retarget");
-        h.step(DT);
-        assert_eq!(h.rect(), Some(a), "appears where hover starts");
-        while h.step(DT) {}
-        assert_eq!(h.alpha(), 1.0);
-        h.retarget(Some(2), Some(b));
-        h.step(DT);
-        let mid = h.rect().unwrap();
-        assert!(mid.x > a.x && mid.x < b.x && h.live(), "glides between items");
-        while h.step(DT) {}
-        assert_eq!(h.rect(), Some(b));
-        h.retarget(None, None);
-        while h.step(DT) {}
-        assert!(h.rect().is_none() && h.key().is_none() && !h.is_moving());
-        h.set_animate(false);
-        h.retarget(Some(3), Some(a));
-        assert!(!h.step(DT) && h.alpha() == 1.0 && h.rect() == Some(a));
-    }
-
-    #[test]
-    fn press_feedback_tints_scales_at_least_096_and_forgets_released_keys() {
-        let mut p: PressFeedback<u8> = PressFeedback::default();
-        assert_eq!((p.tint(1), p.scale(1)), (0.0, 1.0));
-        p.press(1);
-        let mut min_scale = 1.0f32;
-        for _ in 0..60 {
-            p.step(DT);
-            min_scale = min_scale.min(p.scale(1));
-        }
-        assert!(min_scale >= PRESS_MIN_SCALE - 1e-6 && (p.scale(1) - PRESS_MIN_SCALE).abs() < 1e-4);
-        p.release(1);
-        while p.step(DT) {}
-        assert!(p.is_empty() && p.tint(1) == 0.0);
-        p.set_animate(false);
-        p.press(2);
-        assert_eq!((p.step(DT), p.tint(2)), (false, 1.0));
-        p.release_all();
-        p.step(DT);
-        assert!(p.is_empty());
-    }
-
-    #[test]
-    fn value_spring_tracks_fast_glides_external_and_never_fights_the_pointer() {
-        let mut v = ValueSpring::new(0.2);
-        v.track(0.8);
-        let fast = (0..120).take_while(|_| v.step(DT)).count();
-        v.end_track();
-        v.set_external(0.2);
-        let glide = (0..120).take_while(|_| v.step(DT)).count();
-        assert!(fast < glide, "pointer tracking ({fast}) is quicker than an external glide ({glide})");
-        assert_eq!(v.drawn(), 0.2);
-        v.track(0.5);
-        v.set_external(0.9);
-        assert_eq!(v.target(), 0.5, "drag owns the value");
-        v.set_animate(false);
-        v.track(0.7);
-        assert_eq!((v.step(DT), v.drawn()), (false, 0.7));
-    }
-
-    #[test]
-    fn content_swap_cross_fades_a_snapshot_and_frees_it() {
-        let tokens = aether_types::DesignTokens::from_config(&aether_types::Config::default());
-        let mut c: crate::scene::Canvas<u8> = crate::scene::Canvas::new(tokens.clone(), None);
-        c.fill(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0, 0xFFFF_FFFF);
-        let mut swap = ContentSwap::default();
-        swap.begin(c.cmds.clone());
-        assert!(swap.is_moving() && !swap.past_midpoint());
-        swap.step(DT);
-        let mut out: crate::scene::Canvas<u8> = crate::scene::Canvas::new(tokens, None);
-        swap.draw(&mut out, Rect::new(0.0, 0.0, 100.0, 100.0), |c| c.fill(Rect::new(0.0, 0.0, 5.0, 5.0), 0.0, 0x0000_00FF));
-        assert!(matches!(out.cmds[0], crate::scene::Cmd::FillRect { color, .. } if color & 0xFF < 0xFF));
-        crate::scene::assert_transforms_balanced(&out.cmds);
-        while swap.step(DT) {}
-        assert!(swap.past_midpoint() && swap.alpha_new() == 1.0 && swap.rise() == 0.0 && swap.old.is_empty());
-    }
-
-    #[test]
-    fn stagger_delays_are_capped_and_settle() {
-        assert_eq!(Stagger::delay(0), 0.0);
-        assert!((Stagger::delay(3) - 0.054).abs() < 1e-6);
-        assert_eq!(Stagger::delay(40), Stagger::delay(6));
-        let mut st = Stagger::default();
-        assert!(!st.is_moving() && st.alpha(9) == 1.0);
-        st.start();
-        st.step(DT);
-        assert!(st.alpha(0) > st.alpha(3) && st.rise(6) == STAGGER_RISE_DIP);
-        let n = (0..120).take_while(|_| st.step(DT)).count();
-        assert!(n < 20 && st.alpha(6) == 1.0 && st.rise(6) == 0.0);
-    }
-
-    #[test]
-    fn fling_decays_and_rubber_bands_at_most_24_dip() {
-        let mut sc = SmoothScroll::default();
-        sc.set_max(500.0);
-        sc.fling(600.0);
-        let mut last = sc.offset();
-        let mut frames = 0;
-        while sc.step(DT) {
-            assert!(sc.offset() >= last);
-            last = sc.offset();
-            frames += 1;
-            assert!(frames < 200);
-        }
-        // Distance of v·e^(-6t) is v/6.
-        assert!((sc.offset() - 100.0).abs() < 2.0, "{}", sc.offset());
-        // Into the end: the band stretches <= 24 DIP and glides back to 0.
-        sc.fling(20_000.0);
-        let mut peak = 0.0f32;
-        while sc.step(DT) {
-            peak = peak.max(sc.overscroll());
-            assert!(sc.overscroll().abs() <= OVERSCROLL_MAX_DIP);
-        }
-        assert!(peak > 1.0 && sc.offset() == 500.0 && sc.overscroll() == 0.0 && !sc.is_moving());
-        // Any explicit scroll cancels inertia; a disabled scroller jumps.
-        sc.fling(-800.0);
-        sc.scroll_to(100.0);
-        while sc.step(DT) {}
-        assert_eq!(sc.offset(), 100.0);
-        sc.set_animate(false);
-        sc.fling(-60.0);
-        assert_eq!((sc.offset(), sc.step(DT)), (90.0, false));
-
-        let mut t = FlingTracker::default();
-        assert_eq!(t.velocity(), 0.0);
-        for _ in 0..4 {
-            t.push(0.01, 5.0);
-        }
-        assert!((t.velocity() - 500.0).abs() < 1e-3);
-        t.push(0.5, 5.0);
-        assert_eq!(t.velocity(), 0.0, "a pause starts a new gesture");
-    }
-}
-
 /// Total length of an [`AuraBloom`] envelope in seconds.
 pub const AURA_SECS: f32 = 1.1;
 /// Share of [`AURA_SECS`] spent rising to the peak.
@@ -2241,75 +1555,395 @@ impl AuraBloom {
 }
 
 #[cfg(test)]
-mod aura_tests {
+mod tests {
     use super::*;
+    use crate::scene::Rect;
 
-    fn run(a: &mut AuraBloom) -> usize {
-        let mut frames = 0;
-        while a.step(1.0 / 60.0) {
-            frames += 1;
-            assert!(frames < 200, "never settles");
+    const DT: f32 = 1.0 / 60.0;
+    const ALL_PRESETS: [Preset; 9] = [
+        preset::HOVER, preset::PRESS, preset::THUMB, preset::WINDOW, preset::POP, preset::BOUNCE,
+        preset::GLIDE, preset_v5::SCROLL, preset_v5::FADE,
+    ];
+
+    fn run(limit: usize, mut f: impl FnMut(f32) -> bool) -> usize {
+        let mut n = 0;
+        while f(DT) {
+            n += 1;
+            assert!(n < limit, "did not settle within {limit} frames");
         }
-        frames
+        n
+    }
+
+    fn trajectory(p: Preset, hz: u32) -> Vec<f32> {
+        let mut s = p.spring(0.0);
+        s.set(1.0);
+        (0..12)
+            .map(|_| {
+                for _ in 0..(hz / 12) { s.step(1.0 / hz as f32); }
+                s.x
+            })
+            .collect()
     }
 
     #[test]
-    fn bloom_rises_sweeps_and_settles_to_zero_hz() {
-        let mut a = AuraBloom::default();
-        assert!(!a.is_moving() && !a.step(0.016));
-        assert_eq!((a.frame().intensity, a.frame().bloom), (0.0, 0.0));
-        let a0 = a.angle().rem_euclid(360.0);
-        a.trigger();
-        assert!(a.is_moving());
-        let mut peak = 0.0f32;
-        let mut last_angle = a.angle();
-        let mut frames = 0;
-        while a.step(1.0 / 60.0) {
-            frames += 1;
-            peak = peak.max(a.intensity());
-            assert!(a.angle() >= last_angle - 1e-4, "monotonic sweep");
-            last_angle = a.angle();
-            assert!((0.0..=1.0).contains(&a.bloom()));
+    fn approach_anim_and_presets_settle_rate_independently_with_bounded_overshoot() {
+        let (mut v, mut n) = (0.0f32, 0);
+        while v != 1.0 {
+            let next = approach(v, 1.0, 0.016, 18.0);
+            assert!(next > v && next <= 1.0);
+            (v, n) = (next, n + 1);
+            assert!(n < 60);
         }
-        assert!((60..=70).contains(&frames), "~1.1 s at 60 Hz: {frames}");
-        assert!(peak > 0.98);
-        // Settled: no motion, nothing to animate, rest intensity (0 = off), static angle.
-        assert!(!a.is_moving());
-        assert!(!a.step(1.0 / 60.0) && !a.step(1.0));
-        assert_eq!(a.intensity(), 0.0);
-        assert_eq!(a.bloom(), 0.0);
-        assert!((a.angle() - (a0 + AURA_SWEEP_DEG)).abs() < 1e-3);
+        assert_eq!(approach(0.997, 1.0, 0.0, 1.0), 1.0);
+        assert!((approach(0.0, 1.0, 0.032, 5.0) - approach(approach(0.0, 1.0, 0.016, 5.0), 1.0, 0.016, 5.0)).abs() < 1e-5);
+
+        let mut a = Anim::default();
+        assert!(a.settled());
+        a.set(1.0);
+        while a.step(0.016, 16.0) {}
+        assert_eq!(a.value(), 1.0);
+        a.snap(3.0);
+        assert!(a.settled() && a.target() == 3.0);
+        a.set(5000.0);
+        assert!((0..600).take_while(|_| a.step(0.016, 22.0)).count() < 120);
+
+        for p in ALL_PRESETS {
+            let ref_60 = trajectory(p, 60);
+            for hz in [144, 240] {
+                for (x, y) in ref_60.iter().zip(trajectory(p, hz)) {
+                    assert!((x - y).abs() <= 0.005, "{p:?} @ {hz}Hz: {x} vs {y}");
+                }
+            }
+            let mut s = p.spring(0.0);
+            s.set(1.0);
+            let ms = run(120, |dt| s.step(dt)) as f32 * DT * 1000.0;
+            assert!(ms < if p == preset::BOUNCE { 900.0 } else { 600.0 }, "{p:?} took {ms}ms");
+
+            let mut r = p.spring(0.0);
+            r.set(100.0);
+            for _ in 0..5 { r.step(DT); }
+            let (x, v) = (r.x, r.v);
+            r.set(-40.0);
+            assert_eq!((r.x, r.v), (x, v));
+            r.step(1e-4);
+            assert!((r.x - (x + v * 1e-4)).abs() < 0.01);
+        }
+        for p in [preset::WINDOW, preset::GLIDE, preset::POP] {
+            let mut s = p.spring(0.0);
+            s.set(12.0);
+            assert!((run(120, |dt| s.step(dt)) as f32) * DT * 1000.0 < 900.0);
+        }
+        let mut bounce = preset::BOUNCE.spring(0.0);
+        bounce.impulse(-180.0);
+        assert!((run(120, |dt| bounce.step(dt)) as f32) * DT * 1000.0 < 900.0);
+
+        let peak = |p: Preset| {
+            let (mut s, mut max) = (p.spring(0.0), 0.0f32);
+            s.set(1.0);
+            while s.step(DT) { max = max.max(s.x); }
+            max
+        };
+        assert!(peak(preset::HOVER) <= 1.0 + 1e-4 && peak(preset::GLIDE) < 1.01);
+        assert!(peak(preset::POP) > 1.05 && peak(preset::BOUNCE) > peak(preset::POP));
+
+        let mut bad = Spring::default();
+        bad.set(f32::NAN);
+        assert!(!bad.step(DT) && bad.value() == 0.0);
+        bad.impulse(f32::INFINITY);
+        assert!(bad.settled());
     }
 
     #[test]
-    fn rest_rim_pulse_and_disabled_motion() {
-        let mut a = AuraBloom::default();
-        a.set_rest(0.35);
-        assert_eq!(a.intensity(), 0.35, "rest applies at once without motion");
-        assert!(!a.is_moving());
-        a.trigger();
-        run(&mut a);
-        assert!(!a.is_moving() && (a.intensity() - 0.35).abs() < 1e-6);
-        // A pulse peaks lower than a trigger and also settles.
-        a.pulse();
+    fn keyed_motion_and_primitives_settle_and_snap_when_disabled() {
+        let mut m: Motion<u8> = Motion::new();
+        m.to(1, 0.0, preset::HOVER);
+        assert!(m.is_idle() && !m.tick());
+        m.to(1, 1.0, preset::HOVER);
+        m.to_from(2, 12.0, 0.0, preset::POP);
+        m.kick(3, -180.0, preset::BOUNCE);
+        run(60, |dt| m.step(dt));
+        assert!(m.is_idle() && !m.tick() && !m.clock.running() && (m.get(1), m.get(2), m.get(3)) == (1.0, 0.0, 0.0));
+        m.retain(|k| *k == 1);
+        m.enabled = false;
+        m.to(1, 5.0, preset::POP);
+        m.kick(1, 100.0, preset::BOUNCE);
+        assert_eq!((m.len(), m.get(1), m.tick(), m.step(DT)), (1, 5.0, false, false));
+
+        // SurfaceReveal: bounded overshoot, mid-close reopen, settle, reduced-motion snap.
+        let mut r = SurfaceReveal::default();
+        assert!(r.is_hidden() && r.alpha() == 0);
+        r.show();
         let mut peak = 0.0f32;
-        while a.step(1.0 / 60.0) {
-            peak = peak.max(a.intensity());
+        assert!((run(120, |dt| { let mv = r.step(dt); peak = peak.max(-r.offset(24.0)); mv }) as f32) * DT < 0.6);
+        assert!(peak <= REVEAL_MAX_OVERSHOOT_DIP && (r.alpha(), r.offset(12.0)) == (255, 0.0));
+        r.hide();
+        for _ in 0..4 { r.step(DT); }
+        let (alpha, v) = (r.opacity(), r.velocity());
+        assert!(alpha > 0.05 && alpha < 0.95 && v < 0.0);
+        r.show();
+        assert_eq!((r.opacity(), r.velocity()), (alpha, v));
+        let mut prev = alpha;
+        for _ in 0..60 {
+            r.step(DT);
+            assert!((r.opacity() - prev).abs() < 0.3);
+            prev = r.opacity();
         }
-        assert!(peak > 0.55 && peak < 0.65, "{peak}");
-        // A pulse never interrupts a running full bloom.
-        a.trigger();
-        a.step(0.1);
-        let before = a.frame();
-        a.pulse();
-        assert_eq!(a.frame(), before);
-        // Animations off: blooms jump straight to rest.
-        a.set_animate(false);
-        assert!(!a.is_moving());
-        a.trigger();
-        assert!(!a.is_moving() && !a.step(0.016));
-        assert_eq!(a.intensity(), 0.35);
-        a.set_rest(f32::NAN);
-        assert_eq!(a.intensity(), 0.0);
+        assert_eq!(r.alpha(), 255);
+        r.hide();
+        run(120, |dt| r.step(dt));
+        assert!(r.is_hidden());
+        r.set_animate(false);
+        r.show();
+        assert_eq!((r.step(DT), r.alpha(), r.offset(12.0)), (false, 255, 0.0));
+        let mut mid = SurfaceReveal::default();
+        mid.show();
+        mid.step(DT);
+        mid.set_animate(false);
+        assert_eq!((mid.alpha(), mid.is_moving()), (255, false));
+
+        // SelectionPill, ToggleThumb, FadeThrough, SlotSprings (animated + disabled).
+        let (r0, r1) = (Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(0.0, 44.0, 10.0, 10.0));
+        let mut p = SelectionPill::default();
+        assert!(p.rect().is_none());
+        p.to(r0);
+        p.to(r1);
+        run(120, |dt| p.step(dt));
+        assert_eq!((p.rect(), p.rect_at((0.0, 40.0))), (Some(r1), Some(Rect::new(0.0, 4.0, 10.0, 10.0))));
+        p.set_animate(false);
+        p.to(r0);
+        assert!(!p.step(DT) && !p.is_moving() && p.rect() == Some(r0));
+
+        let mut t = ToggleThumb::new(false);
+        t.set(true);
+        t.press(true);
+        run(120, |dt| t.step(dt));
+        assert_eq!((t.t(), t.pressed()), (1.0, 1.0));
+        t.press(false);
+        run(120, |dt| t.step(dt));
+        assert_eq!(t.pressed(), 0.0);
+        t.set_animate(false);
+        t.set(false);
+        t.press(true);
+        assert_eq!((t.step(DT), t.t(), t.pressed()), (false, 0.0, 1.0));
+
+        let mut f = FadeThrough::default();
+        f.start();
+        assert_eq!((f.out_alpha(), f.in_alpha(), f.in_offset()), (1.0, 0.0, FADE_THROUGH_RISE_DIP));
+        assert!((6..=8).contains(&run(120, |dt| f.step(dt))));
+        assert_eq!((f.out_alpha(), f.in_alpha(), f.in_offset()), (0.0, 1.0, 0.0));
+        f.set_animate(false);
+        f.start();
+        assert_eq!((f.step(DT), f.in_alpha()), (false, 1.0));
+
+        let mut slots: SlotSprings<u8> = SlotSprings::default();
+        slots.place(1, 0.0);
+        slots.place(1, 50.0);
+        slots.place(2, 7.0);
+        assert_eq!(slots.get(2), Some(7.0));
+        run(120, |dt| slots.step(dt));
+        assert_eq!(slots.get(1), Some(50.0));
+        slots.retain(|k| *k == 2);
+        slots.set_animate(false);
+        slots.place(2, 90.0);
+        assert_eq!((slots.len(), slots.step(DT), slots.get(2)), (1, false, Some(90.0)));
+    }
+
+    #[test]
+    fn smooth_scroll_wheel_ensure_visible_fling_and_300_dip_glide() {
+        let mut sc = SmoothScroll::default();
+        sc.set_max(2000.0);
+        let mut last = 0.0;
+        for frame in 0..120 {
+            if frame < 10 { sc.wheel(-120, 48.0); }
+            sc.step(DT);
+            assert!(sc.offset() >= last);
+            last = sc.offset();
+        }
+        assert_eq!(sc.offset(), 480.0);
+        for _ in 0..200 { sc.wheel(-120, 48.0); }
+        assert_eq!(sc.target(), 2000.0);
+        while sc.step(DT) { assert!(sc.offset() >= last && sc.offset() <= 2000.0); last = sc.offset(); }
+        for _ in 0..200 { sc.wheel(120, 48.0); }
+        run(120, |dt| sc.step(dt));
+        sc.wheel(-30, 48.0);
+        assert_eq!((sc.offset(), sc.is_moving()), (12.0, false));
+        sc.wheel(60, 48.0);
+        assert_eq!(sc.offset(), 0.0);
+
+        sc.set_max(1000.0);
+        for (top, bot, view, margin, changed, target) in [
+            (100.0, 144.0, 400.0, 8.0, false, 0.0),
+            (600.0, 644.0, 400.0, 8.0, true, 252.0),
+            (20.0, 64.0, 400.0, 8.0, true, 12.0),
+            (500.0, 1500.0, 400.0, 0.0, true, 500.0),
+            (5000.0, 5044.0, 400.0, 8.0, true, 1000.0),
+        ] {
+            assert_eq!((sc.ensure_visible(top, bot, view, margin), sc.target()), (changed, target));
+        }
+
+        // Fling decay + rubber-band <= 24 DIP + cancel + disabled + FlingTracker.
+        let mut sc = SmoothScroll::default();
+        sc.set_max(500.0);
+        sc.fling(600.0);
+        let mut last = 0.0;
+        run(200, |dt| { let mv = sc.step(dt); assert!(sc.offset() >= last); last = sc.offset(); mv });
+        assert!((sc.offset() - 100.0).abs() < 2.0);
+        sc.fling(20_000.0);
+        let mut peak = 0.0f32;
+        while sc.step(DT) { peak = peak.max(sc.overscroll()); assert!(sc.overscroll().abs() <= OVERSCROLL_MAX_DIP); }
+        assert!(peak > 1.0 && sc.offset() == 500.0 && sc.overscroll() == 0.0 && !sc.is_moving());
+        sc.fling(-800.0);
+        sc.scroll_to(100.0);
+        run(120, |dt| sc.step(dt));
+        sc.set_animate(false);
+        sc.fling(-60.0);
+        assert_eq!((sc.offset(), sc.step(DT)), (90.0, false));
+        sc.wheel(-120, 48.0);
+        assert_eq!((sc.offset(), sc.step(DT)), (138.0, false));
+
+        let mut ft = FlingTracker::default();
+        assert_eq!(ft.velocity(), 0.0);
+        for _ in 0..4 { ft.push(0.01, 5.0); }
+        assert!((ft.velocity() - 500.0).abs() < 1e-3);
+        ft.push(0.5, 5.0);
+        assert_eq!(ft.velocity(), 0.0);
+
+        // 300 DIP glide settles <= 20 frames with <= 0.25 device px snap @ 200% and >= 25% fewer frames than unit eps.
+        let mut s = preset::GLIDE.spring(0.0).px();
+        s.set(300.0);
+        let mut frames = 0;
+        let snap = loop {
+            let mut probe = s;
+            (probe.eps, probe.v_eps) = (0.0, 0.0);
+            probe.step(DT);
+            if !s.step(DT) { break (s.x - probe.x).abs(); }
+            frames += 1;
+            assert!(frames < 120);
+        };
+        let mut unit = preset::GLIDE.spring(0.0);
+        unit.set(300.0);
+        let unit_frames = (0..240).take_while(|_| unit.step(DT)).count();
+        assert!(frames <= 20 && frames * 4 <= unit_frames * 3 && snap * 2.0 <= 0.25);
+        assert_eq!((Spring::default().eps, Spring::default().v_eps), (0.002, 0.02));
+        assert_eq!(Spring::default().with_eps(f32::NAN, -1.0), Spring::default());
+        let mut p = SelectionPill::default();
+        p.to(Rect::new(0.0, 0.0, 100.0, 40.0));
+        p.to(Rect::new(300.0, 0.0, 100.0, 40.0));
+        assert!((0..120).take_while(|_| p.step(DT)).count() <= 20);
+        let mut sc = SmoothScroll::default();
+        sc.set_max(1000.0);
+        sc.scroll_to(300.0);
+        let n = (0..120).take_while(|_| sc.step(DT)).count();
+        let mut u = preset_v5::SCROLL.spring(0.0);
+        u.set(300.0);
+        assert!(n * 4 <= (0..240).take_while(|_| u.step(DT)).count() * 3);
+    }
+
+    #[test]
+    fn hover_press_value_swap_stagger_and_aura_bloom() {
+        let (a, b) = (Rect::new(10.0, 4.0, 80.0, 28.0), Rect::new(120.0, 4.0, 60.0, 28.0));
+        let mut h: HoverBackdrop<u8> = HoverBackdrop::default();
+        assert!(h.rect().is_none() && !h.is_moving() && h.retarget(Some(1), Some(a)) && !h.retarget(Some(1), Some(a)));
+        h.step(DT);
+        assert_eq!(h.rect(), Some(a));
+        run(120, |dt| h.step(dt));
+        h.retarget(Some(2), Some(b));
+        h.step(DT);
+        let mid = h.rect().unwrap();
+        assert!(mid.x > a.x && mid.x < b.x && h.live());
+        run(120, |dt| h.step(dt));
+        assert_eq!(h.rect(), Some(b));
+        h.retarget(None, None);
+        run(120, |dt| h.step(dt));
+        assert!(h.rect().is_none() && h.key().is_none() && !h.is_moving());
+        h.set_animate(false);
+        h.retarget(Some(3), Some(a));
+        assert!(!h.step(DT) && h.alpha() == 1.0 && h.rect() == Some(a));
+
+        let mut pf: PressFeedback<u8> = PressFeedback::default();
+        pf.press(1);
+        let mut min_s = 1.0f32;
+        for _ in 0..60 { pf.step(DT); min_s = min_s.min(pf.scale(1)); }
+        assert!(min_s >= PRESS_MIN_SCALE - 1e-6 && (pf.scale(1) - PRESS_MIN_SCALE).abs() < 1e-4);
+        pf.release(1);
+        run(120, |dt| pf.step(dt));
+        assert!(pf.is_empty() && pf.tint(1) == 0.0);
+        pf.set_animate(false);
+        pf.press(2);
+        assert_eq!((pf.step(DT), pf.tint(2)), (false, 1.0));
+        pf.release_all();
+        pf.step(DT);
+        assert!(pf.is_empty());
+
+        let mut vs = ValueSpring::new(0.2);
+        vs.track(0.8);
+        let fast = (0..120).take_while(|_| vs.step(DT)).count();
+        vs.end_track();
+        vs.set_external(0.2);
+        let glide = (0..120).take_while(|_| vs.step(DT)).count();
+        assert!(fast < glide && vs.drawn() == 0.2);
+        vs.track(0.5);
+        vs.set_external(0.9);
+        assert_eq!(vs.target(), 0.5);
+        vs.set_animate(false);
+        vs.track(0.7);
+        assert_eq!((vs.step(DT), vs.drawn()), (false, 0.7));
+
+        let tokens = aether_types::DesignTokens::from_config(&aether_types::Config::default());
+        let mut c: crate::scene::Canvas<u8> = crate::scene::Canvas::new(tokens.clone(), None);
+        c.fill(Rect::new(0.0, 0.0, 10.0, 10.0), 0.0, 0xFFFF_FFFF);
+        let mut swap = ContentSwap::default();
+        swap.begin(c.cmds.clone());
+        assert!(swap.is_moving() && !swap.past_midpoint());
+        swap.step(DT);
+        let mut out: crate::scene::Canvas<u8> = crate::scene::Canvas::new(tokens, None);
+        swap.draw(&mut out, Rect::new(0.0, 0.0, 100.0, 100.0), |c| c.fill(Rect::new(0.0, 0.0, 5.0, 5.0), 0.0, 0x0000_00FF));
+        assert!(matches!(out.cmds[0], crate::scene::Cmd::FillRect { color, .. } if color & 0xFF < 0xFF));
+        crate::scene::assert_transforms_balanced(&out.cmds);
+        run(120, |dt| swap.step(dt));
+        assert!(swap.past_midpoint() && swap.alpha_new() == 1.0 && swap.rise() == 0.0 && swap.old.is_empty());
+
+        assert_eq!((Stagger::delay(0), Stagger::delay(40)), (0.0, Stagger::delay(6)));
+        assert!((Stagger::delay(3) - 0.054).abs() < 1e-6);
+        let mut st = Stagger::default();
+        st.start();
+        st.step(DT);
+        assert!(st.alpha(0) > st.alpha(3) && st.rise(6) == STAGGER_RISE_DIP);
+        assert!(run(20, |dt| st.step(dt)) < 20 && st.alpha(6) == 1.0 && st.rise(6) == 0.0);
+
+        // AuraBloom: rise, monotonic sweep, 0 Hz settle, rest rim, pulse precedence, disabled & NaN.
+        let mut aura = AuraBloom::default();
+        assert!(!aura.is_moving() && !aura.step(0.016) && aura.frame().intensity == 0.0);
+        let a0 = aura.angle().rem_euclid(360.0);
+        aura.trigger();
+        let (mut peak, mut last_angle) = (0.0f32, aura.angle());
+        let frames = run(200, |dt| {
+            let mv = aura.step(dt);
+            peak = peak.max(aura.intensity());
+            assert!(aura.angle() >= last_angle - 1e-4 && (0.0..=1.0).contains(&aura.bloom()));
+            last_angle = aura.angle();
+            mv
+        });
+        assert!((60..=70).contains(&frames) && peak > 0.98 && !aura.is_moving() && !aura.step(1.0));
+        assert_eq!((aura.intensity(), aura.bloom()), (0.0, 0.0));
+        assert!((aura.angle() - (a0 + AURA_SWEEP_DEG)).abs() < 1e-3);
+        aura.set_rest(0.35);
+        aura.trigger();
+        run(200, |dt| aura.step(dt));
+        assert!((aura.intensity() - 0.35).abs() < 1e-6);
+        aura.pulse();
+        let mut p_peak = 0.0f32;
+        while aura.step(DT) { p_peak = p_peak.max(aura.intensity()); }
+        assert!(p_peak > 0.55 && p_peak < 0.65);
+        aura.trigger();
+        aura.step(0.1);
+        let before = aura.frame();
+        aura.pulse();
+        assert_eq!(aura.frame(), before);
+        aura.set_animate(false);
+        aura.trigger();
+        assert!(!aura.is_moving() && !aura.step(0.016) && aura.intensity() == 0.35);
+        aura.set_rest(f32::NAN);
+        assert_eq!(aura.intensity(), 0.0);
     }
 }

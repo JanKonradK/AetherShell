@@ -20,8 +20,6 @@ pub const WM_APP_REDRAW: u32 = WM_APP + 9;
 /// Deferred dismissal after deactivation.
 pub const WM_APP_DISMISS: u32 = WM_APP + 10;
 pub const WM_APP_AI: u32 = WM_APP + 11;
-pub const WM_APP_SCHEDULE: u32 = WM_APP + 12;
-pub const WM_APP_OBS: u32 = WM_APP + 13;
 pub const WM_APP_NET: u32 = WM_APP + 14;
 pub const WM_APP_FILES: u32 = WM_APP + 15;
 pub const WM_APP_AUDIO: u32 = WM_APP + 16;
@@ -30,13 +28,10 @@ pub const WM_APP_LAUNCHED: u32 = WM_APP + 18;
 /// Posted by `WinKeyGuard` when a bare Windows key tap should open the Bento Start Deck.
 pub const WM_APP_WIN_START: u32 = WM_APP + 19;
 pub const WM_APP_DOCK: u32 = WM_APP + 20;
-pub const WM_APP_MEDIA: u32 = WM_APP + 21;
 pub const WM_APP_CLIPBOARD: u32 = WM_APP + 22;
 pub const WM_APP_GAMES: u32 = WM_APP + 23;
-pub const WM_APP_REPLAY_SAVED: u32 = WM_APP + 24;
 pub const WM_APP_SETTINGS: u32 = WM_APP + 25;
 pub const WM_APP_TRAY_MENU: u32 = WM_APP + 26;
-pub const WM_APP_TOAST: u32 = WM_APP + 27;
 pub const WM_APP_HUB_MENU: u32 = WM_APP + 28;
 pub const WM_APP_DOCK_MENU: u32 = WM_APP + 29;
 pub const WM_APP_DOCK_ICONS: u32 = WM_APP + 30;
@@ -91,10 +86,14 @@ pub const WM_APP_PRESET_IPC: usize = 0x4145_5031;
 /// Private Dock window messages.
 /// Dock AppBar callback (`ABN_POSCHANGED`, `ABN_FULLSCREENAPP`).
 pub const WM_DOCK_APPBAR: u32 = WM_APP + 0x3B0;
+/// Win is held (`wParam` 1) or let go (0): the Dock shows which app each of Win+1..9 opens.
+pub const WM_APP_DOCK_HINTS: u32 = WM_APP + 0x3B4;
 /// Worker window enumeration ready.
 pub const WM_DOCK_WINDOWS: u32 = WM_APP + 0x3B1;
 /// Recycle Bin item count ready (`wParam` = items).
 pub const WM_DOCK_RECYCLE: u32 = WM_APP + 0x3B2;
+/// The apps playing sound changed (`dock::activity`).
+pub const WM_DOCK_AUDIO: u32 = WM_APP + 0x3B3;
 
 #[cfg(test)]
 mod tests {
@@ -104,13 +103,13 @@ mod tests {
     fn message_ids_are_unique_and_private() {
         let ids = [
             WM_APP_TRAY, WM_APP_APPBAR, WM_APP_METRICS, WM_APP_SHOTS, WM_APP_GAME, WM_APP_ENGINE, WM_APP_POMODORO,
-            WM_APP_TASK_DONE, WM_APP_REDRAW, WM_APP_DISMISS, WM_APP_AI, WM_APP_SCHEDULE, WM_APP_OBS, WM_APP_NET,
-            WM_APP_FILES, WM_APP_AUDIO, WM_APP_SEARCH, WM_APP_LAUNCHED, WM_APP_WIN_START, WM_APP_DOCK, WM_APP_MEDIA,
-            WM_APP_CLIPBOARD, WM_APP_GAMES, WM_APP_REPLAY_SAVED, WM_APP_SETTINGS, WM_APP_TRAY_MENU, WM_APP_TOAST,
+            WM_APP_TASK_DONE, WM_APP_REDRAW, WM_APP_DISMISS, WM_APP_AI, WM_APP_NET,
+            WM_APP_FILES, WM_APP_AUDIO, WM_APP_SEARCH, WM_APP_LAUNCHED, WM_APP_WIN_START, WM_APP_DOCK,
+            WM_APP_CLIPBOARD, WM_APP_GAMES, WM_APP_SETTINGS, WM_APP_TRAY_MENU,
             WM_APP_HUB_MENU, WM_APP_DOCK_MENU, WM_APP_DOCK_ICONS, WM_APP_DOCK_REVEAL, WM_APP_LAUNCHER_MENU,
             WM_APP_SETTINGS_MENU, WM_APP_LAUNCHER_ICONS, WM_APP_CAPTURE, WM_APP_DOCK_DROP, WM_APP_SHELL_FLASH,
             WM_APP_CONTROL_CENTER, WM_APP_TODAY, WM_APP_APP_MENU, WM_APP_DOCK_EVENT, WM_APP_CARD, WM_APP_WIN_S,
-            WM_APP_RECYCLE_CHANGED, WM_AETHER_FRAME, WM_DOCK_APPBAR, WM_DOCK_WINDOWS, WM_DOCK_RECYCLE,
+            WM_APP_RECYCLE_CHANGED, WM_AETHER_FRAME, WM_DOCK_APPBAR, WM_DOCK_WINDOWS, WM_DOCK_RECYCLE, WM_DOCK_AUDIO, WM_APP_DOCK_HINTS,
             WM_APP_CHORD, WM_APP_OSD, WM_APP_TRAY_STATE, WM_APP_WIFI, WM_APP_BT, WM_APP_VOLUME_EXT,
             WM_APP_CONFIRM, WM_APP_GUARD_EVENT, WM_APP_WM_EVENT,
         ];

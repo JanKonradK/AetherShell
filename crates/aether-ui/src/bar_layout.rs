@@ -344,14 +344,13 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
 
 /// Live state deciding which v5 contextual pills are shown at rest.
 ///
-/// Contextual pills (Focus, Gaming, OBS, Captures, AI usage, Tray peek) only take bar space
+/// Contextual pills (Focus, Gaming, Captures, AI usage, Tray peek) only take bar space
 /// while they carry information; every other module follows the authoritative layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BarContext {
     /// Pomodoro running or Aether Quiet on.
     pub focus_active: bool,
     pub game_active: bool,
-    pub obs_running: bool,
     pub unseen_captures: u32,
     /// Configured or detected AI accounts.
     pub ai_accounts: u32,
@@ -365,7 +364,8 @@ impl BarContext {
         match id {
             BarModuleId::Focus => self.focus_active,
             BarModuleId::Gaming => self.game_active,
-            BarModuleId::Obs => self.obs_running,
+            // Ids this build no longer renders (retired modules kept for round-trips) never show.
+            BarModuleId::Unknown(_) => false,
             BarModuleId::Captures => self.unseen_captures > 0,
             BarModuleId::AiUsage => self.ai_accounts > 0,
             BarModuleId::TrayPeek => self.tray_peek,
@@ -383,7 +383,7 @@ impl BarContext {
     }
 }
 
-/// Live v5.1 context: [`BarContext`] plus the QuickAction and contextual Schedule inputs.
+/// Live v5.1 context: [`BarContext`] plus the QuickAction input.
 ///
 /// Kept beside [`BarContext`] (whose v5.0 struct literal callers keep compiling) until the bar
 /// owner switches over; [`Self::apply`] is a superset of [`BarContext::apply`].
@@ -392,8 +392,6 @@ pub struct BarContextV51 {
     pub base: BarContext,
     /// The QuickAction pill currently shows captures, so the Captures pill would duplicate it.
     pub quick_owns_captures: bool,
-    /// An event starts within 12 h or is in progress.
-    pub schedule_soon: bool,
 }
 
 impl From<BarContext> for BarContextV51 {
@@ -408,7 +406,6 @@ impl BarContextV51 {
         match id {
             // Always present unless switched off; it adapts its content instead of disappearing.
             BarModuleId::QuickAction => *quick != QuickActionPref::None,
-            BarModuleId::Schedule => self.schedule_soon,
             BarModuleId::Captures => {
                 self.base.shows(id) && !(self.quick_owns_captures && *quick != QuickActionPref::None)
             }
@@ -469,16 +466,6 @@ mod v51_context_tests {
     }
 
     #[test]
-    fn schedule_is_contextual_and_user_hidden_stays_hidden() {
-        let mut layout = BarLayoutConfig::v51_default();
-        let soon = BarContextV51 { schedule_soon: true, ..Default::default() };
-        assert!(!visible(&soon.apply(&layout)).contains(&Schedule), "hidden by the layout");
-        layout.modules.iter_mut().filter(|m| m.id == Schedule).for_each(|m| m.visible = true);
-        assert!(visible(&soon.apply(&layout)).contains(&Schedule));
-        assert!(!visible(&BarContextV51::default().apply(&layout)).contains(&Schedule));
-    }
-
-    #[test]
     fn quick_action_sits_between_clock_and_island_and_survives_narrow_bars() {
         let layout = BarContextV51::default().apply(&BarLayoutConfig::v51_default());
         for (width, h) in [(2560.0, 32.0), (1280.0, 40.0), (800.0, 28.0)] {
@@ -518,7 +505,6 @@ mod context_tests {
         let busy = BarContext {
             focus_active: true,
             game_active: true,
-            obs_running: true,
             unseen_captures: 2,
             ai_accounts: 1,
             tray_peek: true,
@@ -526,7 +512,7 @@ mod context_tests {
         .apply(&base);
         assert_eq!(
             visible(&busy),
-            vec![Launcher, AppTitle, Focus, Clock, Island, Gaming, Obs, Captures, TrayPeek, StatusCluster]
+            vec![Launcher, AppTitle, Focus, Clock, Island, Gaming, Captures, TrayPeek, StatusCluster]
         );
         // Hidden-by-user stays hidden even when its context is live.
         assert!(!busy.modules.iter().any(|m| m.id == AiUsage && m.visible));
@@ -634,7 +620,7 @@ mod tests {
                     BarModuleId::Custom(name) if name == "music" => "Яндекс Музыка 🎵",
                     BarModuleId::Custom(_) => "ИграКиберпанк",
                     BarModuleId::Clock => "Пн 30 ноя 12:34",
-                    BarModuleId::Schedule => "Встреча 14:00",
+                    BarModuleId::Unknown(k) if k == "schedule" => "Встреча 14:00",
                     _ => "Метка 42%",
                 };
                 ModuleMeasure {

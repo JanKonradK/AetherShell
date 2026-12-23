@@ -268,6 +268,7 @@ impl TooltipHost {
     pub fn hide_now(&mut self) {
         self.shown = None;
         self.window.hide();
+        self.surface.reset();
     }
 }
 

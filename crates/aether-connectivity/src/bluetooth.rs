@@ -21,8 +21,8 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
@@ -34,7 +34,7 @@ use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::IO::DeviceIoControl;
 
-use crate::devices::{bluetooth_address, bluetooth_batteries};
+use crate::devices::bluetooth_batteries;
 use crate::win;
 
 /// How long [`paired`] waits for the WinRT worker.
@@ -47,9 +47,7 @@ pub const LIST_TIMEOUT: Duration = Duration::from_secs(4);
 /// (`Bluetooth#Bluetooth<local>-<remote>` / `BluetoothLE#BluetoothLE<local>-<remote>`), as
 /// 12 upper-case hex digits.
 pub fn mac_from_id(id: &str) -> Option<String> {
-    let tail = id.rsplit('-').next()?;
-    let hex: String = tail.chars().filter(|c| *c != ':').map(|c| c.to_ascii_uppercase()).collect();
-    (hex.len() == 12 && hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.chars().any(|c| c != '0')).then_some(hex)
+    win::bluetooth_mac(id.rsplit('-').next()?)
 }
 
 /// `BluetoothAddress()` (u64) -> 12 upper-case hex digits.
@@ -204,28 +202,16 @@ fn list_le() -> windows::core::Result<Vec<Seen>> {
 // ---------------------------------------------------------------------------------------------
 // KS audio connect / disconnect
 
-/// Device information set, destroyed on drop.
-struct DevSet(HDEVINFO);
-
-impl Drop for DevSet {
-    fn drop(&mut self) {
-        // SAFETY: created by SetupDiGetClassDevsW and destroyed once.
-        unsafe {
-            let _ = SetupDiDestroyDeviceInfoList(self.0);
-        }
-    }
-}
-
 /// `KSCATEGORY_AUDIO` interfaces of Bluetooth audio devices: (remote address, NUL-terminated path).
 fn audio_interfaces() -> Vec<(String, Vec<u16>)> {
     let mut out = Vec::new();
-    // SAFETY: the set is owned by `DevSet`; every buffer is sized from the API's own report.
+    // SAFETY: the set is owned by `win::DevInfo`; every buffer is sized from the API's own report.
     unsafe {
         let Ok(set) = SetupDiGetClassDevsW(Some(&KSCATEGORY_AUDIO), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE)
         else {
             return out;
         };
-        let set = DevSet(set);
+        let set = win::DevInfo(set);
         for index in 0..256u32 {
             let mut ifd = SP_DEVICE_INTERFACE_DATA { cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32, ..Default::default() };
             if SetupDiEnumDeviceInterfaces(set.0, None, &KSCATEGORY_AUDIO, index, &mut ifd).is_err() {
@@ -243,15 +229,13 @@ fn audio_interfaces() -> Vec<(String, Vec<u16>)> {
             if SetupDiGetDeviceInterfaceDetailW(set.0, &ifd, Some(detail), required, None, Some(&mut dev)).is_err() {
                 continue;
             }
-            let mut inst = [0u16; 512];
-            if SetupDiGetDeviceInstanceIdW(set.0, &dev, Some(&mut inst), None).is_err() {
+            let Some(instance) = win::device_instance_id(&set, &dev) else {
                 continue;
-            }
-            let instance = win::from_wide(&inst);
+            };
             if !instance.to_ascii_uppercase().starts_with(r"BTHENUM\") {
                 continue;
             }
-            let Some(mac) = bluetooth_address(&instance) else { continue };
+            let Some(mac) = win::bluetooth_mac(&instance) else { continue };
             let path_ptr = std::ptr::addr_of!((*detail).DevicePath).cast::<u16>();
             let max = (required as usize).saturating_sub(4) / 2;
             let units = std::slice::from_raw_parts(path_ptr, max);

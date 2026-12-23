@@ -299,7 +299,7 @@ impl Cmd {
         }
     }
 
-    fn bounds(&self) -> Option<Rect> {
+    pub fn bounds(&self) -> Option<Rect> {
         match self {
             Cmd::FillRect { rect, .. }
             | Cmd::StrokeRect { rect, .. }
@@ -643,6 +643,93 @@ impl<A> Canvas<A> {
 /// Top-most matching hit target (last pushed wins).
 pub fn hit_test<A: Copy>(hits: &[(Rect, A)], pt: (f32, f32)) -> Option<A> {
     hits.iter().rev().find(|(r, _)| r.contains(pt)).map(|(_, a)| *a)
+}
+
+/// Hashes `cmds` with coordinates relative to `(ox, oy)` for dirty-tracker row/frame keys.
+pub fn hash_cmds(cmds: &[Cmd], ox: f32, oy: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let f = |h: &mut std::hash::DefaultHasher, v: f32| v.to_bits().hash(h);
+    let r = |h: &mut std::hash::DefaultHasher, r: &Rect| {
+        for v in [r.x - ox, r.y - oy, r.w, r.h] {
+            f(h, v);
+        }
+    };
+    for c in cmds {
+        std::mem::discriminant(c).hash(&mut h);
+        match c {
+            Cmd::FillRect { rect, radius, color } | Cmd::FillRectLive { rect, radius, color } => {
+                r(&mut h, rect);
+                f(&mut h, *radius);
+                color.hash(&mut h);
+            }
+            Cmd::StrokeRect { rect, radius, color, width } | Cmd::StrokeRectLive { rect, radius, color, width } => {
+                r(&mut h, rect);
+                f(&mut h, *radius);
+                color.hash(&mut h);
+                f(&mut h, *width);
+            }
+            Cmd::GradRect { rect, radius, c0, c1, vertical } | Cmd::GradRectLive { rect, radius, c0, c1, vertical } => {
+                r(&mut h, rect);
+                f(&mut h, *radius);
+                (c0, c1, vertical).hash(&mut h);
+            }
+            Cmd::GradStrokeRect { rect, radius, width, angle_deg, stops, live } => {
+                r(&mut h, rect);
+                for v in [*radius, *width, *angle_deg] {
+                    f(&mut h, v);
+                }
+                for (t, c) in stops {
+                    f(&mut h, *t);
+                    c.hash(&mut h);
+                }
+                live.hash(&mut h);
+            }
+            Cmd::Line { a, b, color, width } => {
+                for v in [a.0 - ox, a.1 - oy, b.0 - ox, b.1 - oy, *width] {
+                    f(&mut h, v);
+                }
+                color.hash(&mut h);
+            }
+            Cmd::Text { rect, text, role, color, align } | Cmd::TextWrap { rect, text, role, color, align } => {
+                r(&mut h, rect);
+                text.hash(&mut h);
+                (role, color, align).hash(&mut h);
+            }
+            Cmd::Spark { points, color, fill, base_y } => {
+                for p in points {
+                    f(&mut h, p.0 - ox);
+                    f(&mut h, p.1 - oy);
+                }
+                (color, fill).hash(&mut h);
+                f(&mut h, *base_y - oy);
+            }
+            Cmd::Bitmap { rect, bitmap } => {
+                r(&mut h, rect);
+                (bitmap.key, bitmap.width, bitmap.height).hash(&mut h);
+            }
+            Cmd::BitmapRounded { rect, radius, bitmap } | Cmd::BitmapCover { rect, radius, bitmap } => {
+                r(&mut h, rect);
+                f(&mut h, *radius);
+                (bitmap.key, bitmap.width, bitmap.height).hash(&mut h);
+            }
+            Cmd::BitmapLive { rect, src, slot, gen, bitmap } => {
+                r(&mut h, rect);
+                if let Some(s) = src {
+                    r(&mut h, s);
+                }
+                (slot, gen, Arc::as_ptr(bitmap) as usize).hash(&mut h);
+            }
+            Cmd::PushClip(rect) => r(&mut h, rect),
+            Cmd::PushTransform { cx, cy, scale, dx, dy } => {
+                for v in [*cx - ox, *cy - oy, *scale, *dx, *dy] {
+                    f(&mut h, v);
+                }
+            }
+            Cmd::PopClip | Cmd::PopTransform => {}
+        }
+    }
+    h.finish()
 }
 
 /// Linear blend in `0xRRGGBBAA` color space (`t` clamped to `[0.0, 1.0]`).

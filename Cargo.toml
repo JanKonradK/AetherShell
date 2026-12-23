@@ -5,23 +5,16 @@ members = [
     "crates/aether-config",
     "crates/aether-ui",
     "crates/aether-games",
-    "crates/aether-media",
     "crates/aether-elevated",
     "crates/aether-launcher",
     "crates/aether-system",
     "crates/aether-ai",
     "crates/aether-audio",
-    "crates/aether-obs",
-    "crates/aether-schedule",
     "crates/aether-connectivity",
     "crates/aether-files",
     "crates/aether-lens",
     "crates/aether-wm",
     "crates/aether-oleio",
-    "crates/aether-explorer",
-    "crates/aether-imaging",
-    "crates/aether-photos",
-    "crates/aether-video",
     "crates/aether-shell",
 ]
 
@@ -44,7 +37,6 @@ chrono = "0.4"
 dirs = "7"
 walkdir = "2.5"
 arboard = "3.6"
-sysinfo = "0.39"
 parking_lot = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 windows = "0.61"

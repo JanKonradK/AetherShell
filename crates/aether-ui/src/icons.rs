@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GCLP_HICONSM, HICON, ICONINFO, ICON_BIG, ICON_SMALL2, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETICON,
 };
 
-const MAX_CACHED_ICONS: usize = 128;
+const MAX_CACHED_ICONS: usize = 64;
 /// First bitmap id handed out by an [`IconStore`]; keeps icon keys clear of other bitmap ids.
 pub const ICON_ID_BASE: u64 = 0x000A_0000;
 /// `Failed` slots are retried after this long.
@@ -134,48 +134,59 @@ struct Job {
     sink: Arc<Sink>,
 }
 
-/// Process-wide icon extraction service: one supervisor thread feeding one STA thread.
+/// Process-wide icon extraction service: lazy supervisor + STA thread that auto-exit after 15 s idle.
 pub struct IconWorker {
-    tx: Mutex<Sender<Job>>,
+    tx: Mutex<Option<Sender<Job>>>,
     queued: Arc<AtomicUsize>,
+    timeout: Duration,
 }
 
 impl IconWorker {
-    /// Spawn a worker with a custom per-item watchdog (tests use a short one).
+    /// Create a lazy worker with a custom per-item watchdog (spawns threads only on first submit).
     pub fn spawn(timeout: Duration) -> Arc<Self> {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let queued = Arc::new(AtomicUsize::new(0));
-        let q = queued.clone();
-        let _ = std::thread::Builder::new()
-            .name("aether-icons-watch".into())
-            .spawn(move || supervise(rx, q, timeout));
-        Arc::new(Self { tx: Mutex::new(tx), queued })
+        Arc::new(Self { tx: Mutex::new(None), queued: Arc::new(AtomicUsize::new(0)), timeout })
     }
 
-    /// The shared process worker (spawned lazily on first use) used by Dock and Launcher.
+    /// The shared process worker (lazy, 0 threads at idle) used by Dock and Launcher.
     pub fn shared() -> Arc<Self> {
         static SHARED: OnceLock<Arc<IconWorker>> = OnceLock::new();
         SHARED.get_or_init(|| Self::spawn(EXTRACT_TIMEOUT)).clone()
     }
 
-    /// Queue a job; `false` when the queue is full or the supervisor is gone.
-    fn submit(&self, job: Job) -> bool {
+    /// Queue a job; lazily spawns the supervisor if it exited idle.
+    fn submit(self: &Arc<Self>, job: Job) -> bool {
         if self.queued.fetch_add(1, Ordering::AcqRel) >= MAX_QUEUED {
             self.queued.fetch_sub(1, Ordering::AcqRel);
             return false;
         }
-        if self.tx.lock().send(job).is_err() {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-            return false;
+        let mut slot = self.tx.lock();
+        let sent = if let Some(tx) = slot.as_ref() { tx.send(job) } else { Err(mpsc::SendError(job)) };
+        match sent {
+            Ok(()) => true,
+            Err(mpsc::SendError(job)) => {
+                let (tx, rx) = mpsc::channel::<Job>();
+                let me = Arc::clone(self);
+                let ok = std::thread::Builder::new()
+                    .name("aether-icons-watch".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || supervise(me, rx))
+                    .is_ok();
+                if !ok || tx.send(job).is_err() {
+                    *slot = None;
+                    self.queued.fetch_sub(1, Ordering::AcqRel);
+                    return false;
+                }
+                *slot = Some(tx);
+                true
+            }
         }
-        true
     }
 }
 
 type ExecReq = (u64, IconSource, u32);
 type ExecResp = (u64, Option<RawIcon>);
 
-/// One STA executor thread; dropping `tx` (on watchdog abandonment) makes it exit once free.
+/// One STA executor thread; dropping `tx` (on watchdog abandonment or idle) makes it exit cleanly.
 struct Executor {
     tx: Sender<ExecReq>,
     rx: Receiver<ExecResp>,
@@ -186,8 +197,8 @@ fn spawn_executor() -> Option<Executor> {
     let (resp_tx, resp_rx) = mpsc::channel::<ExecResp>();
     std::thread::Builder::new()
         .name("aether-icons".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
-            // SAFETY: balanced with `CoUninitialize` below on this thread only.
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
             while let Ok((gen, source, px)) = req_rx.recv() {
                 let out = extract_source(source, px);
@@ -196,7 +207,6 @@ fn spawn_executor() -> Option<Executor> {
                 }
             }
             if com {
-                // SAFETY: paired with the successful `CoInitializeEx` above.
                 unsafe { CoUninitialize() };
             }
         })
@@ -204,11 +214,25 @@ fn spawn_executor() -> Option<Executor> {
     Some(Executor { tx: req_tx, rx: resp_rx })
 }
 
-fn supervise(rx: Receiver<Job>, queued: Arc<AtomicUsize>, timeout: Duration) {
+fn supervise(worker: Arc<IconWorker>, rx: Receiver<Job>) {
+    const IDLE_EXIT: Duration = Duration::from_secs(15);
     let mut exec: Option<Executor> = None;
     let mut gen = 0u64;
-    while let Ok(job) = rx.recv() {
-        queued.fetch_sub(1, Ordering::AcqRel);
+    loop {
+        let job = match rx.recv_timeout(IDLE_EXIT) {
+            Ok(j) => j,
+            Err(RecvTimeoutError::Timeout) => {
+                exec = None; // drops STA thread + COM
+                let mut slot = worker.tx.lock();
+                if worker.queued.load(Ordering::Acquire) == 0 {
+                    *slot = None;
+                    return;
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        worker.queued.fetch_sub(1, Ordering::AcqRel);
         let Job { key, source, px, sink } = job;
         if exec.is_none() {
             exec = spawn_executor();
@@ -223,7 +247,7 @@ fn supervise(rx: Receiver<Job>, queued: Arc<AtomicUsize>, timeout: Duration) {
             sink.deliver(key, None);
             continue;
         }
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now() + worker.timeout;
         let result = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match ex.rx.recv_timeout(left) {
@@ -235,7 +259,6 @@ fn supervise(rx: Receiver<Job>, queued: Arc<AtomicUsize>, timeout: Duration) {
         match result {
             Ok(out) => sink.deliver(key, out),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
-                // Abandon the (possibly hung) STA thread; the next job gets a fresh one.
                 exec = None;
                 sink.deliver(key, None);
             }
@@ -358,6 +381,17 @@ impl IconStore {
             self.put(key, Slot::Pending);
         }
         None
+    }
+
+    /// Icon whose pixels the caller already has: cached at once, so a tile never waits for it.
+    pub fn ready(&mut self, identity: &str, px: u32, raw: &RawIcon) -> CachedIcon {
+        let key = (Self::norm(identity), px_bucket(px));
+        if let Some(Slot::Ready(icon)) = self.entries.get(&key) {
+            return icon.clone();
+        }
+        let icon = self.alloc(raw.clone());
+        self.put(key, Slot::Ready(icon.clone()));
+        icon
     }
 
     /// Move finished extractions into the cache. Returns `true` when anything changed.

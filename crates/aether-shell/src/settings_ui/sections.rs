@@ -145,7 +145,7 @@ pub fn health_lines(cfg: &Config, h: &Health) -> Vec<HealthLine> {
 /// The `NoWinKeys` / `DisabledHotkeys` notice (two lines), when such a policy is set.
 pub const POLICY_NOTICE: [&str; 2] = [
     "A Windows policy on this PC turns off Windows key shortcuts.",
-    "AetherShell's Win shortcuts still work in Full Shell; Windows' own ones won't.",
+    "Snow's Win shortcuts still work in Full Shell; Windows' own ones won't.",
 ];
 
 pub fn policy_applies(p: &WinKeysPolicy) -> bool {
@@ -170,9 +170,11 @@ pub(super) fn launcher(ui: &mut Ui<'_>) {
     widgets_group(ui);
     ui.card("File search", &[Spec("files.reindex")]);
     ui.card("Hotkeys", &[Spec("launcher_hotkey"), Spec("lens_hotkey"), Spec("lens_auto_search")]);
-    ui.card("Web answers", &[Spec("launcher_web.fx_enabled"), Spec("launcher_web.translate_enabled")]);
-    ui.card("Shortcuts", &[Spec("launcher.quicklinks"), Spec("launcher.snippets")]);
-    ui.card("Apps", &[Spec("preferred_terminal"), Spec("preferred_file_manager")]);
+    ui.card("", &[More(Disclosure::MoreSpotlight, "Web answers, shortcuts and apps", &[
+        Spec("launcher_web.fx_enabled"), Spec("launcher_web.translate_enabled"),
+        Spec("launcher.quicklinks"), Spec("launcher.snippets"),
+        Spec("preferred_terminal"), Spec("preferred_file_manager"),
+    ])]);
 }
 
 /// Live description for the native file index status row.
@@ -278,7 +280,7 @@ fn draw_widget_preview(ui: &mut Ui<'_>, inner: Rect, visible: &[(WidgetId, u8)],
         let hint_ink = launcher_widgets::readable_muted(&pal, stage_bg);
         ui.c.text(
             inner,
-            "Select up to 4 widgets below to preview the row",
+            "Select up to 3 widgets below to preview the row",
             FontRole::Small,
             hint_ink,
             Align::Center,
@@ -377,21 +379,15 @@ fn widget_source_row(ui: &mut Ui<'_>, r: Rect, id: WidgetId, visible: &[(WidgetI
     let mut text_right = toggle_r.x - 12.0 * s;
     if included {
         text_right = left_r.x - 8.0 * s;
-        if launcher_widgets::can_move(wcfg, id, -1) {
-            Button::new("", ButtonStyle::Ghost).icon("\u{E76B}").draw(&mut ui.c, left_r, Some(Act::WidgetMove(id, -1)));
-        }
-        if launcher_widgets::can_move(wcfg, id, 1) {
-            Button::new("", ButtonStyle::Ghost).icon("\u{E76C}").draw(&mut ui.c, right_r, Some(Act::WidgetMove(id, 1)));
-        }
-        if launcher_widgets::can_resize(wcfg, id, false) {
-            Button::new("", ButtonStyle::Ghost)
-                .icon("\u{E738}")
-                .draw(&mut ui.c, smaller_r, Some(Act::WidgetResize(id, false)));
-        }
-        if launcher_widgets::can_resize(wcfg, id, true) {
-            Button::new("", ButtonStyle::Ghost)
-                .icon(GLYPH_ADD)
-                .draw(&mut ui.c, larger_r, Some(Act::WidgetResize(id, true)));
+        for (show, glyph, rect, act) in [
+            (launcher_widgets::can_move(wcfg, id, -1), "\u{E76B}", left_r, Act::WidgetMove(id, -1)),
+            (launcher_widgets::can_move(wcfg, id, 1), "\u{E76C}", right_r, Act::WidgetMove(id, 1)),
+            (launcher_widgets::can_resize(wcfg, id, false), "\u{E738}", smaller_r, Act::WidgetResize(id, false)),
+            (launcher_widgets::can_resize(wcfg, id, true), GLYPH_ADD, larger_r, Act::WidgetResize(id, true)),
+        ] {
+            if show {
+                Button::new("", ButtonStyle::Ghost).icon(glyph).draw(&mut ui.c, rect, Some(act));
+            }
         }
     }
 
@@ -405,45 +401,28 @@ fn widget_source_row(ui: &mut Ui<'_>, r: Rect, id: WidgetId, visible: &[(WidgetI
 }
 
 pub(super) fn gaming_ai_system(ui: &mut Ui<'_>) {
-    ui.card("Gaming", &[Spec("gaming.rtss_exe"), Spec("gaming.auto_cap_margin_hz")]);
-    ui.group("Extra game folders");
-    game_dirs(ui);
-    ui.card("AI usage", &[Spec("ai.auto_discover_t3"), Spec("ai.edit_accounts"), Spec("ai.refresh")]);
-    ui.card(
-        "OBS",
-        &[
-            Spec("obs.overlay_enabled"),
-            Spec("obs.auto_read_ws_config"),
-            More(Disclosure::ObsConn, "Connection", &[Spec("obs.host"), Spec("obs.port")]),
-        ],
-    );
-    ui.card(
-        "Media & clipboard",
-        &[
-            Spec("media.discord_limit_mb"),
+    // Snow's own views first: sound, Wi-Fi and Bluetooth open in Control Center; the rest is
+    // still Windows Settings.
+    ui.card("System", &[
+        Spec("win.sound"), Spec("win.network"), Spec("win.bluetooth"), Spec("win.display"),
+        Spec("win.power"), Spec("win.startup"), Spec("win.defaults"),
+    ]);
+    super::win_catalog::draw(ui);
+    ui.card("", &[More(Disclosure::MoreSystem, "Gaming, AI and media", &[])]);
+    if ui.st.is_open(Disclosure::MoreSystem) {
+        ui.card("Gaming", &[Spec("gaming.rtss_exe"), Spec("gaming.auto_cap_margin_hz")]);
+        ui.group("Extra game folders");
+        game_dirs(ui);
+        if !ui.cfg.gaming.elevated_game_tasks.is_empty() {
+            ui.group("Games that start without an admin prompt");
+            game_tasks(ui);
+        }
+        ui.card("AI usage", &[Spec("ai.auto_discover_t3"), Spec("ai.edit_accounts"), Spec("ai.refresh")]);
+        ui.card("Media & clipboard", &[
             Spec("media.watch_downloads"),
-            Spec("media.watch_obs"),
-            Spec("media.replay_toast_enabled"),
-            Spec("media.replay_toast_secs"),
-            More(
-                Disclosure::ClipLimits,
-                "Clipboard history limits",
-                &[Spec("media.clipboard_max_items"), Spec("media.clipboard_max_ram_mb")],
-            ),
-        ],
-    );
-    ui.card(
-        "Windows Settings",
-        &[
-            Spec("win.display"),
-            Spec("win.sound"),
-            Spec("win.network"),
-            Spec("win.bluetooth"),
-            Spec("win.startup"),
-            Spec("win.defaults"),
-            Spec("win.power"),
-        ],
-    );
+            More(Disclosure::ClipLimits, "Clipboard history limits", &[Spec("media.clipboard_max_items"), Spec("media.clipboard_max_ram_mb")]),
+        ]);
+    }
     advanced(ui);
 }
 
@@ -464,73 +443,55 @@ fn game_dirs(ui: &mut Ui<'_>) {
     list.draw(&mut ui.c, area, Act::GameDirs);
 }
 
+/// Opt-in prompt-free game launches (set up from a game's actions in Spotlight); removing one
+/// deletes its scheduled task after one administrator prompt.
+fn game_tasks(ui: &mut Ui<'_>) {
+    let cfg = ui.cfg;
+    let rows: Vec<ListRow<'_>> = cfg
+        .gaming
+        .elevated_game_tasks
+        .iter()
+        .map(|t| ListRow { label: &t.name, detail: &t.exe_path, icon: Some("\u{E7FC}") })
+        .collect();
+    let list = EditableList { rows: &rows, selected: None, add_label: None };
+    let h = list.height(&ui.c.tokens);
+    let area = ui.take(h, 0.0);
+    list.draw(&mut ui.c, area, Act::GameTasks);
+}
+
 pub(super) fn desktop(ui: &mut Ui<'_>) {
     full_shell_health(ui);
     policy_notice(ui);
     // Open-apps Dock front and center with pure-macOS toggle, labels, and multi-monitor follow.
-    ui.card(
-        "App Dock",
-        &[
-            Spec("dock.enabled"),
-            Spec("dock.auto_hide"),
-            Spec("dock.pure_macos"),
-            Spec("dock.show_labels"),
-            Spec("dock.multi_monitor"),
-            Spec("dock.position"),
-            Spec("dock.icon_size"),
-            Spec("dock.stacks"),
-            Spec("dock.trash"),
-            Spec("dock.hotkey"),
-        ],
-    );
-    ui.card(
-        "Windows integration",
-        &[
-            Spec("desktop.taskbar_mode"),
-            Spec("replace_win_key"),
-            Spec("desktop.replace_win_s"),
-            Spec("desktop.shell_chords"),
-            Spec("apps.settings_win_i"),
-            Spec("desktop.hide_desktop_icons"),
-            Spec("desktop.replace_osd"),
-            Spec("desktop.pass_media_keys"),
-            Spec("desktop.win_n_button"),
-        ],
-    );
+    ui.card("App Dock", &[
+        Spec("dock.enabled"), Spec("dock.auto_hide"), Spec("dock.lock_position"), Spec("dock.pure_macos"), Spec("dock.show_labels"),
+        Spec("dock.multi_monitor"), Spec("dock.position"), Spec("dock.icon_size"), Spec("dock.magnification_pct"), Spec("dock.pinned_only"),
+        Spec("dock.activity"), Spec("dock.stacks"),
+        Spec("dock.trash"), Spec("dock.hotkey"),
+    ]);
+    ui.card("Windows integration", &[
+        Spec("desktop.taskbar_mode"), Spec("replace_win_key"), Spec("desktop.replace_win_s"), Spec("apps.settings_win_i"),
+        More(Disclosure::MoreWindows, "More replacements", &[
+            Spec("desktop.shell_chords"), Spec("desktop.hide_desktop_icons"),
+            Spec("desktop.replace_osd"), Spec("desktop.pass_media_keys"), Spec("desktop.win_n_button"),
+        ]),
+    ]);
     // Only while Full Shell owns the taskbar and the Win key (rows without effect are hidden).
-    ui.card(
-        "Full Shell lock",
-        &[
-            Spec("shell.hard_lock"),
-            Spec("shell.freeze_start"),
-            Spec("shell.freeze_search"),
-            Spec("shell.freeze_widgets"),
-        ],
-    );
-    ui.card("Aether apps", &[Spec("apps.files_win_e"), Spec("apps.files_internal")]);
-    ui.card(
-        "Window styling & tiling",
-        &[
-            Spec("wm.enabled"),
-            Spec("wm.focus_border"),
-            Spec("wm.caption_tint"),
-            Spec("wm.corners"),
-            Spec("wm.dark_titlebars"),
-            Spec("wm.tiling_chords"),
-            Spec("wm.gap_dip"),
-            More(Disclosure::WmExclude, "Excluded apps", &[Spec("wm.exclude_exes")]),
-        ],
-    );
-    ui.card(
-        "Hot corners",
-        &[
-            Spec("hot_corners.enabled"),
-            Spec("hot_corners.top_left"),
-            Spec("hot_corners.top_right"),
-            Spec("hot_corners.bottom_left"),
-            Spec("hot_corners.bottom_right"),
-        ],
-    );
+    ui.card("Full Shell lock", &[
+        Spec("shell.hard_lock"), Spec("shell.freeze_start"), Spec("shell.freeze_search"), Spec("shell.freeze_widgets"),
+    ]);
+    ui.card("Window styling & tiling", &[
+        Spec("wm.enabled"),
+        More(Disclosure::WmFineTune, "Borders, corners and tiling", &[
+            Spec("wm.focus_border"), Spec("wm.caption_tint"), Spec("wm.corners"),
+            Spec("wm.dark_titlebars"), Spec("wm.tiling_chords"), Spec("wm.gap_dip"),
+        ]),
+        More(Disclosure::WmExclude, "Excluded apps", &[Spec("wm.exclude_exes")]),
+    ]);
+    ui.card("Advanced", &[More(Disclosure::SharedCorners, "Shared corner defaults", &[
+        Spec("hot_corners.enabled"), Spec("hot_corners.top_left"), Spec("hot_corners.top_right"),
+        Spec("hot_corners.bottom_left"), Spec("hot_corners.bottom_right"),
+    ])]);
 }
 
 /// Live checklist of what Full Shell achieved, one fix per failing line. Nothing at all when Full
@@ -702,7 +663,7 @@ mod tests {
         assert!(policy_applies(&p));
         assert_eq!(
             POLICY_NOTICE.join(" "),
-            "A Windows policy on this PC turns off Windows key shortcuts. AetherShell's Win shortcuts still work in Full Shell; Windows' own ones won't."
+            "A Windows policy on this PC turns off Windows key shortcuts. Snow's Win shortcuts still work in Full Shell; Windows' own ones won't."
         );
         let p = WinKeysPolicy { disabled_hotkeys: "X".into(), ..WinKeysPolicy::default() };
         assert!(policy_applies(&p));

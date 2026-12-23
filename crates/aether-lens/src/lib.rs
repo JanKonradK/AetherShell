@@ -13,7 +13,6 @@ pub use search::open_image_search_file;
 
 use std::path::Path;
 
-use aether_ui as _;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::{
@@ -24,7 +23,6 @@ struct ComApartment(bool);
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
-        aether_ui::overlay::clear_thread_gfx();
         if self.0 {
             // SAFETY: balances the successful CoInitializeEx on this thread.
             unsafe { CoUninitialize() };

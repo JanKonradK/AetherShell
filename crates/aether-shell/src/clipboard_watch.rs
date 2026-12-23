@@ -22,6 +22,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
+/// Hard cap on decoded clipboard image pixels (≈128 MB as RGBA), checked before decoding.
+const MAX_PIXELS: u64 = 32_000_000;
 const CF_UNICODETEXT_FMT: u32 = 13;
 const CF_HDROP_FMT: u32 = 15;
 const CF_DIB_FMT: u32 = 8;
@@ -224,11 +226,11 @@ pub fn decode_image(raw: RawImage) -> Option<ClipImage> {
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(aether_media::MAX_PIXELS * 4 + 64 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_PIXELS * 4 + 64 * 1024 * 1024);
     reader.limits(limits);
     let img = reader.decode().ok()?.to_rgba8();
     let (w, h) = img.dimensions();
-    (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= aether_media::MAX_PIXELS).then(|| (w, h, img.into_raw()))
+    (w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_PIXELS).then(|| (w, h, img.into_raw()))
 }
 
 fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
@@ -275,7 +277,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let compression = le_u32(dib, 16)?;
     let clr_used = le_u32(dib, 32)? as usize;
     let (w, h) = (width.unsigned_abs(), height.unsigned_abs());
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > aether_media::MAX_PIXELS || !matches!(bpp, 24 | 32) {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS || !matches!(bpp, 24 | 32) {
         return None;
     }
     // Masks sit at offset 40 both inside V4/V5 headers and right after a 40-byte header.

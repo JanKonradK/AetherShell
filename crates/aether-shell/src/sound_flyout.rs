@@ -16,7 +16,6 @@ use aether_types::{
     AudioFlow, AudioMixerSnapshot, ControlCenterSnapshot, ControlCommand, DesignTokens, MediaCmd, PlaybackStatus,
     SystemSnapshot, ThemePalette,
 };
-use aether_ui::motion::ValueSpring;
 use aether_ui::scene::{Align, BitmapData, Canvas, FontRole, Rect};
 use aether_ui::widgets::{focus_ring, Button, ButtonStyle, ListRow, ListRowStyle, SectionHeader, Slider};
 
@@ -43,7 +42,7 @@ const GLYPH_PLAY: &str = "\u{E768}";
 const GLYPH_PAUSE: &str = "\u{E769}";
 const GLYPH_NEXT: &str = "\u{E893}";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SoundAction {
     Media(MediaCmd),
     ToggleOutputPicker,
@@ -73,70 +72,9 @@ pub struct SoundUi {
     pub focused: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SoundFx {
-    pub values: Vec<(SoundAction, ValueSpring)>,
-    animate: bool,
-}
+pub(crate) type SoundFx = pop::SpringMap<SoundAction>;
 
-impl SoundFx {
-    pub fn set_animate(&mut self, on: bool) {
-        self.animate = on;
-        for (_, s) in &mut self.values {
-            s.set_animate(on);
-        }
-    }
-
-    pub fn value(&self, a: &SoundAction) -> Option<f32> {
-        self.values.iter().find(|(k, _)| k == a).map(|(_, s)| s.drawn())
-    }
-
-    pub fn sync_values(&mut self, rests: &[(SoundAction, f32)]) {
-        for (a, v) in rests {
-            match self.values.iter_mut().find(|(k, _)| k == a) {
-                Some((_, s)) => s.set_external(*v),
-                None => {
-                    let mut s = ValueSpring::new(*v);
-                    s.set_animate(self.animate);
-                    self.values.push((a.clone(), s));
-                }
-            }
-        }
-        self.values.retain(|(k, _)| rests.iter().any(|(a, _)| a == k));
-    }
-
-    pub fn track(&mut self, a: &SoundAction, v: f32) {
-        match self.values.iter_mut().find(|(k, _)| k == a) {
-            Some((_, s)) => s.track(v),
-            None => {
-                let mut s = ValueSpring::new(v);
-                s.set_animate(self.animate);
-                s.track(v);
-                self.values.push((a.clone(), s));
-            }
-        }
-    }
-
-    pub fn end_track(&mut self) {
-        for (_, s) in &mut self.values {
-            s.end_track();
-        }
-    }
-
-    pub fn step(&mut self, dt: f32) -> bool {
-        let mut m = false;
-        for (_, s) in &mut self.values {
-            m |= s.step(dt);
-        }
-        m
-    }
-
-    pub fn is_moving(&self) -> bool {
-        self.values.iter().any(|(_, s)| s.is_moving())
-    }
-}
-
-pub struct SoundView<'a> {
+pub(crate) struct SoundView<'a> {
     pub cc: &'a ControlCenterSnapshot,
     pub mixer: &'a AudioMixerSnapshot,
     pub snap: &'a SystemSnapshot,
@@ -204,7 +142,7 @@ fn clean_session_name(display: &str, process: &str) -> String {
 }
 
 /// Builds the Sound & Media popover canvas in card-local DIPs; returns `(canvas, total_height)`.
-pub fn build(v: &SoundView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -> (Canvas<SoundAction>, f32) {
+pub(crate) fn build(v: &SoundView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>) -> (Canvas<SoundAction>, f32) {
     let mut c: Canvas<SoundAction> = Canvas::new(tokens.clone(), mouse);
     let p = c.pal;
     let muted_card = p.readable_muted(p.pill_bg);
@@ -419,13 +357,6 @@ pub fn build(v: &SoundView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>
     (c, (y + v.ui.scroll + PAD).ceil())
 }
 
-fn slider_at(tokens: &DesignTokens, hit: Rect, x: f32) -> f32 {
-    let probe = Slider::new(0.0, 0.0, 100.0, 1.0, "%");
-    let readout = probe.layout(tokens, Rect::new(0.0, 0.0, 1000.0, 28.0)).readout.w;
-    let full = Rect::new(hit.x, hit.y, hit.w + readout, hit.h);
-    probe.value_at(tokens, full, x).clamp(0.0, 100.0)
-}
-
 /// Ordered focus targets matching the `draw_focus` sequence in [`build`].
 fn focus_targets(cc: &ControlCenterSnapshot, mixer: &AudioMixerSnapshot, ui: &SoundUi) -> Vec<SoundAction> {
     let mut out = Vec::new();
@@ -509,16 +440,10 @@ pub fn toggle_at(anchor: &BarAnchor) {
 
 fn open_at(anchor: aether_ui::Anchor) {
     let shared = crate::app::shared();
-    if shared.game_focus() != crate::worker::GAME_FOCUS_NONE {
+    if crate::app::game_on_panel_monitor(anchor) {
         return;
     }
-    crate::control_center::hide();
-    crate::keyboard_flyout::hide();
-    crate::today::hide();
-    crate::quick_captures::hide();
-    crate::background_apps::hide();
-    crate::gaming_flyout::hide();
-    crate::ai_flyout::hide();
+    pop::hide_all_except("sound_flyout");
 
     let animate = crate::app::animations();
     with_state(|s| {
@@ -571,20 +496,18 @@ fn render() {
         if !p.is_visible() {
             return;
         }
-        s.fx.sync_values(&slider_rests(&mixer, &snap));
+        s.fx.sync(&slider_rests(&mixer, &snap));
         let max_h = p.max_height_dip().unwrap_or(620.0).max(240.0);
         let view = SoundView { cc: &cc, mixer: &mixer, snap: &snap, ui: &s.ui, fx: &s.fx };
-        let (canvas, total_h) = build(&view, &tokens, p.mouse);
+        let (mut canvas, total_h) = build(&view, &tokens, p.mouse);
         s.content_h = total_h;
         let max_scroll = (total_h - max_h).max(0.0);
         if s.ui.scroll > max_scroll {
             s.ui.scroll = max_scroll;
             let view = SoundView { cc: &cc, mixer: &mixer, snap: &snap, ui: &s.ui, fx: &s.fx };
-            let (canvas, _) = build(&view, &tokens, p.mouse);
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
-        } else {
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
+            canvas = build(&view, &tokens, p.mouse).0;
         }
+        p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
         p.set_frames(s.fx.is_moving());
     });
 }
@@ -669,7 +592,7 @@ pub fn pump() {
                     let before = p.hit_at_mouse().map(|(r, _)| r);
                     p.mouse = Some((x, y));
                     if let (Some((a, v)), Some(r)) = (s.ui.drag.as_mut(), s.drag_rect) {
-                        *v = slider_at(&tokens, r, x);
+                        *v = pop::slider_at(&tokens, r, x);
                         apply_slider(a, *v);
                         let (a, v) = (a.clone(), *v);
                         s.fx.track(&a, v);
@@ -686,7 +609,7 @@ pub fn pump() {
                 with_state(|s| {
                     let Some((r, a)) = s.pop.as_ref().and_then(|p| p.hit_at((x, y))) else { return };
                     if a.is_slider() {
-                        let v = slider_at(&tokens, r, x);
+                        let v = pop::slider_at(&tokens, r, x);
                         apply_slider(&a, v);
                         s.fx.track(&a, v);
                         s.ui.drag = Some((a, v));
@@ -714,49 +637,29 @@ pub fn pump() {
             Input::Wheel(delta) => {
                 redraw |= with_state(|s| {
                     let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(620.0);
-                    let max_scroll = (s.content_h - max_h).max(0.0);
-                    if max_scroll <= 0.0 {
-                        return false;
-                    }
-                    let next = (s.ui.scroll - (delta as f32 / 120.0) * ROW_H).clamp(0.0, max_scroll);
-                    let changed = (next - s.ui.scroll).abs() > 0.5;
-                    s.ui.scroll = next;
-                    changed
+                    pop::wheel_scroll(&mut s.ui.scroll, delta, ROW_H, s.content_h, max_h)
                 })
                 .unwrap_or(false);
             }
             Input::Key(vk) => {
-                const VK_UP: u16 = 0x26;
-                const VK_DOWN: u16 = 0x28;
-                const VK_LEFT: u16 = 0x25;
-                const VK_RIGHT: u16 = 0x27;
-                const VK_RETURN: u16 = 0x0D;
-                const VK_SPACE: u16 = 0x20;
-                const VK_M: u16 = 0x4D;
                 let shared = crate::app::shared();
                 let cc = shared.control.lock().clone();
                 let mixer = shared.mixer.lock().clone();
                 let snap = shared.snapshot.lock().clone();
                 match vk {
-                    VK_UP | VK_DOWN => {
+                    pop::VK_UP | pop::VK_DOWN => {
                         redraw |= with_state(|s| {
                             let targets = focus_targets(&cc, &mixer, &s.ui);
-                            if targets.is_empty() {
-                                return false;
-                            }
-                            let n = targets.len();
-                            s.ui.focused = Some(match (s.ui.focused, vk == VK_UP) {
-                                (None, false) => 0,
-                                (None, true) => n - 1,
-                                (Some(i), false) => (i + 1) % n,
-                                (Some(i), true) => (i + n - 1) % n,
-                            });
-                            true
+                            let next = pop::step_focus(s.ui.focused, targets.len(), vk == pop::VK_UP);
+                            next.is_some_and(|i| {
+                                s.ui.focused = Some(i);
+                                true
+                            })
                         })
                         .unwrap_or(false);
                     }
-                    VK_LEFT | VK_RIGHT => {
-                        let step = if vk == VK_RIGHT { 5.0 } else { -5.0 };
+                    pop::VK_LEFT | pop::VK_RIGHT => {
+                        let step = if vk == pop::VK_RIGHT { 5.0 } else { -5.0 };
                         with_state(|s| {
                             let targets = focus_targets(&cc, &mixer, &s.ui);
                             let Some(act) = s.ui.focused.and_then(|i| targets.get(i)).cloned() else { return };
@@ -776,7 +679,7 @@ pub fn pump() {
                         });
                         redraw = true;
                     }
-                    VK_M | VK_RETURN | VK_SPACE => {
+                    pop::VK_M | pop::VK_RETURN | pop::VK_SPACE => {
                         if let Some(act) = with_state(|s| {
                             let targets = focus_targets(&cc, &mixer, &s.ui);
                             let target = s.ui.focused.and_then(|i| targets.get(i)).cloned()?;
@@ -787,7 +690,7 @@ pub fn pump() {
                                     let muted = mixer.inputs.iter().find(|d| d.is_default).is_some_and(|d| d.muted);
                                     Some(SoundAction::InputMute(!muted))
                                 }
-                                other if vk != VK_M => Some(other),
+                                other if vk != pop::VK_M => Some(other),
                                 _ => None,
                             }
                         })

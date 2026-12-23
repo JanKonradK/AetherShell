@@ -11,6 +11,7 @@ use aether_system::folder_watch::DropKind;
 use aether_types::{DockAppItem, DockConfig};
 
 use super::icons as dock_icons;
+use super::web::{self, Link, Links};
 
 /// A launch blocks further launches of the same app until a window shows up or this passes.
 pub const LAUNCH_HOLD: Duration = Duration::from_secs(8);
@@ -37,12 +38,11 @@ impl StackKind {
         }
     }
 
-    /// The stack a folder-watch drop belongs to (recordings have none).
+    /// The stack a folder-watch drop belongs to.
     pub fn from_drop(kind: DropKind) -> Option<Self> {
         match kind {
             DropKind::Screenshot => Some(Self::Screenshots),
             DropKind::Download => Some(Self::Downloads),
-            DropKind::Recording => None,
         }
     }
 
@@ -105,6 +105,8 @@ pub struct DockGroup {
     /// Running windows, most recently used first.
     pub windows: Vec<DockAppItem>,
     pub pinned: bool,
+    /// Web app (lower case) whose tile shows the icon its window carries.
+    pub site: Option<std::sync::Arc<str>>,
     /// [`Self::identity`], computed once when the group is built (paint reads it every frame).
     ident: std::sync::Arc<str>,
     /// [`Self::key`], computed once with `ident`.
@@ -118,7 +120,7 @@ impl DockGroup {
             None => app_id.as_str().into(),
         };
         let tile = TileKey::App(fnv64(&ident));
-        Self { app_id, display_name, spec, windows, pinned, ident, tile }
+        Self { app_id, display_name, spec, windows, pinned, site: None, ident, tile }
     }
 
     /// Icon / name cache identity (stable across launches).
@@ -160,8 +162,11 @@ impl DockGroup {
             });
         }
         let w = self.windows.first()?;
+        if !w.relaunch.is_empty() {
+            return Some(w.relaunch.clone());
+        }
         match w.aumid.as_deref().filter(|a| !a.is_empty()) {
-            Some(a) if dock_icons::is_packaged_host(&w.exe_path) => Some(format!(r"shell:AppsFolder\{a}")),
+            Some(a) if dock_icons::is_packaged(w) => Some(format!(r"shell:AppsFolder\{a}")),
             _ => (!w.exe_path.is_empty()).then(|| w.exe_path.clone()),
         }
     }
@@ -173,20 +178,50 @@ impl DockGroup {
     }
 
     /// Stable spec written by "Keep in Dock": `aumid:{AUMID}` for packaged apps, else the exe path.
+    /// A web app gives its command line, which [`web::keep`] turns into a shortcut.
     pub fn pin_spec(&self) -> Option<String> {
         if let Some(s) = &self.spec {
             return Some(s.clone());
         }
         let w = self.windows.first()?;
+        if !w.relaunch.is_empty() {
+            return Some(w.relaunch.clone());
+        }
         match w.aumid.as_deref().filter(|a| !a.is_empty()) {
-            Some(a) if dock_icons::is_packaged_host(&w.exe_path) => Some(format!("aumid:{a}")),
+            Some(a) if dock_icons::is_packaged(w) => Some(format!("aumid:{a}")),
             _ => (!w.exe_path.is_empty()).then(|| w.exe_path.clone()),
         }
     }
 
+    /// Terminal to start elevated from "Open as administrator"; `None` for every other app.
+    pub fn terminal_target(&self) -> Option<String> {
+        use aether_files::launchers::TerminalKind;
+        let t = self.launch_target()?;
+        let exe = self.windows.first().map_or("", |w| w.exe_path.as_str());
+        let packaged = t.to_ascii_lowercase().contains("microsoft.windowsterminal_");
+        if packaged || [t.as_str(), exe].iter().any(|n| TerminalKind::from_name(n) == TerminalKind::WindowsTerminal) {
+            return Some("wt.exe".into());
+        }
+        (TerminalKind::from_name(&t) != TerminalKind::Other).then_some(t)
+    }
+
+    /// Program or shortcut that can start elevated (`None` for packaged apps and links).
+    pub fn admin_target(&self) -> Option<String> {
+        let t = self.launch_target()?;
+        let l = t.to_ascii_lowercase();
+        (is_absolute(&t) && (l.ends_with(".exe") || l.ends_with(".lnk"))).then_some(t)
+    }
+
     /// Absolute path for "Show in {file manager}".
     pub fn reveal_path(&self) -> Option<String> {
-        let p = self.windows.first().map(|w| w.exe_path.clone()).or_else(|| self.spec.clone()).unwrap_or_default();
+        // The browser behind a web app is not the app: show its shortcut, if it has one.
+        let hosted = self.windows.first().is_some_and(|w| !w.relaunch.is_empty());
+        let p = match (&self.spec, self.windows.first()) {
+            (Some(s), Some(_)) if hosted => s.clone(),
+            (None, Some(w)) if hosted => w.relaunch.clone(),
+            (_, Some(w)) => w.exe_path.clone(),
+            (s, None) => s.clone().unwrap_or_default(),
+        };
         let p = p.trim();
         (is_absolute(p) && !p.starts_with("aumid:")).then(|| p.to_string())
     }
@@ -205,7 +240,7 @@ pub fn running_app_id(item: &DockAppItem) -> String {
     let exe = item.exe_path.trim();
     let aumid = item.aumid.as_deref().map(str::trim).filter(|a| !a.is_empty());
     match aumid {
-        Some(a) if dock_icons::is_packaged_host(exe) => a.to_ascii_lowercase(),
+        Some(a) if dock_icons::is_packaged(item) => a.to_ascii_lowercase(),
         _ if !exe.is_empty() => exe.to_ascii_lowercase(),
         Some(a) => a.to_ascii_lowercase(),
         None => format!("hwnd:{:x}", item.hwnd),
@@ -241,11 +276,24 @@ pub fn pin_matches(spec: &str, item: &DockAppItem) -> bool {
     if let Some(a) = aumid {
         return item.aumid.as_deref().is_some_and(|x| x.trim().eq_ignore_ascii_case(a));
     }
-    !exe.is_empty() && (exe.eq_ignore_ascii_case(s) || exe_base == dock_icons::basename_lower(s))
+    // A web app is not its browser.
+    if web::site_of(item).is_some() {
+        return false;
+    }
+    // Absolute pins distinguish browsers and game launchers that share a filename. A helper
+    // process names its app (see `web::identify`).
+    if is_absolute(s) { return exe.eq_ignore_ascii_case(s) || item.relaunch.eq_ignore_ascii_case(s); }
+    !exe.is_empty() && exe_base == dock_icons::basename_lower(s)
 }
 
 /// Clean default name for a group (never a window title).
-fn default_name(spec: Option<&str>, windows: &[DockAppItem]) -> String {
+fn default_name(spec: Option<&str>, windows: &[DockAppItem], link: Option<&Link>) -> String {
+    // A web app pin is called what its shortcut is called, open or not.
+    if let (Some(s), Some(Link::Web { .. })) = (spec, link) {
+        if let Some(n) = std::path::Path::new(s.trim()).file_stem() {
+            return n.to_string_lossy().into_owned();
+        }
+    }
     if let Some(n) = windows.iter().map(|w| w.display_name.trim()).find(|n| !n.is_empty()) {
         return n.to_string();
     }
@@ -277,6 +325,7 @@ fn default_name(spec: Option<&str>, windows: &[DockAppItem]) -> String {
 /// Builds app groups: pinned specs in order (absorbing every window of their app), then unpinned
 /// running apps in first-seen order, one group per `app_id`. Window order is preserved (callers
 /// pass windows most-recent first).
+#[cfg(test)]
 pub fn build_groups(pinned: &[String], running: Vec<DockAppItem>) -> Vec<DockGroup> {
     build_groups_ordered(pinned, running, &[])
 }
@@ -284,7 +333,17 @@ pub fn build_groups(pinned: &[String], running: Vec<DockAppItem>) -> Vec<DockGro
 /// Like [`build_groups`], but keeps unpinned running apps in their stable `open_order` (launch /
 /// first-seen order) so switching windows never shuffles Dock tiles horizontally. Inside each
 /// group, `windows` keeps the caller's MRU order.
+#[cfg(test)]
 pub fn build_groups_ordered(pinned: &[String], running: Vec<DockAppItem>, open_order: &[String]) -> Vec<DockGroup> {
+    group_windows(pinned, running, open_order, &Default::default(), &Links::new())
+}
+
+pub fn configured_groups(dock: &DockConfig, running: Vec<DockAppItem>, order: &[String]) -> Vec<DockGroup> {
+    group_windows(&dock.pin_apps, running, order, &dock.window_exes, &web::links())
+}
+
+fn group_windows(pinned: &[String], running: Vec<DockAppItem>, open_order: &[String],
+                 aliases: &std::collections::BTreeMap<String, String>, links: &Links) -> Vec<DockGroup> {
     let ids: Vec<String> = running.iter().map(running_app_id).collect();
     let mut used = vec![false; running.len()];
     let mut groups: Vec<DockGroup> = Vec::new();
@@ -293,13 +352,19 @@ pub fn build_groups_ordered(pinned: &[String], running: Vec<DockAppItem>, open_o
         if spec_t.is_empty() || groups.iter().any(|g| g.spec.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case(spec_t))) {
             continue;
         }
-        let first = (0..running.len()).find(|&i| !used[i] && pin_matches(spec_t, &running[i]));
+        let link = links.get(&spec_t.to_ascii_lowercase());
+        // A configured program wins, except for a web app: its program is the whole browser.
+        let matches = |item: &DockAppItem| match (link, aliases.get(spec_t)) {
+            (Some(l @ Link::Web { .. }), _) | (Some(l), None) => l.matches(item),
+            (_, host) => pin_matches(host.map_or(spec_t, String::as_str), item),
+        };
+        let first = (0..running.len()).find(|&i| !used[i] && matches(&running[i]));
         let mut windows = Vec::new();
         let app_id = match first {
             Some(i) => {
                 let id = ids[i].clone();
                 for j in 0..running.len() {
-                    if !used[j] && (ids[j] == id || pin_matches(spec_t, &running[j])) {
+                    if !used[j] && (ids[j] == id || matches(&running[j])) {
                         used[j] = true;
                         windows.push(running[j].clone());
                     }
@@ -308,8 +373,12 @@ pub fn build_groups_ordered(pinned: &[String], running: Vec<DockAppItem>, open_o
             }
             None => spec_t.to_ascii_lowercase(),
         };
-        let display_name = default_name(Some(spec_t), &windows);
-        groups.push(DockGroup::new(app_id, display_name, Some(spec.clone()), windows, true));
+        let display_name = default_name(Some(spec_t), &windows, link);
+        let mut group = DockGroup::new(app_id, display_name, Some(spec.clone()), windows, true);
+        if let Some(Link::Web { id, own_icon: false, .. }) = link {
+            group.site = Some(id.to_ascii_lowercase().into());
+        }
+        groups.push(group);
     }
     let mut unpinned: Vec<DockGroup> = Vec::new();
     for (i, item) in running.into_iter().enumerate() {
@@ -319,8 +388,11 @@ pub fn build_groups_ordered(pinned: &[String], running: Vec<DockAppItem>, open_o
         if let Some(g) = unpinned.iter_mut().find(|g| g.app_id == ids[i]) {
             g.windows.push(item);
         } else {
-            let display_name = default_name(None, std::slice::from_ref(&item));
-            unpinned.push(DockGroup::new(ids[i].clone(), display_name, None, vec![item], false));
+            let display_name = default_name(None, std::slice::from_ref(&item), None);
+            let site = web::site_of(&item).filter(|_| item.icon_path.is_empty()).map(|s| s.to_ascii_lowercase().into());
+            let mut group = DockGroup::new(ids[i].clone(), display_name, None, vec![item], false);
+            group.site = site;
+            unpinned.push(group);
         }
     }
     if !open_order.is_empty() {
@@ -334,9 +406,10 @@ pub fn build_groups_ordered(pinned: &[String], running: Vec<DockAppItem>, open_o
 /// Dock section of a tile; separators sit between non-empty neighbouring sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
-    /// The Apps tile and pinned apps.
-    Pinned,
+    /// Open apps, pinned or not.
     Running,
+    /// Pinned apps that are not open.
+    Pinned,
     /// Stacks and Trash.
     Utility,
 }
@@ -348,38 +421,49 @@ pub struct Tile {
     pub section: Section,
     /// Index into the group list for app tiles.
     pub group: Option<usize>,
-    /// Whether this app currently has open windows (used to prioritize keeping running apps visible on overflow).
-    pub running: bool,
+    /// Kept in the Dock.
+    pub pinned: bool,
 }
 
-/// Tile order: `[Apps] [pinned…] │ [running…] │ [Downloads] [Screenshots] [Trash]`.
+/// Tile order: `[Apps] [open…] │ [pinned, not open…] │ [Downloads] [Screenshots] [Trash]`.
+///
+/// Open apps keep one order: pinned ones as they are pinned, then the others as they were opened.
+/// The Apps tile leads the first group.
 ///
 /// B7: stacks and Trash follow `dock.stacks` / `dock.trash`; the Screenshots stack appears only
-/// while its folder holds captures, so a fresh install shows `[Downloads] [Trash]`.
+/// while its folder holds captures, so a fresh install shows `[Downloads]` (Trash is opt-in).
 pub fn build_tiles(groups: &[DockGroup], cfg: &DockConfig, screenshots_nonempty: bool) -> Vec<Tile> {
-    let mut out = vec![Tile { key: TileKey::Apps, section: Section::Pinned, group: None, running: false }];
-    for (i, g) in groups.iter().enumerate().filter(|(_, g)| g.pinned) {
-        out.push(Tile { key: g.key(), section: Section::Pinned, group: Some(i), running: g.is_running() });
-    }
-    for (i, g) in groups.iter().enumerate().filter(|(_, g)| !g.pinned) {
-        out.push(Tile { key: g.key(), section: Section::Running, group: Some(i), running: g.is_running() });
-    }
+    let app = |i: usize, g: &DockGroup, section| Tile { key: g.key(), section, group: Some(i), pinned: g.pinned };
+    let other = |key, section| Tile { key, section, group: None, pinned: false };
+    let mut out: Vec<Tile> = Vec::with_capacity(groups.len() + 4);
+    // `groups` lists the pins first, so both parts follow it.
+    out.extend(groups.iter().enumerate().filter(|(_, g)| g.is_running() && (g.pinned || !cfg.pinned_only)).map(|(i, g)| app(i, g, Section::Running)));
+    out.extend(groups.iter().enumerate().filter(|(_, g)| !g.is_running() && g.pinned).map(|(i, g)| app(i, g, Section::Pinned)));
+    out.insert(0, other(TileKey::Apps, out.first().map_or(Section::Pinned, |t| t.section)));
     if cfg.stacks {
-        out.push(Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, running: false });
+        out.push(other(TileKey::Stack(StackKind::Downloads), Section::Utility));
         if screenshots_nonempty {
-            out.push(Tile { key: TileKey::Stack(StackKind::Screenshots), section: Section::Utility, group: None, running: false });
+            out.push(other(TileKey::Stack(StackKind::Screenshots), Section::Utility));
         }
     }
     if cfg.trash {
-        out.push(Tile { key: TileKey::Trash, section: Section::Utility, group: None, running: false });
+        out.push(other(TileKey::Trash, Section::Utility));
     }
     out
 }
 
-/// Win+1..9 target: the `index`-th (`0`-based) app tile, pinned then running, in display order.
-/// The Apps tile, stacks and Trash are not counted, as on the Windows taskbar.
+/// Win+1..9 target: the `index`-th (`0`-based) visible app, pins first and in their own order. An
+/// app so keeps its number when it opens and moves to the open group. The Apps tile, stacks and
+/// Trash are not counted.
 pub fn nth_app(tiles: &[Tile], index: usize) -> Option<TileKey> {
-    tiles.iter().filter(|t| t.key.is_app()).nth(index).map(|t| t.key)
+    tiles.iter().find(|t| digit_of(tiles, t.key) == u8::try_from(index + 1).ok()).map(|t| t.key)
+}
+
+/// Digit (`1..=9`) that opens app tile `key` while Win is held.
+pub fn digit_of(tiles: &[Tile], key: TileKey) -> Option<u8> {
+    let own = tiles.iter().find(|t| t.key == key && key.is_app())?.group?;
+    let before = tiles.iter().filter(|t| t.key.is_app() && t.group.is_some_and(|g| g < own)).count();
+    u8::try_from(before + 1).ok().filter(|d| *d <= 9)
 }
 
 /// B3: double-click debounce. One launch per app until its window appears (or [`LAUNCH_HOLD`]).
@@ -493,14 +577,29 @@ pub(crate) fn win(hwnd: isize, pid: u32, exe: &str, title: &str, aumid: Option<&
         is_active: false,
         is_minimized: false,
         is_cloaked: false,
-        app_id: String::new(),
-        display_name: String::new(),
+        ..DockAppItem::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_filename_and_shared_game_launcher_keep_distinct_tiles() {
+        let mut dock = DockConfig::default();
+        dock.pin_apps = vec![r"C:\A\launcher.exe".into(), r"C:\B\launcher.exe".into(), r"C:\Games\Story.lnk".into()];
+        dock.window_exes.insert(dock.pin_apps[2].clone(), r"D:\Games\Story.exe".into());
+        let groups = configured_groups(&dock, vec![
+            win(1, 1, r"C:\B\launcher.exe", "", None),
+            win(2, 2, r"D:\Games\Story.exe", "", None),
+        ], &[]);
+        assert_eq!(groups.len(), 3);
+        assert!(groups[0].windows.is_empty());
+        assert_eq!(groups[1].windows[0].hwnd, 1);
+        assert_eq!(groups[2].windows[0].hwnd, 2);
+        assert_eq!(groups[2].launch_target().unwrap(), dock.pin_apps[2]);
+    }
 
     #[test]
     fn groups_by_app_and_matches_pins_without_titles() {
@@ -555,19 +654,86 @@ mod tests {
         let fresh = build_tiles(&groups, &cfg(true, true), false);
         assert_eq!(
             keys(&fresh),
-            vec![TileKey::Apps, groups[0].key(), groups[1].key(), TileKey::Stack(StackKind::Downloads), TileKey::Trash],
+            vec![TileKey::Apps, groups[1].key(), groups[0].key(), TileKey::Stack(StackKind::Downloads), TileKey::Trash],
             "fresh install: [Downloads] [Trash], no empty Screenshots stack"
         );
         let shots = build_tiles(&groups, &cfg(true, true), true);
         assert_eq!(keys(&shots)[3..], [TileKey::Stack(StackKind::Downloads), TileKey::Stack(StackKind::Screenshots), TileKey::Trash]);
         let none = build_tiles(&groups, &cfg(false, false), true);
-        assert_eq!(keys(&none), vec![TileKey::Apps, groups[0].key(), groups[1].key()]);
+        assert_eq!(keys(&none), vec![TileKey::Apps, groups[1].key(), groups[0].key()]);
         let trash_only = build_tiles(&groups, &cfg(false, true), true);
         assert_eq!(*keys(&trash_only).last().unwrap(), TileKey::Trash);
         assert!(!keys(&trash_only).iter().any(|k| matches!(k, TileKey::Stack(_))));
-        assert_eq!(fresh[1].section, Section::Pinned);
-        assert_eq!(fresh[2].section, Section::Running);
-        assert_eq!(fresh[3].section, Section::Utility);
+        assert_eq!([0, 1, 2, 3].map(|i| fresh[i].section), [Section::Running, Section::Running, Section::Pinned, Section::Utility]);
+        // Nothing open: the Apps tile leads the pinned apps.
+        let idle = build_tiles(&build_groups(&["a.exe".into()], vec![]), &cfg(false, false), false);
+        assert_eq!([idle[0].section, idle[1].section], [Section::Pinned; 2]);
+    }
+
+    #[test]
+    fn open_apps_come_first_and_each_app_keeps_its_place_and_number() {
+        let pins: Vec<String> = ["a.exe", "b.exe", "c.exe", "d.exe"].map(String::from).to_vec();
+        let run = |names: &[&str]| -> Vec<DockAppItem> { names.iter().enumerate().map(|(i, n)| win(i as isize + 1, i as u32 + 1, &format!(r"C:\x\{n}.exe"), n, None)).collect() };
+        let look = |names: &[&str]| {
+            let groups = build_groups(&pins, run(names));
+            let tiles = build_tiles(&groups, &cfg(false, false), false);
+            let mut out = String::new();
+            for w in tiles.windows(2) {
+                if w[0].section != w[1].section {
+                    out.push('|');
+                }
+                let name = groups[w[1].group.unwrap()].launch_target().unwrap();
+                out.push_str(name.rsplit('\\').next().unwrap().trim_end_matches(".exe"));
+                out.push_str(&digit_of(&tiles, w[1].key).unwrap().to_string());
+            }
+            out
+        };
+        assert_eq!(look(&[]), "a1b2c3d4");
+        assert_eq!(look(&["c"]), "c3|a1b2d4");
+        // Pinned apps in pin order whatever was used last, then the rest.
+        assert_eq!(look(&["x", "d", "a"]), "a1d4x5|b2c3");
+        assert_eq!(look(&["x", "d", "c", "b", "a"]), "a1b2c3d4x5");
+    }
+
+    #[test]
+    fn web_apps_get_their_own_tile_and_join_their_pin() {
+        let web = r"C:\Web\web.exe";
+        let window = |id: isize, aumid: &str| {
+            let mut w = win(id, 7, web, "title", Some(aumid));
+            web::identify(&mut w);
+            w
+        };
+        let windows = || vec![window(1, "Web"), window(2, "Web.chat.example.com_/app"), window(3, "Web.mail.example.com_/")];
+        let g = build_groups(&[web.into()], windows());
+        assert_eq!(g.iter().map(|g| g.windows.len()).collect::<Vec<_>>(), [1, 1, 1], "the browser keeps only its own windows");
+        assert_eq!((g[1].display_name.as_str(), g[1].site.as_deref()), ("Example Chat", Some("chat.example.com_/app")));
+        assert_eq!(g[1].launch_target().unwrap(), r#""C:\Web\web.exe" --app=https://chat.example.com/app"#, "a new window of the app, not of the browser");
+        assert_eq!((g[1].reveal_path(), g[1].admin_target(), g[1].open_with_exe()), (None, None, None));
+        // Its pin takes the window over, under the name of the shortcut.
+        let pin = r"C:\Pins\Team chat.lnk";
+        let links = Links::from([(pin.to_ascii_lowercase(), Link::Web { dir: r"c:\web".into(), id: "chat.example.com_/app".into(), own_icon: false })]);
+        // Even when the whole browser is set as the pin's program.
+        let aliases = [(pin.to_string(), web.to_string())].into();
+        for open in [true, false] {
+            let g = group_windows(&[pin.into(), web.into()], if open { windows() } else { vec![] }, &[], &aliases, &links);
+            assert_eq!((g[0].display_name.as_str(), g[0].site.as_deref()), ("Team chat", Some("chat.example.com_/app")));
+            assert_eq!(g[0].windows.iter().map(|w| w.hwnd).collect::<Vec<_>>(), if open { vec![2] } else { vec![] });
+            assert_eq!(g[0].launch_target().as_deref(), Some(pin));
+            assert_eq!(g.len(), if open { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn pinned_mode_keeps_running_pins_and_utilities_in_keyboard_order() {
+        let groups = build_groups(&["a.exe".into()], vec![
+            win(7, 1, r"C:\b\b.exe", "b", None), win(8, 2, r"C:\a\a.exe", "a", None),
+        ]);
+        let pins = build_tiles(&groups, &DockConfig { pinned_only: true, ..cfg(true, true) }, false);
+        assert_eq!(pins[1].section, Section::Running);
+        assert_eq!(nth_app(&pins, 0), Some(groups[0].key()));
+        assert_eq!(nth_app(&pins, 1), None);
+        assert_eq!(pins[2].key, TileKey::Stack(StackKind::Downloads));
+        assert_eq!(pins[3].key, TileKey::Trash);
     }
 
     #[test]

@@ -220,7 +220,7 @@ fn ensure_window() -> HWND {
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class,
-            w!("AetherShell Keep or Revert"),
+            w!("Snow Keep or Revert"),
             WS_POPUP,
             0,
             0,

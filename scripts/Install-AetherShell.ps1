@@ -180,7 +180,7 @@ function New-Shortcut([string]$Path, [string]$Target, [string]$Arguments, [strin
     $lnk.TargetPath = $Target
     $lnk.Arguments = $Arguments
     $lnk.WorkingDirectory = $installDir
-    $lnk.IconLocation = "$Target,0"
+    $lnk.IconLocation = if ($Arguments -eq '') { "$installDir\Snow.ico,0" } else { "$Target,0" }
     $lnk.Description = $Description
     $lnk.Save()
 }
@@ -190,9 +190,15 @@ function New-Shortcut([string]$Path, [string]$Target, [string]$Arguments, [strin
 function Install-StartMenuShortcuts {
     $programs = [Environment]::GetFolderPath('Programs')
     $dash = [char]0x2014
-    New-Shortcut (Join-Path $programs 'AetherShell.lnk') $installedShell '' 'AetherShell desktop shell'
-    New-Shortcut (Join-Path $programs "AetherShell $dash Restore Windows.lnk") $installedShell '--restore-taskbar' `
-        'Restore the Windows taskbar and undo AetherShell desktop changes'
+    New-Shortcut (Join-Path $programs 'Snow.lnk') $installedShell '' 'Snow desktop shell'
+    New-Shortcut (Join-Path $programs "Snow $dash Restore Windows.lnk") $installedShell '--restore-taskbar' `
+        'Restore the Windows taskbar and undo Snow desktop changes'
+    foreach ($name in 'AetherShell.lnk', "AetherShell $dash Restore Windows.lnk") {
+        $old = Join-Path $programs $name
+        if ((Test-Path -LiteralPath $old) -and ((New-Object -ComObject WScript.Shell).CreateShortcut($old).TargetPath -eq $installedShell)) {
+            Remove-Item -LiteralPath $old
+        }
+    }
 }
 
 function Stop-AllRoles {
@@ -300,6 +306,7 @@ if ($Rollback) {
     }
 
     Copy-Item -LiteralPath $shellSrc -Destination $installedShell -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\Snow.ico') -Destination $installDir -Force
 
     # Retire the old standalone aether-lens.exe (archived in .prev); Lens runs inside aether-shell.exe
     $retiredLens = Join-Path $installDir 'aether-lens.exe'

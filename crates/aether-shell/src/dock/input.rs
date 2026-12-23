@@ -1,15 +1,17 @@
 //! Pointer and keyboard routing for the Dock window.
 //!
 //! Pointer: hover lift + label, press squish, click on release over the same tile, pointer
-//! capture drag-to-reorder (`drag::DragState`), wheel cycling, middle click = new window,
-//! right click = menus (Shift held adds Force quit). Esc, `WM_CAPTURECHANGED` and
+//! capture drag-to-reorder (`drag::DragState`), middle click = new window, right click = menus
+//! (Shift held adds Open as administrator and Force quit). As on the Windows taskbar, Shift+click
+//! opens a new window, Ctrl+Shift+click starts elevated and Ctrl+click steps through windows. The
+//! wheel steps through an app's windows, with Ctrl changes that app's volume, and anywhere else
+//! on the Dock changes the master volume. Esc, `WM_CAPTURECHANGED` and
 //! `WM_CANCELMODE` cancel a drag.
 //!
 //! Keyboard session (Dock hotkey on a visible Dock): the Dock takes focus, arrows move the
 //! selection, Enter clicks, Shift+Enter opens a new window, Apps / Shift+F10 opens the menu,
 //! Esc ends the session and gives focus back. No global keys are registered here.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use aether_types::DockPosition;
@@ -17,7 +19,7 @@ use aether_ui::motion::preset;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_APPS, VK_DOWN, VK_END,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_APPS, VK_CONTROL, VK_DOWN, VK_END,
     VK_ESCAPE, VK_F10, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -32,7 +34,6 @@ use crate::autohide::{Fg, Signal};
 
 const WM_MOUSELEAVE_EVT: u32 = 0x02A3;
 
-static KB_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Keyboard navigation state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +44,7 @@ pub struct KbSession {
 }
 
 pub fn kb_active() -> bool {
-    KB_ACTIVE.load(Ordering::Acquire)
+    window::host().keyboard.get()
 }
 
 /// Next selection along the Dock's tile order; arrows follow the Dock's axis, the other pair
@@ -82,16 +83,32 @@ pub fn begin_session() {
         let _ = SetFocus(Some(hwnd));
         prev.0 as isize
     };
-    KB_ACTIVE.store(true, Ordering::Release);
+    window::host().keyboard.set(true);
     with_dock(|s| s.kb = Some(KbSession { sel: first, prev }));
     window::hold(true);
     window::show_label(first, true);
     window::repaint();
 }
 
+/// Moves the keyboard selection to the next tile and starts over after the last.
+pub fn advance() {
+    let keys = tile_keys();
+    let next = with_dock(|s| {
+        let k = s.kb.as_mut()?;
+        let i = keys.iter().position(|x| *x == k.sel).map_or(0, |i| (i + 1) % keys.len());
+        k.sel = *keys.get(i)?;
+        Some(k.sel)
+    })
+    .flatten();
+    if let Some(k) = next {
+        window::show_label(k, false);
+        window::repaint();
+    }
+}
+
 /// Ends the keyboard session; `yield_focus` hands focus back to the previous window.
 pub fn end_session(yield_focus: bool) {
-    if !KB_ACTIVE.swap(false, Ordering::AcqRel) {
+    if !window::host().keyboard.replace(false) {
         return;
     }
     let hwnd = window::dock_hwnd();
@@ -113,8 +130,14 @@ pub fn end_session(yield_focus: bool) {
     window::repaint();
 }
 
+/// Shift and Ctrl as `(shift, ctrl)`.
+fn modifiers() -> (bool, bool) {
+    // SAFETY: stateless key-state queries.
+    unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) < 0, GetKeyState(i32::from(VK_CONTROL.0)) < 0) }
+}
+
 fn on_key(vk: u16) -> bool {
-    let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+    let (shift, ctrl) = modifiers();
     let Some((sel, pos)) = with_dock(|s| s.kb.map(|k| (k.sel, s.geom.as_ref().map_or(DockPosition::Bottom, |g| g.pos)))).flatten() else {
         return false;
     };
@@ -122,7 +145,7 @@ fn on_key(vk: u16) -> bool {
         v if v == VK_ESCAPE.0 => end_session(true),
         v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
             if shift && sel.is_app() {
-                window::new_window(sel);
+                window::click_with(sel, shift, ctrl);
             } else {
                 end_session(false);
                 window::click_tile(sel);
@@ -265,6 +288,8 @@ fn press(hwnd: HWND, lp: LPARAM) {
         unsafe {
             SetCapture(hwnd);
         }
+        // A press answers the hover: no label or window list may open over it.
+        window::hide_label();
         window::hold(true);
     }
     window::request_frames();
@@ -290,7 +315,12 @@ fn release(hwnd: HWND, lp: LPARAM) {
     if pressed.is_some() {
         window::hold(false);
     }
-    if let Some(d) = drag {
+    if let Some(mut d) = drag {
+        if d.insert.is_some() && !d.was_pinned {
+            // A web app is kept through a shortcut written now.
+            let group = with_dock(|s| s.group(d.key).cloned()).flatten();
+            d.spec = group.and_then(|g| super::web::keep(&g, &super::web::shortcuts_dir()));
+        }
         let pins = app::config().dock.pin_apps.clone();
         if let DragOutcome::Pins(next) = d.outcome(&pins) {
             app::edit_config(|c| c.dock.pin_apps = next);
@@ -307,7 +337,8 @@ fn release(hwnd: HWND, lp: LPARAM) {
     window::paint();
     if let Some((k, _)) = pressed.filter(|(k, _)| Some(*k) == hit) {
         window::hide_label();
-        window::click_tile(k);
+        let (shift, ctrl) = modifiers();
+        window::click_with(k, shift, ctrl);
     }
 }
 
@@ -340,8 +371,18 @@ fn wheel(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
         let _ = ScreenToClient(hwnd, &mut pt);
     }
     let lp_client = LPARAM(((pt.y as u16 as isize) << 16) | (pt.x as u16 as isize));
-    if let Some(k) = hit_at(lp_client).filter(|k| k.is_app()) {
-        window::cycle(k, delta < 0);
+    match hit_at(lp_client).filter(|k| k.is_app()) {
+        // MK_CONTROL
+        Some(k) if wp.0 & 0x0008 != 0 => window::app_volume(k, delta),
+        Some(k) => {
+            // Smooth wheels and touchpads send many small steps; one notch is one window.
+            let n = with_dock(|s| super::activity::notches(&mut s.wheel, delta)).unwrap_or(0);
+            if n != 0 {
+                window::hide_label();
+                window::cycle(k, n < 0);
+            }
+        }
+        None => app::wheel_volume(hwnd, delta),
     }
 }
 
@@ -368,12 +409,12 @@ pub fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_MBUTTONUP => {
             if let Some(k) = hit_at(lp).filter(|k| k.is_app()) {
+                window::hide_label();
                 window::new_window(k);
             }
         }
         WM_RBUTTONUP => {
-            // SAFETY: stateless key-state query.
-            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+            let (shift, _) = modifiers();
             let key = hit_at(lp);
             if let Some(m) = window::menu_for(key, shift) {
                 window::open_menu(m);

@@ -186,6 +186,92 @@ impl Drop for DibBuffer {
     }
 }
 
+#[derive(Default)]
+struct DibTarget {
+    dc_rt: Option<ID2D1DCRenderTarget>,
+    dib: Option<DibBuffer>,
+    res: TargetResources,
+    dpi: f32,
+}
+
+impl DibTarget {
+    fn reset(&mut self) {
+        (self.dc_rt, self.dib) = (None, None);
+        self.res.reset();
+    }
+
+    fn has_size(&self, w: i32, h: i32) -> bool {
+        self.dib.as_ref().is_some_and(|d| d.w == w && d.h == h)
+    }
+
+    fn prepare(&mut self, gfx: &Gfx, w: i32, h: i32, dpi_f: f32, alpha: D2D1_ALPHA_MODE) -> Result<bool> {
+        let mut recreated = false;
+        if !self.has_size(w, h) {
+            self.dib = None;
+            self.dib = Some(DibBuffer::new(w, h)?);
+            recreated = true;
+        }
+        if self.dc_rt.is_none() {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: alpha },
+                dpiX: dpi_f,
+                dpiY: dpi_f,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            // SAFETY: creating CPU-backed DC render target.
+            self.dc_rt = Some(unsafe { gfx.factory.CreateDCRenderTarget(&props)? });
+            self.res.reset();
+            self.dpi = dpi_f;
+            recreated = true;
+        }
+        Ok(recreated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render(&mut self, gfx: &Gfx, (w, h): (i32, i32), dpi: u32, tokens: &DesignTokens, bg: u32, cmds: &[Cmd], region: Option<RectPx>) -> Result<HDC> {
+        let (Some(rt), Some(dib)) = (self.dc_rt.as_ref(), self.dib.as_ref()) else {
+            return Ok(HDC::default());
+        };
+        let dpi_f = dpi as f32;
+        let b = region.unwrap_or(RectPx::new(0, 0, w, h));
+        let bind_rc = RECT { left: b.l, top: b.t, right: b.r, bottom: b.b };
+        let mem_dc = dib.mem_dc;
+        // SAFETY: `mem_dc` owns a valid top-down 32bpp DIB containing `bind_rc`.
+        let res = unsafe {
+            if (self.dpi - dpi_f).abs() > 0.1 {
+                rt.SetDpi(dpi_f, dpi_f);
+                self.dpi = dpi_f;
+            }
+            rt.BindDC(mem_dc, &bind_rc)?;
+            let shifted;
+            let draw_cmds = match region {
+                Some(r) => { shifted = shift_cmds(cmds, r, dpi); &shifted[..] }
+                None => cmds,
+            };
+            let base_rt: ID2D1RenderTarget = rt.cast()?;
+            render_cmds(gfx, &base_rt, &mut self.res, tokens, bg, draw_cmds)
+        };
+        if let Err(e) = res {
+            if e.code() == D2DERR_RECREATE_TARGET {
+                self.dc_rt = None;
+                self.res.reset();
+            }
+            return Err(e);
+        }
+        Ok(mem_dc)
+    }
+}
+
+fn resolve_dirty(full: bool, dirty: Option<RectPx>, w: i32, h: i32) -> Option<RectPx> {
+    (!full)
+        .then_some(dirty)
+        .flatten()
+        .map(|d| dirty_region(d, w, h))
+        .filter(|r| i64::from(r.width()) * i64::from(r.height()) * 2 <= i64::from(w) * i64::from(h))
+}
+
 /// Total failed `UpdateLayeredWindowIndirect` commits in this process (diagnostics).
 static ULW_FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -201,10 +287,7 @@ pub fn ulw_failures() -> u64 {
 /// (no double-blended AA seams), and `prcDirty` + `ULW_EX_NORESIZE` limit the copy into the window.
 #[derive(Default)]
 pub struct LayeredSurface {
-    dc_rt: Option<ID2D1DCRenderTarget>,
-    dib: Option<DibBuffer>,
-    res: TargetResources,
-    dpi: f32,
+    target: DibTarget,
     has_frame: bool,
     /// `(w, h, dpi)` of the last committed frame.
     last: Option<(i32, i32, u32)>,
@@ -216,9 +299,7 @@ pub struct LayeredSurface {
 
 impl LayeredSurface {
     pub fn reset(&mut self) {
-        self.dc_rt = None;
-        self.dib = None;
-        self.res.reset();
+        self.target.reset();
         self.has_frame = false;
         self.last = None;
     }
@@ -268,76 +349,25 @@ impl LayeredSurface {
     pub fn present(&mut self, gfx: &Gfx, hwnd: HWND, frame: &Frame<'_>) -> Result<Presented> {
         let (w, h) = (frame.phys_w.max(1), frame.phys_h.max(1));
         let dpi = frame.dpi.max(96);
-        let dpi_f = dpi as f32;
         let mut full = !self.has_frame || self.force_full.get() || self.last != Some((w, h, dpi));
-
-        if self.dib.as_ref().is_none_or(|d| d.w != w || d.h != h) {
-            self.dib = None;
-            self.dib = Some(DibBuffer::new(w, h)?);
+        if self.target.prepare(gfx, w, h, dpi as f32, D2D1_ALPHA_MODE_PREMULTIPLIED)? {
             full = true;
         }
-        if self.dc_rt.is_none() {
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: dpi_f,
-                dpiY: dpi_f,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            // SAFETY: creating CPU-backed DC render target.
-            self.dc_rt = Some(unsafe { gfx.factory.CreateDCRenderTarget(&props)? });
-            self.res.reset();
-            self.dpi = dpi_f;
-            full = true;
-        }
-        let region = if full { None } else { frame.dirty.map(|d| dirty_region(d, w, h)) };
-        // Over half the surface: a single full copy is cheaper than a large partial one.
-        let region = region.filter(|r| i64::from(r.width()) * i64::from(r.height()) * 2 <= i64::from(w) * i64::from(h));
+        let region = resolve_dirty(full, frame.dirty, w, h);
         if let Some(r) = region.filter(RectPx::is_empty) {
-            // Nothing to redraw: commit position / alpha only.
             if self.transform(hwnd, frame.pos, frame.alpha) {
                 return Ok(Presented::Dirty(r));
             }
             return self.present(gfx, hwnd, &Frame { dirty: None, ..*frame });
         }
-        let (Some(rt), Some(dib)) = (self.dc_rt.as_ref(), self.dib.as_ref()) else {
-            return Ok(Presented::Full);
-        };
-        let bind = region.unwrap_or(RectPx::new(0, 0, w, h));
-        let bind_rc = RECT { left: bind.l, top: bind.t, right: bind.r, bottom: bind.b };
-        // SAFETY: `mem_dc` owns a valid top-down 32bpp DIB containing `bind_rc`.
-        unsafe {
-            if (self.dpi - dpi_f).abs() > 0.1 {
-                rt.SetDpi(dpi_f, dpi_f);
-                self.dpi = dpi_f;
-            }
-            rt.BindDC(dib.mem_dc, &bind_rc)?;
-            // Scene DIPs are surface-relative: a dirty frame shifts its commands (not the target
-            // transform, which would turn off DirectWrite's vertical baseline snapping) so the bound
-            // rect's origin lines up, and drops leaves that cannot touch it.
-            let shifted;
-            let cmds = match region {
-                Some(r) => {
-                    shifted = shift_cmds(frame.cmds, r, dpi);
-                    &shifted[..]
-                }
-                None => frame.cmds,
-            };
-            let base_rt: ID2D1RenderTarget = rt.cast()?;
-            if let Err(e) = render_cmds(gfx, &base_rt, &mut self.res, frame.tokens, frame.bg_clear, cmds) {
-                if e.code() == D2DERR_RECREATE_TARGET {
-                    self.dc_rt = None;
-                    self.res.reset();
-                }
+        let mem_dc = match self.target.render(gfx, (w, h), dpi, frame.tokens, frame.bg_clear, frame.cmds, region) {
+            Ok(dc) if !dc.is_invalid() => dc,
+            Ok(_) => return Ok(Presented::Full),
+            Err(e) => {
                 self.force_full.set(true);
                 return Err(e);
             }
-        }
-        let mem_dc = dib.mem_dc;
+        };
         let dirty = region.map(|r| RECT { left: r.l, top: r.t, right: r.r, bottom: r.b });
         if let Err(code) = ulw_commit(hwnd, mem_dc, (w, h), frame.pos, frame.alpha, dirty.as_ref()) {
             self.on_commit_failed(hwnd, code);
@@ -398,10 +428,7 @@ impl LayeredSurface {
 /// mutually exclusive on one window).
 #[derive(Default)]
 pub struct RetainedSurface {
-    dc_rt: Option<ID2D1DCRenderTarget>,
-    dib: Option<DibBuffer>,
-    res: TargetResources,
-    dpi: f32,
+    target: DibTarget,
     /// `(w, h, dpi)` of the frame held in the DIB.
     last: Option<(i32, i32, u32)>,
     force_full: bool,
@@ -413,9 +440,7 @@ pub struct RetainedSurface {
 impl RetainedSurface {
     /// Drops the target and the retained frame (`WM_SIZE`, `WM_DPICHANGED`, theme change).
     pub fn reset(&mut self) {
-        self.dc_rt = None;
-        self.dib = None;
-        self.res.reset();
+        self.target.reset();
         self.last = None;
         self.force_full = true;
     }
@@ -459,10 +484,6 @@ impl RetainedSurface {
                 self.force_full = true;
                 self.failures = self.failures.saturating_add(1);
                 self.limit = if e.code() == D2DERR_RECREATE_TARGET { 10 } else { 3 };
-                if e.code() == D2DERR_RECREATE_TARGET {
-                    self.dc_rt = None;
-                    self.res.reset();
-                }
                 Err(e)
             }
         }
@@ -481,58 +502,18 @@ impl RetainedSurface {
     ) -> Result<Presented> {
         let (w, h) = (w.max(1), h.max(1));
         let dpi = dpi.max(96);
-        let dpi_f = dpi as f32;
         let mut full = self.force_full || self.last != Some((w, h, dpi));
-        if self.dib.as_ref().is_none_or(|d| d.w != w || d.h != h) {
-            self.dib = None;
+        if !self.target.has_size(w, h) {
             self.last = None;
-            self.dib = Some(DibBuffer::new(w, h)?);
+        }
+        if self.target.prepare(gfx, w, h, dpi as f32, D2D1_ALPHA_MODE_IGNORE)? {
             full = true;
         }
-        if self.dc_rt.is_none() {
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
-                dpiX: dpi_f,
-                dpiY: dpi_f,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            // SAFETY: creating a CPU-backed DC render target.
-            self.dc_rt = Some(unsafe { gfx.factory.CreateDCRenderTarget(&props)? });
-            self.res.reset();
-            self.dpi = dpi_f;
-            full = true;
-        }
-        let region = if full { None } else { dirty.map(|d| dirty_region(d, w, h)) };
-        let region = region.filter(|r| i64::from(r.width()) * i64::from(r.height()) * 2 <= i64::from(w) * i64::from(h));
+        let region = resolve_dirty(full, dirty, w, h);
         if let Some(r) = region.filter(RectPx::is_empty) {
             return Ok(Presented::Dirty(r));
         }
-        let (Some(rt), Some(dib)) = (self.dc_rt.as_ref(), self.dib.as_ref()) else {
-            return Ok(Presented::Full);
-        };
-        let bind = region.unwrap_or(RectPx::new(0, 0, w, h));
-        let bind_rc = RECT { left: bind.l, top: bind.t, right: bind.r, bottom: bind.b };
-        // SAFETY: `mem_dc` owns a valid top-down 32bpp DIB containing `bind_rc`.
-        unsafe {
-            if (self.dpi - dpi_f).abs() > 0.1 {
-                rt.SetDpi(dpi_f, dpi_f);
-                self.dpi = dpi_f;
-            }
-            rt.BindDC(dib.mem_dc, &bind_rc)?;
-            // Commands are shifted (not the target transform) to keep DirectWrite baseline snapping.
-            let shifted;
-            let cmds = match region {
-                Some(r) => {
-                    shifted = shift_cmds(cmds, r, dpi);
-                    &shifted[..]
-                }
-                None => cmds,
-            };
-            let base_rt: ID2D1RenderTarget = rt.cast()?;
-            render_cmds(gfx, &base_rt, &mut self.res, tokens, bg | 0xFF, cmds)?;
-        }
+        let _ = self.target.render(gfx, (w, h), dpi, tokens, bg | 0xFF, cmds, region)?;
         self.last = Some((w, h, dpi));
         self.force_full = false;
         Ok(region.map_or(Presented::Full, Presented::Dirty))
@@ -545,7 +526,7 @@ impl RetainedSurface {
     /// whole surface. `None` before the first frame or for a rect outside the surface (render in
     /// full); an empty rect for `dy_px == 0`.
     pub fn scroll(&mut self, rect_px: RectPx, dy_px: i32) -> Option<RectPx> {
-        let (Some(dib), true) = (self.dib.as_ref(), self.has_frame()) else { return None };
+        let (Some(dib), true) = (self.target.dib.as_ref(), self.has_frame()) else { return None };
         if dib.bits.is_null() {
             return None;
         }
@@ -597,7 +578,7 @@ impl RetainedSurface {
     /// Copies `rc_paint` of the retained frame to `hdc` (`BitBlt SRCCOPY`); `false` (painting
     /// nothing) before the first complete frame.
     pub fn blit(&self, hdc: HDC, rc_paint: RECT) -> bool {
-        let (Some(dib), true) = (self.dib.as_ref(), self.has_frame()) else { return false };
+        let (Some(dib), true) = (self.target.dib.as_ref(), self.has_frame()) else { return false };
         let l = rc_paint.left.clamp(0, dib.w);
         let t = rc_paint.top.clamp(0, dib.h);
         let r = rc_paint.right.clamp(l, dib.w);
@@ -916,25 +897,6 @@ impl<'a> Frame<'a> {
     }
 }
 
-#[cfg(test)]
-mod v5_tests {
-    use super::*;
-
-    #[test]
-    fn rect_px_union_and_frame_defaults() {
-        let a = RectPx::new(0, 0, 10, 10);
-        let b = RectPx::new(5, -2, 20, 4);
-        assert_eq!(a.union(&b), RectPx::new(0, -2, 20, 10));
-        assert_eq!(RectPx::default().union(&b), b);
-        assert!(RectPx::new(3, 3, 3, 9).is_empty());
-        assert_eq!((b.width(), b.height()), (15, 6));
-        let tokens = DesignTokens::from_config(&aether_types::Config::default());
-        let f = Frame::new(880, 640, 96, &tokens, &[]);
-        assert_eq!((f.alpha, f.pos, f.dirty), (255, None, None));
-        assert!(!LayeredSurface::default().has_frame());
-    }
-}
-
 /// Moves and/or re-fades any layered window's last committed frame (`hdcSrc = NULL`), without
 /// redrawing. Fails harmlessly on a window that never received a frame.
 pub fn ulw_cached(hwnd: HWND, pos: Option<(i32, i32)>, alpha: u8) -> bool {
@@ -968,9 +930,11 @@ pub fn ulw_cached(hwnd: HWND, pos: Option<(i32, i32)>, alpha: u8) -> bool {
 mod tests {
     use super::*;
     use crate::scene::{Align, BitmapData, Canvas, FontRole, Rect};
+    use crate::widgets::{Button, ButtonStyle, Toggle, VirtualList};
     use aether_types::Config;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
+    use std::sync::Arc;
     use std::time::Instant;
     use windows::core::w;
     use windows::Win32::Foundation::{CloseHandle, LPARAM, LRESULT, WPARAM};
@@ -979,8 +943,8 @@ mod tests {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOZORDER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows_numerics::Matrix3x2;
 
@@ -988,19 +952,13 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
-    /// Hidden layered window (880x640 by default), destroyed on drop.
     struct BenchWindow(HWND);
-
-    /// Benchmarks share the machine with each other: one at a time.
     static BENCH_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     impl BenchWindow {
-        fn new() -> Self {
-            Self::sized(880, 640)
-        }
-
+        fn new() -> Self { Self::sized(880, 640) }
         fn sized(width: i32, height: i32) -> Self {
-            // SAFETY: registers an idempotent class and creates a hidden window owned by the caller.
+            // SAFETY: idempotent window class + hidden window owned by caller.
             unsafe {
                 let hinst = GetModuleHandleW(None).unwrap();
                 let class = w!("AetherUiBenchLayered");
@@ -1012,45 +970,30 @@ mod tests {
                     ..Default::default()
                 };
                 let _ = RegisterClassExW(&wc);
-                let hwnd = CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-                    class,
-                    w!("AetherUiBench"),
-                    WS_POPUP,
-                    0,
-                    0,
-                    width,
-                    height,
-                    None,
-                    None,
-                    Some(hinst.into()),
-                    None,
-                );
-                Self(hwnd.unwrap())
+                Self(CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOOLWINDOW, class, w!("AetherUiBench"), WS_POPUP,
+                    0, 0, width, height, None, None, Some(hinst.into()), None,
+                ).unwrap())
             }
         }
     }
 
     impl Drop for BenchWindow {
         fn drop(&mut self) {
-            // SAFETY: owned window on its own thread.
-            unsafe {
-                let _ = DestroyWindow(self.0);
-            }
+            unsafe { let _ = DestroyWindow(self.0); }
         }
+    }
+
+    fn test_ctx() -> (Gfx, DesignTokens) {
+        (Gfx::new().unwrap(), DesignTokens::from_config(&Config::default()))
     }
 
     fn gpu_driver_dlls() -> Vec<String> {
         let mut found = Vec::new();
-        // SAFETY: walks a module snapshot of this process through a sized local.
+        // SAFETY: walks this process's loaded module snapshot.
         unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, std::process::id()) else {
-                return found;
-            };
-            let mut me = MODULEENTRY32W {
-                dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
-                ..Default::default()
-            };
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, std::process::id()) else { return found };
+            let mut me = MODULEENTRY32W { dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32, ..Default::default() };
             let mut more = Module32FirstW(snap, &mut me).is_ok();
             while more {
                 let len = me.szModule.iter().position(|&c| c == 0).unwrap_or(me.szModule.len());
@@ -1065,85 +1008,113 @@ mod tests {
         found
     }
 
-    /// `(p50, p99)` in milliseconds over 300 warm redraws of a transparent 880x640 surface.
-    fn bench(gfx: &Gfx, tokens: &DesignTokens, cmds: &[Cmd]) -> (f64, f64) {
-        const SAMPLES: usize = 300;
-        let window = BenchWindow::new();
-        let mut surf = LayeredSurface::default();
-        let mut present = |i: i32| {
-            surf.present_cmds(gfx, window.0, 880, 640, 96, tokens, 0, cmds, Some((i % 3, 0)), 255).unwrap();
-        };
-        // Cold frame: target, text formats, geometries and bitmaps.
-        present(0);
-        let mut ms: Vec<f64> = (0..SAMPLES as i32)
-            .map(|i| {
-                let t0 = Instant::now();
-                present(i);
-                t0.elapsed().as_secs_f64() * 1000.0
-            })
-            .collect();
-        ms.sort_by(f64::total_cmp);
-        (ms[SAMPLES / 2], ms[SAMPLES * 99 / 100])
-    }
-
-    /// Enforces the p99 gate. Other tests share the machine, so a round that was preempted may be
-    /// repeated; the renderer has to make the gate in an undisturbed one.
-    fn assert_gate(name: &str, gfx: &Gfx, tokens: &DesignTokens, cmds: &[Cmd]) {
+    fn check_p99(name: &str, gate: f64, check_gpu: bool, enforce_in_debug: bool, mut round: impl FnMut() -> Vec<f64>) {
         let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let rounds = if cfg!(debug_assertions) { 1 } else { 3 };
+        let rounds = if !enforce_in_debug && cfg!(debug_assertions) { 1 } else { 3 };
         let mut best = f64::INFINITY;
         for _ in 0..rounds {
-            let (p50, p99) = bench(gfx, tokens, cmds);
-            eprintln!("ULW 880x640 {name}: p50={p50:.3}ms p99={p99:.3}ms");
+            let mut ms = round();
+            ms.sort_by(f64::total_cmp);
+            let (p50, p99) = (ms[ms.len() / 2], ms[ms.len() * 99 / 100]);
+            eprintln!("{name}: p50={p50:.3}ms p99={p99:.3}ms");
             best = best.min(p99);
-            if best <= 4.0 {
-                break;
-            }
+            if best <= gate { break; }
         }
-        let dlls = gpu_driver_dlls();
-        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
-        #[cfg(not(debug_assertions))]
-        assert!(best <= 4.0, "{name}: p99={best:.3}ms exceeded 4.0ms gate");
-        #[cfg(debug_assertions)]
-        let _ = best;
+        if check_gpu {
+            let dlls = gpu_driver_dlls();
+            assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
+        }
+        if enforce_in_debug || !cfg!(debug_assertions) {
+            assert!(best <= gate, "{name}: p99={best:.3}ms exceeded {gate:.1}ms gate");
+        }
     }
 
-    /// Root r=22, three r=12 cards and 14 rows with text and progress bars.
+    fn assert_gate(name: &str, gfx: &Gfx, tokens: &DesignTokens, cmds: &[Cmd]) {
+        check_p99(&format!("ULW 880x640 {name}"), 4.0, true, false, || {
+            let window = BenchWindow::new();
+            let mut surf = LayeredSurface::default();
+            let mut present = |i: i32| surf.present_cmds(gfx, window.0, 880, 640, 96, tokens, 0, cmds, Some((i % 3, 0)), 255).unwrap();
+            present(0);
+            (0..300i32).map(|i| { let t0 = Instant::now(); present(i); t0.elapsed().as_secs_f64() * 1000.0 }).collect()
+        });
+    }
+
+    fn read_dib(dib: &DibBuffer, mask: u32) -> Vec<u32> {
+        // SAFETY: `dib.bits` points to `w * h` top-down 32bpp pixels valid until `dib` drops.
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(dib.bits.cast::<u32>(), (dib.w * dib.h) as usize).iter().map(|&p| p & mask).collect()
+        }
+    }
+
+    fn worst_channel_diff(a: &[u32], b: &[u32], channels: usize) -> u32 {
+        a.iter().zip(b)
+            .map(|(g, w)| (0..channels).map(|k| ((g >> (k * 8)) & 0xFF).abs_diff((w >> (k * 8)) & 0xFF)).max().unwrap_or(0))
+            .max().unwrap_or(0)
+    }
+
     fn squircle_scene(tokens: &DesignTokens) -> Canvas<u32> {
         let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
         let p = tokens.palette;
         let root = Rect::new(0.0, 0.0, 880.0, 640.0);
         c.fill(root, 22.0, p.panel_bg);
         c.stroke(root, 22.0, p.border, 1.0);
-        for i in 0..3 {
-            c.fill(Rect::new(216.0, 16.0 + i as f32 * 204.0, 648.0, 196.0), 12.0, p.pill_bg);
-        }
+        for i in 0..3 { c.fill(Rect::new(216.0, 16.0 + i as f32 * 204.0, 648.0, 196.0), 12.0, p.pill_bg); }
         for row in 0..14 {
             let y = 24.0 + row as f32 * 42.0;
             c.pill(Rect::new(228.0, y, 420.0, 34.0), if row == 2 { 1.0 } else { 0.0 }, p.accent);
-            c.text(
-                Rect::new(240.0, y, 280.0, 34.0),
-                format!("Row item {row} with ordinary settings text"),
-                FontRole::Body,
-                p.text,
-                Align::Left,
-            );
+            c.text(Rect::new(240.0, y, 280.0, 34.0), format!("Row item {row} with ordinary settings text"), FontRole::Body, p.text, Align::Left);
             c.progress(Rect::new(660.0, y + 12.0, 190.0, 8.0), (row as f32 * 7.0) % 100.0, p.ok);
         }
         c
     }
 
+    fn hub_scene(tokens: &DesignTokens, hover: usize) -> Canvas<u32> {
+        let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
+        let p = tokens.palette;
+        let root = Rect::new(0.0, 0.0, 780.0, 620.0);
+        c.fill(root, 22.0, p.panel_bg);
+        c.stroke(root, 22.0, p.border, 1.0);
+        for i in 0..8 {
+            let r = Rect::new(12.0, 16.0 + i as f32 * 44.0, 176.0, 36.0);
+            if i == 1 { c.fill(r, 8.0, p.pill_bg); }
+            c.text(r.inset(12.0, 0.0), format!("Section {i}"), FontRole::Body, p.text, Align::Left);
+        }
+        for card in 0..2 { c.fill(Rect::new(204.0, 16.0 + card as f32 * 300.0, 560.0, 288.0), 12.0, p.pill_bg); }
+        for row in 0..10 {
+            let y = 28.0 + row as f32 * 58.0;
+            let r = Rect::new(216.0, y, 536.0, 54.0);
+            if row == hover { c.with_transform(r, 1.0, (0.0, -1.0), |c| c.fill(r, 8.0, p.pill_hover)); }
+            c.text(Rect::new(232.0, y + 6.0, 360.0, 22.0), format!("Row {row} title"), FontRole::BodyBold, p.text, Align::Left);
+            c.text(Rect::new(232.0, y + 28.0, 360.0, 20.0), "Detail text", FontRole::Small, p.muted, Align::Left);
+            c.progress(Rect::new(600.0, y + 23.0, 136.0, 8.0), (row as f32 * 9.0) % 100.0, p.ok);
+        }
+        c
+    }
+
+    fn hub_dirty(a: usize, b: usize, dpi: u32) -> RectPx {
+        let row = |i: usize| RectPx::from_dip(Rect::new(216.0, 26.0 + i as f32 * 58.0, 536.0, 57.0), dpi);
+        row(a).union(&row(b))
+    }
+
     fn thumb(key: u64) -> BitmapData {
         let (width, height) = (320u32, 180u32);
-        let bgra: Vec<u8> = (0..width * height)
-            .flat_map(|i| [(i % 255) as u8, (key * 20) as u8, (i / width) as u8, 0xFF])
-            .collect();
+        let bgra: Vec<u8> = (0..width * height).flat_map(|i| [(i % 255) as u8, (key * 20) as u8, (i / width) as u8, 0xFF]).collect();
         BitmapData { key, width, height, bgra: bgra.into() }
     }
 
     #[test]
+    fn rect_px_union_and_frame_defaults() {
+        let (a, b) = (RectPx::new(0, 0, 10, 10), RectPx::new(5, -2, 20, 4));
+        assert_eq!((a.union(&b), RectPx::default().union(&b)), (RectPx::new(0, -2, 20, 10), b));
+        assert!(RectPx::new(3, 3, 3, 9).is_empty() && (b.width(), b.height()) == (15, 6));
+        let tokens = DesignTokens::from_config(&Config::default());
+        let f = Frame::new(880, 640, 96, &tokens, &[]);
+        assert_eq!((f.alpha, f.pos, f.dirty, LayeredSurface::default().has_frame()), (255, None, None, false));
+    }
+
+    #[test]
     fn ulw_squircle_redraw_p99_and_zero_amd_dlls() {
-        // The pacer runs (DWM timing, waitable timer, frames posted) before the DLL check.
         let pacer_window = {
             let _g = crate::pacer::test_guard();
             let win = crate::pacer::test_util::TestWindow::new(64, 64);
@@ -1153,8 +1124,7 @@ mod tests {
             drop(token);
             win
         };
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         assert!(tokens.corner_smoothing >= 0.6);
         let c = squircle_scene(&tokens);
         assert!(c.cmds.iter().any(|x| matches!(x, Cmd::FillRect { radius, .. } if *radius == 22.0)));
@@ -1162,214 +1132,85 @@ mod tests {
         drop(pacer_window);
     }
 
-    fn percentiles(mut ms: Vec<f64>) -> (f64, f64) {
-        ms.sort_by(f64::total_cmp);
-        (ms[ms.len() / 2], ms[ms.len() * 99 / 100])
-    }
-
-    /// Best p99 of up to three rounds (a preempted round may be repeated).
-    fn best_of_three(name: &str, gate: f64, mut round: impl FnMut() -> Vec<f64>) -> f64 {
-        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let mut best = f64::INFINITY;
-        for _ in 0..3 {
-            let (p50, p99) = percentiles(round());
-            eprintln!("{name}: p50={p50:.3}ms p99={p99:.3}ms");
-            best = best.min(p99);
-            if best <= gate {
-                break;
-            }
-        }
-        best
-    }
-
     #[test]
     fn ulw_transform_p99() {
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         let c = squircle_scene(&tokens);
         let window = BenchWindow::new();
         let mut surf = LayeredSurface::default();
-        assert!(!surf.transform(window.0, Some((0, 0)), 255), "no frame yet");
+        assert!(!surf.transform(window.0, Some((0, 0)), 255));
         surf.present(&gfx, window.0, &Frame::new(880, 640, 96, &tokens, &c.cmds)).unwrap();
-        let p99 = best_of_three("ULW transform 880x640", 0.3, || {
-            (0..300)
-                .map(|i| {
-                    let t0 = Instant::now();
-                    assert!(surf.transform(window.0, Some((i % 7, i % 5)), (128 + i % 128) as u8));
-                    t0.elapsed().as_secs_f64() * 1000.0
-                })
-                .collect()
+        check_p99("ULW transform 880x640", 0.3, false, true, || {
+            (0..300).map(|i| {
+                let t0 = Instant::now();
+                assert!(surf.transform(window.0, Some((i % 7, i % 5)), (128 + i % 128) as u8));
+                t0.elapsed().as_secs_f64() * 1000.0
+            }).collect()
         });
-        assert!(p99 <= 0.3, "transform p99={p99:.3}ms exceeded 0.3ms gate");
-    }
-
-    /// Hub at 200%: 780x620 DIP sidebar + content cards with 10 rows.
-    fn hub_scene(tokens: &DesignTokens, hover: usize) -> Canvas<u32> {
-        let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
-        let p = tokens.palette;
-        let root = Rect::new(0.0, 0.0, 780.0, 620.0);
-        c.fill(root, 22.0, p.panel_bg);
-        c.stroke(root, 22.0, p.border, 1.0);
-        for i in 0..8 {
-            let r = Rect::new(12.0, 16.0 + i as f32 * 44.0, 176.0, 36.0);
-            if i == 1 {
-                c.fill(r, 8.0, p.pill_bg);
-            }
-            c.text(r.inset(12.0, 0.0), format!("Section {i}"), FontRole::Body, p.text, Align::Left);
-        }
-        for card in 0..2 {
-            c.fill(Rect::new(204.0, 16.0 + card as f32 * 300.0, 560.0, 288.0), 12.0, p.pill_bg);
-        }
-        for row in 0..10 {
-            let y = 28.0 + row as f32 * 58.0;
-            let r = Rect::new(216.0, y, 536.0, 54.0);
-            if row == hover {
-                // Hover lift: a transformed fill inside the dirty rect.
-                c.with_transform(r, 1.0, (0.0, -1.0), |c| c.fill(r, 8.0, p.pill_hover));
-            }
-            c.text(Rect::new(232.0, y + 6.0, 360.0, 22.0), format!("Row {row} title"), FontRole::BodyBold, p.text, Align::Left);
-            c.text(Rect::new(232.0, y + 28.0, 360.0, 20.0), "Detail text", FontRole::Small, p.muted, Align::Left);
-            c.progress(Rect::new(600.0, y + 23.0, 136.0, 8.0), (row as f32 * 9.0) % 100.0, p.ok);
-        }
-        c
-    }
-
-    /// Dirty rect of a hover moving between rows `a` and `b` of [`hub_scene`] at `dpi`.
-    fn hub_dirty(a: usize, b: usize, dpi: u32) -> RectPx {
-        // Row box plus its 1 DIP hover lift and AA.
-        let row = |i: usize| RectPx::from_dip(Rect::new(216.0, 26.0 + i as f32 * 58.0, 536.0, 57.0), dpi);
-        row(a).union(&row(b))
     }
 
     #[test]
     fn hub_1560x1240_dirty_p99() {
         const DPI: u32 = 192;
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         let scenes = [hub_scene(&tokens, 3), hub_scene(&tokens, 4)];
         let window = BenchWindow::sized(1560, 1240);
         let mut surf = LayeredSurface::default();
-        let full = Frame::new(1560, 1240, DPI, &tokens, &scenes[0].cmds);
-        assert_eq!(surf.present(&gfx, window.0, &full).unwrap(), Presented::Full);
+        assert_eq!(surf.present(&gfx, window.0, &Frame::new(1560, 1240, DPI, &tokens, &scenes[0].cmds)).unwrap(), Presented::Full);
         let dirty = hub_dirty(3, 4, DPI);
-        let p99 = best_of_three("ULW 1560x1240 @200% dirty", 4.0, || {
-            (0..300)
-                .map(|i| {
-                    let f = Frame { dirty: Some(dirty), ..Frame::new(1560, 1240, DPI, &tokens, &scenes[i % 2].cmds) };
-                    let t0 = Instant::now();
-                    let out = surf.present(&gfx, window.0, &f).unwrap();
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
-                    ms
-                })
-                .collect()
+        check_p99("ULW 1560x1240 @200% dirty", 4.0, true, false, || {
+            (0..300).map(|i| {
+                let f = Frame { dirty: Some(dirty), ..Frame::new(1560, 1240, DPI, &tokens, &scenes[i % 2].cmds) };
+                let t0 = Instant::now();
+                let out = surf.present(&gfx, window.0, &f).unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
+                ms
+            }).collect()
         });
-        let dlls = gpu_driver_dlls();
-        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
-        #[cfg(not(debug_assertions))]
-        assert!(p99 <= 4.0, "hub dirty p99={p99:.3}ms exceeded 4.0ms gate");
-        #[cfg(debug_assertions)]
-        let _ = p99;
-    }
-
-    /// Reads a surface's DIB back.
-    fn dib_pixels(surf: &LayeredSurface) -> Vec<u32> {
-        let dib = surf.dib.as_ref().unwrap();
-        let mut px = vec![0u32; (dib.w * dib.h) as usize];
-        // SAFETY: reads the live DIB of `surf` after flushing GDI.
-        unsafe {
-            let _ = GdiFlush();
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight) = (dib.w, -dib.h);
-            (bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount) = (1, 32);
-            let n = GetDIBits(dib.mem_dc, dib.hbmp, 0, dib.h as u32, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS);
-            assert_eq!(n, dib.h);
-        }
-        px
     }
 
     #[test]
     fn dirty_presents_match_a_full_redraw_without_seams() {
         let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         for dpi in [96u32, 144, 192] {
             let s = dpi as f32 / 96.0;
             let (w, h) = ((780.0 * s).ceil() as i32, (620.0 * s).ceil() as i32);
-            let (a, b) = (hub_scene(&tokens, 3), hub_scene(&tokens, 4));
-            let window = BenchWindow::sized(w, h);
-            let mut surf = LayeredSurface::default();
-            surf.present(&gfx, window.0, &Frame::new(w, h, dpi, &tokens, &a.cmds)).unwrap();
-            let dirty = hub_dirty(3, 4, dpi);
-            let out = surf.present(&gfx, window.0, &Frame { dirty: Some(dirty), ..Frame::new(w, h, dpi, &tokens, &b.cmds) });
-            let padded = RectPx::new(dirty.l - 1, dirty.t - 1, dirty.r + 1, dirty.b + 1);
-            assert_eq!(out.unwrap(), Presented::Dirty(padded));
-            let got = dib_pixels(&surf);
-
-            let other = BenchWindow::sized(w, h);
-            let mut reference = LayeredSurface::default();
+            let (a, b, dirty) = (hub_scene(&tokens, 3), hub_scene(&tokens, 4), hub_dirty(3, 4, dpi));
+            let (win, other) = (BenchWindow::sized(w, h), BenchWindow::sized(w, h));
+            let (mut surf, mut reference) = (LayeredSurface::default(), LayeredSurface::default());
+            surf.present(&gfx, win.0, &Frame::new(w, h, dpi, &tokens, &a.cmds)).unwrap();
+            let out = surf.present(&gfx, win.0, &Frame { dirty: Some(dirty), ..Frame::new(w, h, dpi, &tokens, &b.cmds) }).unwrap();
+            assert_eq!(out, Presented::Dirty(RectPx::new(dirty.l - 1, dirty.t - 1, dirty.r + 1, dirty.b + 1)));
             reference.present(&gfx, other.0, &Frame::new(w, h, dpi, &tokens, &b.cmds)).unwrap();
-            let want = dib_pixels(&reference);
-            let worst = got
-                .iter()
-                .zip(&want)
-                .map(|(g, w)| (0..4).map(|k| ((g >> (k * 8)) & 0xFF).abs_diff((w >> (k * 8)) & 0xFF)).max().unwrap_or(0))
-                .max()
-                .unwrap_or(0);
+            let worst = worst_channel_diff(
+                &read_dib(surf.target.dib.as_ref().unwrap(), 0xFFFF_FFFF),
+                &read_dib(reference.target.dib.as_ref().unwrap(), 0xFFFF_FFFF),
+                4,
+            );
             assert!(worst <= 1, "{dpi} dpi: dirty frame differs from a full redraw by {worst}");
         }
     }
 
-    /// Reads a retained surface's DIB back (RGB only: the target ignores alpha).
     fn retained_pixels(surf: &RetainedSurface) -> Vec<u32> {
-        let dib = surf.dib.as_ref().unwrap();
-        let mut px = vec![0u32; (dib.w * dib.h) as usize];
-        // SAFETY: reads the live DIB of `surf` after flushing GDI.
-        unsafe {
-            let _ = GdiFlush();
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight) = (dib.w, -dib.h);
-            (bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount) = (1, 32);
-            let n = GetDIBits(dib.mem_dc, dib.hbmp, 0, dib.h as u32, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS);
-            assert_eq!(n, dib.h);
-        }
-        px.iter_mut().for_each(|p| *p &= 0x00FF_FFFF);
-        px
-    }
-
-    fn worst_channel_diff(a: &[u32], b: &[u32]) -> u32 {
-        a.iter()
-            .zip(b)
-            .map(|(g, w)| (0..3).map(|k| ((g >> (k * 8)) & 0xFF).abs_diff((w >> (k * 8)) & 0xFF)).max().unwrap_or(0))
-            .max()
-            .unwrap_or(0)
+        read_dib(surf.target.dib.as_ref().unwrap(), 0x00FF_FFFF)
     }
 
     const BAR_PILLS: [(f32, f32, &str); 9] = [
-        (8.0, 36.0, "\u{E700}"),
-        (52.0, 220.0, "Visual Studio Code"),
-        (1100.0, 150.0, "Thu 3 Dec · 14:05"),
-        (1256.0, 34.0, "\u{E722}"),
-        (1296.0, 180.0, "Recording 00:12"),
-        (2140.0, 96.0, "\u{E7E8} Game"),
-        (2242.0, 34.0, "\u{E946}"),
-        (2282.0, 120.0, "Wi-Fi  72%"),
-        (2408.0, 144.0, "\u{E995}  42%  \u{E83F}"),
+        (8.0, 36.0, "\u{E700}"), (52.0, 220.0, "Visual Studio Code"), (1100.0, 150.0, "Thu 3 Dec · 14:05"),
+        (1256.0, 34.0, "\u{E722}"), (1296.0, 180.0, "Recording 00:12"), (2140.0, 96.0, "\u{E7E8} Game"),
+        (2242.0, 34.0, "\u{E946}"), (2282.0, 120.0, "Wi-Fi  72%"), (2408.0, 144.0, "\u{E995}  42%  \u{E83F}"),
     ];
 
-    /// Top bar at 2560 DIP wide with nine pills; pill `hover` carries the hover fill.
     fn bar_scene(tokens: &DesignTokens, hover: usize) -> Canvas<u32> {
         let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
-        let p = tokens.palette;
-        let h = 64.0 / 1.5;
+        let (p, h) = (tokens.palette, 64.0 / 1.5);
         c.fill(Rect::new(0.0, 0.0, 2560.0, h), 0.0, p.panel_bg);
         for (i, (x, w, label)) in BAR_PILLS.iter().enumerate() {
             let r = Rect::new(*x, 5.0, *w, h - 10.0);
             c.pill(r, if i == hover { 1.0 } else { 0.0 }, p.accent);
-            let role = if label.chars().count() <= 2 { FontRole::Icon } else { FontRole::Bar };
-            c.text(r.inset(8.0, 0.0), *label, role, p.text, Align::Center);
+            c.text(r.inset(8.0, 0.0), *label, if label.chars().count() <= 2 { FontRole::Icon } else { FontRole::Bar }, p.text, Align::Center);
         }
         c
     }
@@ -1379,111 +1220,13 @@ mod tests {
         pill(a).union(&pill(b))
     }
 
-    #[test]
-    fn retained_dirty_renders_match_a_full_render_without_seams() {
-        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let bg = tokens.palette.panel_bg;
-        for dpi in [96u32, 144, 192] {
-            let s = dpi as f32 / 96.0;
-            let (w, h) = ((780.0 * s).ceil() as i32, (620.0 * s).ceil() as i32);
-            let (a, b) = (hub_scene(&tokens, 3), hub_scene(&tokens, 4));
-            let mut surf = RetainedSurface::default();
-            assert!(!surf.blit(HDC::default(), RECT { left: 0, top: 0, right: 10, bottom: 10 }), "no frame yet");
-            let dirty = hub_dirty(3, 4, dpi);
-            assert_eq!(surf.render(&gfx, (w, h), dpi, &tokens, bg, &a.cmds, Some(dirty)).unwrap(), Presented::Full, "first frame");
-            let out = surf.render(&gfx, (w, h), dpi, &tokens, bg, &b.cmds, Some(dirty)).unwrap();
-            assert_eq!(out, Presented::Dirty(RectPx::new(dirty.l - 1, dirty.t - 1, dirty.r + 1, dirty.b + 1)));
-            let got = retained_pixels(&surf);
-            let mut reference = RetainedSurface::default();
-            reference.render(&gfx, (w, h), dpi, &tokens, bg, &b.cmds, None).unwrap();
-            let worst = worst_channel_diff(&got, &retained_pixels(&reference));
-            assert!(worst <= 1, "{dpi} dpi: dirty render differs from a full render by {worst}");
-            // Opaque: the background shows where nothing is drawn.
-            let (r, g, bl) = ((bg >> 24) & 0xFF, (bg >> 16) & 0xFF, (bg >> 8) & 0xFF);
-            assert_eq!(got[0], (r << 16) | (g << 8) | bl);
-        }
-        // The bar: the hover moving between two pills.
-        let (a, b) = (bar_scene(&tokens, 1), bar_scene(&tokens, 2));
-        let mut surf = RetainedSurface::default();
-        surf.render(&gfx, (3840, 64), 144, &tokens, bg, &a.cmds, None).unwrap();
-        surf.render(&gfx, (3840, 64), 144, &tokens, bg, &b.cmds, Some(bar_dirty(1, 2, 144))).unwrap();
-        let mut reference = RetainedSurface::default();
-        reference.render(&gfx, (3840, 64), 144, &tokens, bg, &b.cmds, None).unwrap();
-        let worst = worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference));
-        assert!(worst <= 1, "bar: dirty render differs by {worst}");
-    }
-
-    #[test]
-    fn retained_surface_forces_full_renders_when_dirty_is_unsafe_and_blits() {
-        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let c = squircle_scene(&tokens);
-        let mut surf = RetainedSurface::default();
-        let small = Some(RectPx::new(10, 10, 50, 50));
-        let mut at = |size: (i32, i32), dpi: u32, dirty: Option<RectPx>| surf.render(&gfx, size, dpi, &tokens, 0x1020_30FF, &c.cmds, dirty).unwrap();
-        assert_eq!(at((880, 640), 96, small), Presented::Full);
-        assert_eq!(at((880, 640), 96, small), Presented::Dirty(RectPx::new(9, 9, 51, 51)));
-        assert_eq!(at((880, 640), 96, None), Presented::Full);
-        assert_eq!(at((880, 640), 96, Some(RectPx::new(0, 0, 880, 400))), Presented::Full, "> 50%");
-        assert_eq!(at((880, 640), 120, small), Presented::Full, "dpi changed");
-        assert_eq!(at((900, 640), 120, small), Presented::Full, "size changed");
-        assert_eq!(at((900, 640), 120, Some(RectPx::new(5, 5, 5, 5))), Presented::Dirty(RectPx::default()));
-        assert!(surf.has_frame() && surf.failures() == 0 && !surf.should_retry());
-        surf.reset();
-        assert!(!surf.has_frame());
-        assert_eq!(surf.render(&gfx, (900, 640), 120, &tokens, 0, &c.cmds, small).unwrap(), Presented::Full, "after reset");
-        // BitBlt into another DIB copies exactly the painted rect.
-        let dst = DibBuffer::new(900, 640).unwrap();
-        assert!(surf.blit(dst.mem_dc, RECT { left: 100, top: 100, right: 300, bottom: 200 }));
-        assert!(surf.blit(dst.mem_dc, RECT { left: -50, top: 600, right: 2000, bottom: 9000 }), "clamped");
-    }
-
-    /// `(p50, p99)` of rendering `cmds[i % 2]` dirty at `dirty` plus a blit of it.
-    fn retained_round(gfx: &Gfx, tokens: &DesignTokens, size: (i32, i32), dpi: u32, scenes: &[Vec<Cmd>; 2], dirty: RectPx) -> Vec<f64> {
-        let mut surf = RetainedSurface::default();
-        let dst = DibBuffer::new(size.0, size.1).unwrap();
-        let bg = tokens.palette.panel_bg;
-        surf.render(gfx, size, dpi, tokens, bg, &scenes[0], None).unwrap();
-        let rc = RECT { left: dirty.l - 1, top: dirty.t - 1, right: dirty.r + 1, bottom: dirty.b + 1 };
-        (0..300)
-            .map(|i| {
-                let t0 = Instant::now();
-                let out = surf.render(gfx, size, dpi, tokens, bg, &scenes[i % 2], Some(dirty)).unwrap();
-                assert!(surf.blit(dst.mem_dc, rc));
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
-                ms
-            })
-            .collect()
-    }
-
-    #[test]
-    #[cfg_attr(debug_assertions, ignore = "1.0 ms gate is a release-build gate")]
-    fn retained_bar_pill_dirty_p99() {
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let scenes = [bar_scene(&tokens, 1).cmds, bar_scene(&tokens, 2).cmds];
-        let dirty = bar_dirty(1, 2, 144);
-        let p99 = best_of_three("Retained bar 3840x64 @150% pill dirty", 1.0, || retained_round(&gfx, &tokens, (3840, 64), 144, &scenes, dirty));
-        let dlls = gpu_driver_dlls();
-        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
-        assert!(p99 <= 1.0, "retained bar pill dirty p99={p99:.3}ms exceeded 1.0ms gate");
-    }
-
-    /// Settings at 960x680 DIP: rail, two cards and 11 toggle rows; row `hover` is lifted.
     fn settings_scene(tokens: &DesignTokens, hover: usize) -> Canvas<u32> {
-        use crate::widgets::Toggle;
         let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
         let p = tokens.palette;
         c.fill(Rect::new(0.0, 0.0, 960.0, 680.0), 0.0, p.panel_bg);
         for i in 0..9 {
             let r = Rect::new(12.0, 16.0 + i as f32 * 40.0, 200.0, 36.0);
-            if i == 2 {
-                c.fill(r, 8.0, p.pill_bg);
-            }
+            if i == 2 { c.fill(r, 8.0, p.pill_bg); }
             c.text(r.inset(12.0, 0.0), format!("Section {i}"), FontRole::Body, p.text, Align::Left);
         }
         c.fill(Rect::new(236.0, 16.0, 680.0, 300.0), 12.0, p.pill_bg);
@@ -1491,9 +1234,7 @@ mod tests {
         for row in 0..11 {
             let y = 24.0 + row as f32 * 56.0 + if row > 4 { 40.0 } else { 0.0 };
             let r = Rect::new(244.0, y, 664.0, 52.0);
-            if row == hover {
-                c.fill(r, 8.0, p.pill_hover);
-            }
+            if row == hover { c.fill(r, 8.0, p.pill_hover); }
             c.text(Rect::new(260.0, y + 6.0, 400.0, 22.0), format!("Setting {row}"), FontRole::Body, p.text, Align::Left);
             c.text(Rect::new(260.0, y + 28.0, 400.0, 18.0), "What this changes", FontRole::Small, p.muted, Align::Left);
             let _ = Toggle::new(row % 2 == 0).draw(&mut c, Rect::new(852.0, y + 14.0, 40.0, 24.0), Some(row as u32));
@@ -1501,72 +1242,132 @@ mod tests {
         c
     }
 
+    fn retained_round(gfx: &Gfx, tokens: &DesignTokens, size: (i32, i32), dpi: u32, scenes: &[Vec<Cmd>; 2], dirty: RectPx) -> Vec<f64> {
+        let (mut surf, dst, bg) = (RetainedSurface::default(), DibBuffer::new(size.0, size.1).unwrap(), tokens.palette.panel_bg);
+        surf.render(gfx, size, dpi, tokens, bg, &scenes[0], None).unwrap();
+        let rc = RECT { left: dirty.l - 1, top: dirty.t - 1, right: dirty.r + 1, bottom: dirty.b + 1 };
+        (0..300).map(|i| {
+            let t0 = Instant::now();
+            let out = surf.render(gfx, size, dpi, tokens, bg, &scenes[i % 2], Some(dirty)).unwrap();
+            assert!(surf.blit(dst.mem_dc, rc));
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
+            ms
+        }).collect()
+    }
+
+    #[test]
+    fn retained_dirty_renders_match_a_full_render_without_seams() {
+        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
+        let (gfx, tokens) = test_ctx();
+        let bg = tokens.palette.panel_bg;
+        for dpi in [96u32, 144, 192] {
+            let s = dpi as f32 / 96.0;
+            let (w, h) = ((780.0 * s).ceil() as i32, (620.0 * s).ceil() as i32);
+            let (a, b, dirty) = (hub_scene(&tokens, 3), hub_scene(&tokens, 4), hub_dirty(3, 4, dpi));
+            let (mut surf, mut reference) = (RetainedSurface::default(), RetainedSurface::default());
+            assert!(!surf.blit(HDC::default(), RECT { left: 0, top: 0, right: 10, bottom: 10 }));
+            assert_eq!(surf.render(&gfx, (w, h), dpi, &tokens, bg, &a.cmds, Some(dirty)).unwrap(), Presented::Full);
+            assert_eq!(
+                surf.render(&gfx, (w, h), dpi, &tokens, bg, &b.cmds, Some(dirty)).unwrap(),
+                Presented::Dirty(RectPx::new(dirty.l - 1, dirty.t - 1, dirty.r + 1, dirty.b + 1))
+            );
+            reference.render(&gfx, (w, h), dpi, &tokens, bg, &b.cmds, None).unwrap();
+            let got = retained_pixels(&surf);
+            assert!(worst_channel_diff(&got, &retained_pixels(&reference), 3) <= 1);
+            assert_eq!(got[0], (((bg >> 24) & 0xFF) << 16) | (((bg >> 16) & 0xFF) << 8) | ((bg >> 8) & 0xFF));
+        }
+        let (a, b) = (bar_scene(&tokens, 1), bar_scene(&tokens, 2));
+        let (mut surf, mut reference) = (RetainedSurface::default(), RetainedSurface::default());
+        surf.render(&gfx, (3840, 64), 144, &tokens, bg, &a.cmds, None).unwrap();
+        surf.render(&gfx, (3840, 64), 144, &tokens, bg, &b.cmds, Some(bar_dirty(1, 2, 144))).unwrap();
+        reference.render(&gfx, (3840, 64), 144, &tokens, bg, &b.cmds, None).unwrap();
+        assert!(worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference), 3) <= 1);
+    }
+
+    #[test]
+    fn retained_surface_forces_full_renders_when_dirty_is_unsafe_and_blits() {
+        let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
+        let (gfx, tokens) = test_ctx();
+        let (c, mut surf, small) = (squircle_scene(&tokens), RetainedSurface::default(), Some(RectPx::new(10, 10, 50, 50)));
+        for (size, dpi, dirty, want) in [
+            ((880, 640), 96, small, Presented::Full),
+            ((880, 640), 96, small, Presented::Dirty(RectPx::new(9, 9, 51, 51))),
+            ((880, 640), 96, None, Presented::Full),
+            ((880, 640), 96, Some(RectPx::new(0, 0, 880, 400)), Presented::Full),
+            ((880, 640), 120, small, Presented::Full),
+            ((900, 640), 120, small, Presented::Full),
+            ((900, 640), 120, Some(RectPx::new(5, 5, 5, 5)), Presented::Dirty(RectPx::default())),
+        ] {
+            assert_eq!(surf.render(&gfx, size, dpi, &tokens, 0x1020_30FF, &c.cmds, dirty).unwrap(), want);
+        }
+        assert!(surf.has_frame() && surf.failures() == 0 && !surf.should_retry());
+        surf.reset();
+        assert!(!surf.has_frame());
+        assert_eq!(surf.render(&gfx, (900, 640), 120, &tokens, 0, &c.cmds, small).unwrap(), Presented::Full);
+        let dst = DibBuffer::new(900, 640).unwrap();
+        assert!(surf.blit(dst.mem_dc, RECT { left: 100, top: 100, right: 300, bottom: 200 }));
+        assert!(surf.blit(dst.mem_dc, RECT { left: -50, top: 600, right: 2000, bottom: 9000 }));
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "1.0 ms gate is a release-build gate")]
+    fn retained_bar_pill_dirty_p99() {
+        let (gfx, tokens) = test_ctx();
+        let scenes = [bar_scene(&tokens, 1).cmds, bar_scene(&tokens, 2).cmds];
+        let dirty = bar_dirty(1, 2, 144);
+        check_p99("Retained bar 3840x64 @150% pill dirty", 1.0, true, false, || {
+            retained_round(&gfx, &tokens, (3840, 64), 144, &scenes, dirty)
+        });
+    }
+
     #[test]
     #[cfg_attr(debug_assertions, ignore = "4.0 ms gate is a release-build gate")]
     fn settings_200_dirty_p99() {
         const DPI: u32 = 192;
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         let scenes = [settings_scene(&tokens, 3).cmds, settings_scene(&tokens, 4).cmds];
         let row = |i: usize| RectPx::from_dip(Rect::new(242.0, 24.0 + i as f32 * 56.0, 668.0, 52.0), DPI);
         let dirty = row(3).union(&row(4));
-        let p99 = best_of_three("Retained settings 1920x1360 @200% row dirty", 4.0, || retained_round(&gfx, &tokens, (1920, 1360), DPI, &scenes, dirty));
-        let dlls = gpu_driver_dlls();
-        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
-        assert!(p99 <= 4.0, "settings dirty p99={p99:.3}ms exceeded 4.0ms gate");
+        check_p99("Retained settings 1920x1360 @200% row dirty", 4.0, true, false, || {
+            retained_round(&gfx, &tokens, (1920, 1360), DPI, &scenes, dirty)
+        });
     }
 
     #[test]
     fn full_present_is_forced_when_dirty_is_unsafe() {
         let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let c = squircle_scene(&tokens);
-        let window = BenchWindow::new();
-        let mut surf = LayeredSurface::default();
-        let small = Some(RectPx::new(10, 10, 50, 50));
-        let at = |w: i32, h: i32, dpi: u32, dirty: Option<RectPx>| Frame { dirty, ..Frame::new(w, h, dpi, &tokens, &c.cmds) };
-        assert_eq!(surf.present(&gfx, window.0, &at(880, 640, 96, small)).unwrap(), Presented::Full, "first frame");
-        assert_eq!(surf.present(&gfx, window.0, &at(880, 640, 96, small)).unwrap(), Presented::Dirty(RectPx::new(9, 9, 51, 51)));
-        assert_eq!(surf.present(&gfx, window.0, &at(880, 640, 96, None)).unwrap(), Presented::Full, "no dirty rect");
-        let half = Some(RectPx::new(0, 0, 880, 400));
-        assert_eq!(surf.present(&gfx, window.0, &at(880, 640, 96, half)).unwrap(), Presented::Full, "> 50%");
-        assert_eq!(surf.present(&gfx, window.0, &at(880, 640, 120, small)).unwrap(), Presented::Full, "dpi changed");
-        assert_eq!(surf.present(&gfx, window.0, &at(900, 640, 120, small)).unwrap(), Presented::Full, "size changed");
-        // Clamped to the surface, padded by 1 px; an empty rect only moves / fades.
-        let edge = Some(RectPx::new(-20, 600, 40, 700));
-        assert_eq!(surf.present(&gfx, window.0, &at(900, 640, 120, edge)).unwrap(), Presented::Dirty(RectPx::new(0, 599, 41, 640)));
-        let none = Some(RectPx::new(5, 5, 5, 5));
-        assert_eq!(surf.present(&gfx, window.0, &at(900, 640, 120, none)).unwrap(), Presented::Dirty(RectPx::default()));
-        // A failed transform (e.g. the window lost its layered bitmap) forces the next frame full.
+        let (gfx, tokens) = test_ctx();
+        let (c, window, mut surf, small) = (squircle_scene(&tokens), BenchWindow::new(), LayeredSurface::default(), Some(RectPx::new(10, 10, 50, 50)));
+        for (w, h, dpi, dirty, want) in [
+            (880, 640, 96, small, Presented::Full),
+            (880, 640, 96, small, Presented::Dirty(RectPx::new(9, 9, 51, 51))),
+            (880, 640, 96, None, Presented::Full),
+            (880, 640, 96, Some(RectPx::new(0, 0, 880, 400)), Presented::Full),
+            (880, 640, 120, small, Presented::Full),
+            (900, 640, 120, small, Presented::Full),
+            (900, 640, 120, Some(RectPx::new(-20, 600, 40, 700)), Presented::Dirty(RectPx::new(0, 599, 41, 640))),
+            (900, 640, 120, Some(RectPx::new(5, 5, 5, 5)), Presented::Dirty(RectPx::default())),
+        ] {
+            assert_eq!(surf.present(&gfx, window.0, &Frame { dirty, ..Frame::new(w, h, dpi, &tokens, &c.cmds) }).unwrap(), want);
+        }
         assert!(!surf.transform(HWND(std::ptr::null_mut()), None, 255));
-        assert_eq!(surf.present(&gfx, window.0, &at(900, 640, 120, small)).unwrap(), Presented::Full);
+        assert_eq!(surf.present(&gfx, window.0, &Frame { dirty: small, ..Frame::new(900, 640, 120, &tokens, &c.cmds) }).unwrap(), Presented::Full);
         assert_eq!(surf.ulw_failures(), 0);
     }
 
     #[test]
     fn failed_commits_are_reported_and_recover_in_full() {
         let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let c = squircle_scene(&tokens);
-        let window = BenchWindow::new();
-        let mut surf = LayeredSurface::default();
+        let (gfx, tokens) = test_ctx();
+        let (c, window, mut surf) = (squircle_scene(&tokens), BenchWindow::new(), LayeredSurface::default());
         surf.present(&gfx, window.0, &Frame::new(880, 640, 96, &tokens, &c.cmds)).unwrap();
-        // The window was resized behind our back: `ULW_EX_NORESIZE` refuses the dirty commit.
-        // SAFETY: resizes our own hidden window.
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER};
-            SetWindowPos(window.0, None, 0, 0, 400, 300, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
-        }
+        // SAFETY: resizes our own hidden window so `ULW_EX_NORESIZE` rejects a dirty commit.
+        unsafe { SetWindowPos(window.0, None, 0, 0, 400, 300, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE).unwrap(); }
         let dirty = Frame { dirty: Some(RectPx::new(10, 10, 60, 60)), ..Frame::new(880, 640, 96, &tokens, &c.cmds) };
-        let out = surf.present(&gfx, window.0, &dirty).unwrap();
-        assert_eq!(out, Presented::Full, "recovered with a full commit");
-        assert_eq!(surf.ulw_failures(), 1);
-        assert!(surf.last_ulw_error().is_some() && ulw_failures() >= 1);
-        assert!(surf.has_frame());
+        assert_eq!(surf.present(&gfx, window.0, &dirty).unwrap(), Presented::Full);
+        assert!(surf.ulw_failures() == 1 && surf.last_ulw_error().is_some() && ulw_failures() >= 1 && surf.has_frame());
         assert!(matches!(surf.present(&gfx, window.0, &dirty).unwrap(), Presented::Dirty(_)));
-        // A dead window: reported, never silently "presented".
         let dead = BenchWindow::new();
         let hwnd = dead.0;
         drop(dead);
@@ -1577,124 +1378,71 @@ mod tests {
 
     #[test]
     fn ulw_rounded_thumbnails_p99() {
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         let mut c = squircle_scene(&tokens);
         for i in 0..12u64 {
-            let (col, row) = ((i % 4) as f32, (i / 4) as f32);
-            let r = Rect::new(228.0 + col * 156.0, 28.0 + row * 204.0, 148.0, 84.0);
+            let r = Rect::new(228.0 + (i % 4) as f32 * 156.0, 28.0 + (i / 4) as f32 * 204.0, 148.0, 84.0);
             c.bitmap_rounded(r, 10.0, thumb(i + 1));
         }
         assert_eq!(c.cmds.iter().filter(|x| matches!(x, Cmd::BitmapRounded { .. })).count(), 12);
         assert_gate("squircles + 12 rounded thumbnails", &gfx, &tokens, &c.cmds);
     }
 
-    /// Window-open frame: root scaled to 0.975 and moved 10 DIP, with 30 transformed items
-    /// on top of the squircle scene. Unoptimised builds render this scene at ~3.5 ms
-    /// p50 (also before v5), so the 4.0 ms gate runs in release (`--release --test-threads=1`).
     #[test]
     #[cfg_attr(debug_assertions, ignore = "4.0 ms gate is a release-build gate; debug p50 is ~3.5 ms")]
     fn bench_transformed_880x640_p99() {
-        use crate::widgets::{Button, ButtonStyle};
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let root = Rect::new(0.0, 0.0, 880.0, 640.0);
+        let (gfx, tokens) = test_ctx();
         let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
-        c.with_transform(root, 0.975, (0.0, 10.0), |c| {
-            let scene = squircle_scene(&tokens);
-            c.cmds.extend(scene.cmds);
+        c.with_transform(Rect::new(0.0, 0.0, 880.0, 640.0), 0.975, (0.0, 10.0), |c| {
+            c.cmds.extend(squircle_scene(&tokens).cmds);
             for i in 0..30u32 {
-                let (col, row) = ((i % 3) as f32, (i / 3) as f32);
-                let r = Rect::new(228.0 + col * 210.0, 24.0 + row * 60.0, 196.0, 34.0);
+                let r = Rect::new(228.0 + (i % 3) as f32 * 210.0, 24.0 + (i / 3) as f32 * 60.0, 196.0, 34.0);
                 let style = [ButtonStyle::Primary, ButtonStyle::Secondary, ButtonStyle::Ghost][i as usize % 3];
                 c.with_transform(r, if i % 4 == 0 { 0.985 } else { 1.0 }, (0.0, -1.0), |c| {
-                    Button::new("Button item", style)
-                        .icon("\u{E74E}")
-                        .glow(1.0)
-                        .press(if i % 4 == 0 { 0.6 } else { 0.0 })
-                        .draw(c, r, Some(i));
+                    Button::new("Button item", style).icon("\u{E74E}").glow(1.0).press(if i % 4 == 0 { 0.6 } else { 0.0 }).draw(c, r, Some(i));
                 });
             }
         });
-        let pushes = c.cmds.iter().filter(|x| matches!(x, Cmd::PushTransform { .. })).count();
-        assert_eq!(pushes, 31, "root plus 30 nested transforms");
+        assert_eq!(c.cmds.iter().filter(|x| matches!(x, Cmd::PushTransform { .. })).count(), 31);
         crate::scene::assert_transforms_balanced(&c.cmds);
         assert_gate("transformed root + 30 transformed items", &gfx, &tokens, &c.cmds);
     }
 
-    #[test]
-    fn transforms_compose_with_origin_and_restore() {
-        // A translate-only transform equals drawing at the offset; an outer transform still applies.
-        for shape in every_shape(0.0, 0.0, 14.0) {
-            let mut moved = vec![Cmd::PushTransform { cx: 0.0, cy: 0.0, scale: 1.0, dx: 12.0, dy: 8.0 }];
-            moved.extend(shape.iter().cloned());
-            moved.push(Cmd::PopTransform);
-            let want = render(&shape, Matrix3x2::translation(12.0, 8.0));
-            assert_eq!(render(&moved, Matrix3x2::identity()), want);
-            let mut half = vec![Cmd::PushTransform { cx: 0.0, cy: 0.0, scale: 1.0, dx: 6.0, dy: 4.0 }];
-            half.extend(shape.iter().cloned());
-            half.push(Cmd::PopTransform);
-            assert_eq!(render(&half, Matrix3x2::translation(6.0, 4.0)), want);
-        }
-        // Clips inside transforms follow the transform; unbalanced pushes are undone at EndDraw.
-        let clipped = vec![
-            Cmd::PushTransform { cx: 0.0, cy: 0.0, scale: 1.0, dx: 20.0, dy: 0.0 },
-            Cmd::PushClip(Rect::new(0.0, 0.0, 10.0, 64.0)),
-            Cmd::FillRect { rect: Rect::new(0.0, 0.0, 64.0, 64.0), radius: 0.0, color: 0xFFFF_FFFF },
-            Cmd::PopClip,
-        ];
-        let px = render(&clipped, Matrix3x2::identity());
-        assert_eq!(px[32 * 64 + 25] >> 24, 0xFF);
-        assert_eq!(px[32 * 64 + 5] >> 24, 0, "clip moved with the transform");
-        assert_eq!(px[32 * 64 + 35] >> 24, 0);
-    }
-
-
-    /// Renders `cmds` into a 64x64 premultiplied buffer under `transform`.
-    fn render(cmds: &[Cmd], transform: Matrix3x2) -> Vec<u32> {
-        let gfx = Gfx::new().unwrap();
+    fn render_64(gfx: &Gfx, res: &mut TargetResources, transform: Matrix3x2, frames: &[&[Cmd]]) -> Vec<u32> {
         let mut tokens = DesignTokens::from_config(&Config::default());
         tokens.corner_smoothing = 0.6;
         let dib = DibBuffer::new(64, 64).unwrap();
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0, dpiY: 96.0, ..Default::default()
         };
         let rc = RECT { left: 0, top: 0, right: 64, bottom: 64 };
-        // SAFETY: software target bound to a live 64x64 DIB; pixels are read back after a GDI flush.
+        // SAFETY: software target bound to a live 64x64 DIB.
         unsafe {
             let dc = gfx.factory.CreateDCRenderTarget(&props).unwrap();
             dc.BindDC(dib.mem_dc, &rc).unwrap();
             let rt: ID2D1RenderTarget = dc.cast().unwrap();
             rt.SetTransform(&transform);
-            render_cmds(&gfx, &rt, &mut TargetResources::default(), &tokens, 0, cmds).unwrap();
+            for cmds in frames {
+                render_cmds(gfx, &rt, res, &tokens, 0, cmds).unwrap();
+            }
             let mut after = Matrix3x2::identity();
             rt.GetTransform(&mut after);
-            assert_eq!(after, transform, "the active transform is restored");
-            let _ = GdiFlush();
-            let mut px = vec![0u32; 64 * 64];
-            let mut bmi = BITMAPINFO::default();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight) = (64, -64);
-            (bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount) = (1, 32);
-            let n = GetDIBits(dib.mem_dc, dib.hbmp, 0, 64, Some(px.as_mut_ptr().cast()), &mut bmi, DIB_RGB_COLORS);
-            assert_eq!(n, 64);
-            px
+            assert_eq!(after, transform, "active transform restored");
         }
+        read_dib(&dib, 0xFFFF_FFFF)
+    }
+
+    fn render(cmds: &[Cmd], transform: Matrix3x2) -> Vec<u32> {
+        let gfx = Gfx::new().unwrap();
+        render_64(&gfx, &mut TargetResources::default(), transform, &[cmds])
     }
 
     fn every_shape(x: f32, y: f32, radius: f32) -> Vec<Vec<Cmd>> {
         let rect = Rect::new(x, y, 40.0, 40.0);
         let bitmap = BitmapData {
-            key: 7,
-            width: 2,
-            height: 2,
+            key: 7, width: 2, height: 2,
             bgra: [[0, 0, 0xFF, 0xFF], [0, 0xFF, 0, 0xFF], [0xFF, 0, 0, 0xFF], [0xFF; 4]].concat().into(),
         };
         vec![
@@ -1706,17 +1454,34 @@ mod tests {
         ]
     }
 
-    /// Drawing at an offset equals drawing at the origin under an outer transform: shapes and brushes
-    /// compose with the active transform instead of replacing it.
+    #[test]
+    fn transforms_compose_with_origin_and_restore() {
+        for shape in every_shape(0.0, 0.0, 14.0) {
+            let wrap = |dx: f32, dy: f32| {
+                let mut v = vec![Cmd::PushTransform { cx: 0.0, cy: 0.0, scale: 1.0, dx, dy }];
+                v.extend(shape.iter().cloned());
+                v.push(Cmd::PopTransform);
+                v
+            };
+            let want = render(&shape, Matrix3x2::translation(12.0, 8.0));
+            assert_eq!(render(&wrap(12.0, 8.0), Matrix3x2::identity()), want);
+            assert_eq!(render(&wrap(6.0, 4.0), Matrix3x2::translation(6.0, 4.0)), want);
+        }
+        let px = render(&[
+            Cmd::PushTransform { cx: 0.0, cy: 0.0, scale: 1.0, dx: 20.0, dy: 0.0 },
+            Cmd::PushClip(Rect::new(0.0, 0.0, 10.0, 64.0)),
+            Cmd::FillRect { rect: Rect::new(0.0, 0.0, 64.0, 64.0), radius: 0.0, color: 0xFFFF_FFFF },
+            Cmd::PopClip,
+        ], Matrix3x2::identity());
+        assert_eq!((px[32 * 64 + 25] >> 24, px[32 * 64 + 5] >> 24, px[32 * 64 + 35] >> 24), (0xFF, 0, 0));
+    }
+
     #[test]
     fn shapes_compose_with_an_outer_transform() {
         for radius in [0.0, 4.0, 14.0] {
-            let moved = every_shape(12.0, 8.0, radius);
-            let origin = every_shape(0.0, 0.0, radius);
-            for (a, b) in moved.iter().zip(&origin) {
+            for (a, b) in every_shape(12.0, 8.0, radius).iter().zip(&every_shape(0.0, 0.0, radius)) {
                 let want = render(a, Matrix3x2::identity());
-                assert!(want.iter().any(|p| *p != 0));
-                assert_eq!(want, render(b, Matrix3x2::translation(12.0, 8.0)), "{a:?}");
+                assert!(want.iter().any(|p| *p != 0) && want == render(b, Matrix3x2::translation(12.0, 8.0)));
             }
         }
     }
@@ -1725,97 +1490,46 @@ mod tests {
     fn rounded_bitmaps_fill_their_rect_and_lose_only_the_corners() {
         let px = render(&every_shape(12.0, 8.0, 14.0)[4], Matrix3x2::identity());
         let at = |x: usize, y: usize| px[y * 64 + x];
-        for (x, y) in [(12, 8), (51, 8), (12, 47), (51, 47), (5, 30), (58, 30)] {
-            assert_eq!(at(x, y) >> 24, 0, "{x},{y} is outside");
-        }
-        // Each bitmap quadrant lands in its own quadrant of the rect.
-        assert_eq!(at(16, 16), 0xFFFF_0000);
-        assert_eq!(at(47, 16), 0xFF00_FF00);
-        assert_eq!(at(16, 39), 0xFF00_00FF);
-        assert_eq!(at(47, 39), 0xFFFF_FFFF);
-        for y in 26..30 {
-            assert!(at(12, y) >> 24 == 0xFF && at(51, y) >> 24 == 0xFF, "straight edges stay crisp");
-        }
+        for (x, y) in [(12, 8), (51, 8), (12, 47), (51, 47), (5, 30), (58, 30)] { assert_eq!(at(x, y) >> 24, 0); }
+        assert_eq!((at(16, 16), at(47, 16), at(16, 39), at(47, 39)), (0xFFFF_0000, 0xFF00_FF00, 0xFF00_00FF, 0xFFFF_FFFF));
+        for y in 26..30 { assert!(at(12, y) >> 24 == 0xFF && at(51, y) >> 24 == 0xFF); }
     }
 
     #[test]
     fn gradients_span_the_shape_wherever_it_is() {
-        for (k, a, b) in [(2, (32, 10), (32, 45)), (3, (14, 28), (49, 28))] {
+        for (k, (ax, ay), (bx, by)) in [(2, (32, 10), (32, 45)), (3, (14, 28), (49, 28))] {
             let px = render(&every_shape(12.0, 8.0, 14.0)[k], Matrix3x2::identity());
-            let at = |(x, y): (usize, usize)| px[y * 64 + x];
-            let (first, last) = (at(a), at(b));
-            assert!((first >> 16) & 0xFF > 0xC0 && first & 0xFF < 0x40, "{first:08X}");
-            assert!((last >> 16) & 0xFF < 0x40 && last & 0xFF > 0xC0, "{last:08X}");
-        }
-    }
-    /// Renders frames of `cmds` into a 64x64 premultiplied buffer with persistent resources.
-    fn render_frames(gfx: &Gfx, res: &mut TargetResources, frames: &[&[Cmd]]) -> Vec<u32> {
-        let tokens = DesignTokens::from_config(&Config::default());
-        let dib = DibBuffer::new(64, 64).unwrap();
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        let rc = RECT { left: 0, top: 0, right: 64, bottom: 64 };
-        // SAFETY: software target bound to a live 64x64 DIB; pixels are read back after a GDI flush.
-        unsafe {
-            let dc = gfx.factory.CreateDCRenderTarget(&props).unwrap();
-            dc.BindDC(dib.mem_dc, &rc).unwrap();
-            let rt: ID2D1RenderTarget = dc.cast().unwrap();
-            for cmds in frames {
-                render_cmds(gfx, &rt, res, &tokens, 0, cmds).unwrap();
-            }
-            let _ = GdiFlush();
-            std::slice::from_raw_parts(dib.bits.cast::<u32>(), 64 * 64).to_vec()
+            let (first, last) = (px[ay * 64 + ax], px[by * 64 + bx]);
+            assert!((first >> 16) & 0xFF > 0xC0 && first & 0xFF < 0x40);
+            assert!((last >> 16) & 0xFF < 0x40 && last & 0xFF > 0xC0);
         }
     }
 
-    fn solid(key: u64, w: u32, h: u32, bgra: [u8; 4]) -> std::sync::Arc<BitmapData> {
-        std::sync::Arc::new(BitmapData { key, width: w, height: h, bgra: bgra.repeat((w * h) as usize).into() })
+    fn solid(key: u64, w: u32, h: u32, bgra: [u8; 4]) -> Arc<BitmapData> {
+        Arc::new(BitmapData { key, width: w, height: h, bgra: bgra.repeat((w * h) as usize).into() })
     }
 
     #[test]
     fn bitmap_live_keeps_one_bitmap_per_slot_and_uploads_only_new_generations() {
-        let gfx = Gfx::new().unwrap();
-        let mut res = TargetResources::default();
-        let rect = Rect::new(0.0, 0.0, 64.0, 64.0);
-        let live = |gen: u64, bmp: &std::sync::Arc<BitmapData>, src: Option<Rect>| {
-            vec![Cmd::BitmapLive { rect, src, slot: 9, gen, bitmap: bmp.clone() }]
-        };
-        let red = solid(1, 8, 8, [0, 0, 0xFF, 0xFF]);
-        let px = render_frames(&gfx, &mut res, &[&live(1, &red, None)]);
-        assert_eq!(px[32 * 64 + 32], 0xFFFF_0000);
+        let (gfx, mut res, rect) = (Gfx::new().unwrap(), TargetResources::default(), Rect::new(0.0, 0.0, 64.0, 64.0));
+        let live = |gen: u64, bmp: &Arc<BitmapData>, src: Option<Rect>| vec![Cmd::BitmapLive { rect, src, slot: 9, gen, bitmap: bmp.clone() }];
+        let (red, blue) = (solid(1, 8, 8, [0, 0, 0xFF, 0xFF]), solid(2, 8, 8, [0xFF, 0, 0, 0xFF]));
+        assert_eq!(render_64(&gfx, &mut res, Matrix3x2::identity(), &[&live(1, &red, None)])[32 * 64 + 32], 0xFFFF_0000);
         assert_eq!((res.live_creates, res.live_uploads), (1, 0));
-        // Same generation: nothing is uploaded, whatever the payload's key.
-        let px = render_frames(&gfx, &mut res, &[&live(1, &red, None), &live(1, &red, None)]);
-        assert_eq!(px[32 * 64 + 32], 0xFFFF_0000);
+        assert_eq!(render_64(&gfx, &mut res, Matrix3x2::identity(), &[&live(1, &red, None), &live(1, &red, None)])[32 * 64 + 32], 0xFFFF_0000);
         assert_eq!((res.live_creates, res.live_uploads), (1, 0));
-        // New generation of the same size: one in-place CopyFromMemory, no new bitmap.
-        let blue = solid(2, 8, 8, [0xFF, 0, 0, 0xFF]);
-        let px = render_frames(&gfx, &mut res, &[&live(2, &blue, None)]);
-        assert_eq!(px[32 * 64 + 32], 0xFF00_00FF);
-        assert_eq!((res.live_creates, res.live_uploads), (1, 1));
-        assert!(res.bitmaps.is_empty(), "live slots never use the keyed bitmap cache");
-        // `src` draws a sub-rectangle (zoom / pan): the top-right quadrant fills the rect.
-        // 8x8 bitmap: left half red, right half green.
+        assert_eq!(render_64(&gfx, &mut res, Matrix3x2::identity(), &[&live(2, &blue, None)])[32 * 64 + 32], 0xFF00_00FF);
+        assert!(res.live_creates == 1 && res.live_uploads == 1 && res.bitmaps.is_empty());
+
         let halves: Vec<u8> = (0..64).flat_map(|i| if i % 8 < 4 { [0, 0, 0xFF, 0xFF] } else { [0, 0xFF, 0, 0xFF] }).collect();
-        let quads = std::sync::Arc::new(BitmapData { key: 3, width: 8, height: 4 * 2, bgra: halves.into() });
-        let px = render_frames(&gfx, &mut res, &[&live(3, &quads, None)]);
-        assert_eq!((res.live_creates, res.live_uploads), (1, 2), "same size: uploaded in place");
-        assert_eq!((px[32 * 64 + 8], px[32 * 64 + 56]), (0xFFFF_0000, 0xFF00_FF00));
-        let px = render_frames(&gfx, &mut res, &[&live(3, &quads, Some(Rect::new(4.0, 0.0, 4.0, 8.0)))]);
-        assert_eq!(px[32 * 64 + 32], 0xFF00_FF00, "only the green half is drawn");
-        assert!(px.iter().all(|p| (p >> 8) & 0xFF >= 0x80), "zoomed into the right half");
-        let small = solid(4, 2, 2, [0, 0xFF, 0, 0xFF]);
-        render_frames(&gfx, &mut res, &[&live(5, &small, None)]);
-        assert_eq!((res.live_creates, res.live_uploads), (2, 2), "size change: one new bitmap");
-        // A source rect outside the bitmap draws nothing.
-        let px = render_frames(&gfx, &mut res, &[&live(3, &quads, Some(Rect::new(20.0, 20.0, 2.0, 2.0)))]);
-        assert!(px.iter().all(|p| *p == 0));
-        // Faded below half: dropped like the other bitmaps.
+        let quads = Arc::new(BitmapData { key: 3, width: 8, height: 8, bgra: halves.into() });
+        let px = render_64(&gfx, &mut res, Matrix3x2::identity(), &[&live(3, &quads, None)]);
+        assert_eq!((res.live_creates, res.live_uploads, px[32 * 64 + 8], px[32 * 64 + 56]), (1, 2, 0xFFFF_0000, 0xFF00_FF00));
+        let px = render_64(&gfx, &mut res, Matrix3x2::identity(), &[&live(3, &quads, Some(Rect::new(4.0, 0.0, 4.0, 8.0)))]);
+        assert!(px[32 * 64 + 32] == 0xFF00_FF00 && px.iter().all(|p| (p >> 8) & 0xFF >= 0x80));
+        render_64(&gfx, &mut res, Matrix3x2::identity(), &[&live(5, &solid(4, 2, 2, [0, 0xFF, 0, 0xFF]), None)]);
+        assert_eq!((res.live_creates, res.live_uploads), (2, 2));
+        assert!(render_64(&gfx, &mut res, Matrix3x2::identity(), &[&live(3, &quads, Some(Rect::new(20.0, 20.0, 2.0, 2.0)))]).iter().all(|p| *p == 0));
         let mut faded = live(4, &quads, None);
         crate::scene::fade(&mut faded, 0.3);
         assert!(faded.is_empty());
@@ -1824,10 +1538,7 @@ mod tests {
     fn grad_stroke(angle_deg: f32, alpha: u8, live: bool) -> Vec<Cmd> {
         let a = |c: u32| (c & 0xFFFF_FF00) | u32::from(alpha);
         vec![Cmd::GradStrokeRect {
-            rect: Rect::new(4.0, 4.0, 56.0, 56.0),
-            radius: 12.0,
-            width: 4.0,
-            angle_deg,
+            rect: Rect::new(4.0, 4.0, 56.0, 56.0), radius: 12.0, width: 4.0, angle_deg,
             stops: [(0.0, a(0xFF00_00FF)), (0.33, a(0x00FF_00FF)), (0.66, a(0x0000_FFFF)), (1.0, a(0xFFFF_FFFF))],
             live,
         }]
@@ -1835,45 +1546,31 @@ mod tests {
 
     #[test]
     fn grad_stroke_rect_paints_a_rotated_four_stop_perimeter_and_reuses_its_brush() {
-        let gfx = Gfx::new().unwrap();
-        let mut res = TargetResources::default();
-        let px = render_frames(&gfx, &mut res, &[&grad_stroke(0.0, 0xFF, false)]);
+        let (gfx, mut res) = (Gfx::new().unwrap(), TargetResources::default());
         let at = |px: &[u32], x: usize, y: usize| px[y * 64 + x];
+        let px = render_64(&gfx, &mut res, Matrix3x2::identity(), &[&grad_stroke(0.0, 0xFF, false)]);
         let (left, right) = (at(&px, 5, 32), at(&px, 58, 32));
-        assert!((left >> 16) & 0xFF > 0xC0 && left & 0xFF < 0x60, "left edge is the first stop: {left:08X}");
-        assert!(right & 0xFF > 0xC0 && (right >> 8) & 0xFF > 0xC0, "right edge is the last stop: {right:08X}");
-        assert_eq!(at(&px, 32, 32), 0, "only the perimeter is painted");
-        assert_eq!(at(&px, 4, 4) >> 24, 0, "rounded corner (never a circle)");
-        assert_eq!(at(&px, 32, 4) >> 24, 0xFF, "straight edges are opaque");
-        // Rotated 180 degrees: the stops swap sides.
-        let px = render_frames(&gfx, &mut res, &[&grad_stroke(180.0, 0xFF, false)]);
-        assert!(at(&px, 58, 32) >> 16 & 0xFF > 0xC0 && at(&px, 58, 32) & 0xFF < 0x60);
-        // 90 degrees: top is the first stop, bottom the last.
-        let px = render_frames(&gfx, &mut res, &[&grad_stroke(90.0, 0xFF, true)]);
-        assert!(at(&px, 32, 5) >> 16 & 0xFF > 0xC0, "{:08X}", at(&px, 32, 5));
-        assert!(at(&px, 32, 58) & 0xFF > 0xC0);
-        // Angle sweeps and uniform fades reuse one brush (alpha becomes brush opacity).
-        let px = render_frames(&gfx, &mut res, &[&grad_stroke(37.0, 0x80, false), &grad_stroke(211.0, 0x20, true)]);
-        assert_eq!(res.grad4_builds, 1);
-        assert!(at(&px, 32, 5) >> 24 > 0 && at(&px, 32, 5) >> 24 < 0x40, "faded");
-        // Fully transparent: nothing drawn, nothing built.
-        let px = render_frames(&gfx, &mut res, &[&grad_stroke(0.0, 0, false)]);
-        assert!(px.iter().all(|p| *p == 0));
-        assert_eq!(res.grad4_builds, 1);
+        assert!((left >> 16) & 0xFF > 0xC0 && left & 0xFF < 0x60 && right & 0xFF > 0xC0 && (right >> 8) & 0xFF > 0xC0);
+        assert_eq!((at(&px, 32, 32), at(&px, 4, 4) >> 24, at(&px, 32, 4) >> 24), (0, 0, 0xFF));
+        let px = render_64(&gfx, &mut res, Matrix3x2::identity(), &[&grad_stroke(180.0, 0xFF, false)]);
+        assert!((at(&px, 58, 32) >> 16) & 0xFF > 0xC0 && at(&px, 58, 32) & 0xFF < 0x60);
+        let px = render_64(&gfx, &mut res, Matrix3x2::identity(), &[&grad_stroke(90.0, 0xFF, true)]);
+        assert!((at(&px, 32, 5) >> 16) & 0xFF > 0xC0 && at(&px, 32, 58) & 0xFF > 0xC0);
+        let px = render_64(&gfx, &mut res, Matrix3x2::identity(), &[&grad_stroke(37.0, 0x80, false), &grad_stroke(211.0, 0x20, true)]);
+        assert!(res.grad4_builds == 1 && (1..0x40).contains(&(at(&px, 32, 5) >> 24)));
+        let px = render_64(&gfx, &mut res, Matrix3x2::identity(), &[&grad_stroke(0.0, 0, false)]);
+        assert!(px.iter().all(|p| *p == 0) && res.grad4_builds == 1);
     }
 
-    /// The squircle scene with a peak-bloom luminous aura around the first card.
     fn aura_scene(tokens: &DesignTokens, frame: crate::motion::AuraFrame, live: bool) -> Canvas<u32> {
         let mut c = squircle_scene(tokens);
-        let card = Rect::new(216.0, 16.0, 648.0, 196.0);
-        crate::widgets::draw_luminous_aura(&mut c, card, 12.0, frame, live);
+        crate::widgets::draw_luminous_aura(&mut c, Rect::new(216.0, 16.0, 648.0, 196.0), 12.0, frame, live);
         c
     }
 
     #[test]
     fn ulw_luminous_aura_p99() {
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         let peak = crate::motion::AuraFrame { intensity: 1.0, angle_deg: 40.0, bloom: 1.0 };
         let c = aura_scene(&tokens, peak, false);
         assert_eq!(c.cmds.iter().filter(|k| matches!(k, Cmd::GradStrokeRect { .. })).count(), 3);
@@ -1884,11 +1581,8 @@ mod tests {
 
     #[test]
     fn ulw_aura_bloom_frames_p99_and_settle_to_zero_hz() {
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let window = BenchWindow::new();
-        let mut surf = LayeredSurface::default();
-        let mut aura = crate::motion::AuraBloom::default();
+        let (gfx, tokens) = test_ctx();
+        let (window, mut surf, mut aura) = (BenchWindow::new(), LayeredSurface::default(), crate::motion::AuraBloom::default());
         let mut present = |aura: &crate::motion::AuraBloom| {
             let c = aura_scene(&tokens, aura.frame(), aura.is_moving());
             let t0 = Instant::now();
@@ -1897,43 +1591,23 @@ mod tests {
         };
         aura.trigger();
         present(&aura);
-        let p99 = best_of_three("ULW 880x640 aura bloom frames", 4.0, || {
-            (0..300)
-                .map(|_| {
-                    if !aura.step(1.0 / 60.0) {
-                        aura.trigger();
-                    }
-                    present(&aura)
-                })
-                .collect()
+        check_p99("ULW 880x640 aura bloom frames", 4.0, true, false, || {
+            (0..300).map(|_| { if !aura.step(1.0 / 60.0) { aura.trigger(); } present(&aura) }).collect()
         });
-        let dlls = gpu_driver_dlls();
-        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
-        #[cfg(not(debug_assertions))]
-        assert!(p99 <= 4.0, "aura bloom p99={p99:.3}ms exceeded 4.0ms gate");
-        #[cfg(debug_assertions)]
-        let _ = p99;
-        // After the bloom the envelope settles: no further frames are requested (0 Hz).
         while aura.step(1.0 / 60.0) {}
         assert!(!aura.is_moving() && !aura.step(1.0 / 60.0));
-        let rest = aura_scene(&tokens, aura.frame(), false);
-        assert!(!rest.cmds.iter().any(|k| matches!(k, Cmd::GradStrokeRect { .. })), "rest 0 = no aura commands");
+        assert!(!aura_scene(&tokens, aura.frame(), false).cmds.iter().any(|k| matches!(k, Cmd::GradStrokeRect { .. })));
     }
 
-    /// Settings-like list at 960x680 DIP: a fixed header and a 40-row virtual list scrolled by
-    /// `scroll` DIPs inside `SCROLL_VIEW`.
     const SCROLL_VIEW: Rect = Rect::new(236.0, 64.0, 680.0, 600.0);
 
     fn list_scene(tokens: &DesignTokens, scroll: f32) -> Canvas<u32> {
-        use crate::widgets::VirtualList;
         let mut c: Canvas<u32> = Canvas::new(tokens.clone(), None);
         let p = tokens.palette;
         c.fill(Rect::new(0.0, 0.0, 960.0, 680.0), 0.0, p.panel_bg);
         c.text(Rect::new(236.0, 16.0, 400.0, 32.0), "Downloads", FontRole::Title, p.text, Align::Left);
         VirtualList::new(40, 44.0).draw(&mut c, SCROLL_VIEW, scroll, |c, i, r| {
-            if i % 2 == 0 {
-                c.fill(r.inset(4.0, 2.0), 8.0, p.pill_bg);
-            }
+            if i % 2 == 0 { c.fill(r.inset(4.0, 2.0), 8.0, p.pill_bg); }
             c.text(Rect::new(r.x + 16.0, r.y + 4.0, 400.0, 20.0), format!("Report {i}.pdf"), FontRole::Body, p.text, Align::Left);
             c.text(Rect::new(r.x + 16.0, r.y + 24.0, 400.0, 16.0), "2.4 MB", FontRole::Small, p.muted, Align::Left);
         });
@@ -1943,84 +1617,60 @@ mod tests {
     #[test]
     fn retained_scroll_moves_rows_and_repaints_only_the_exposed_strip() {
         let _guard = (BENCH_LOCK.lock(), crate::pacer::test_guard());
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
+        let (gfx, tokens) = test_ctx();
         let bg = tokens.palette.panel_bg;
-        let mut surf = RetainedSurface::default();
-        assert_eq!(surf.scroll(RectPx::new(0, 0, 10, 10), 5), None, "no frame yet");
+        assert_eq!(RetainedSurface::default().scroll(RectPx::new(0, 0, 10, 10), 5), None);
         for dpi in [96u32, 144, 192] {
             let s = dpi as f32 / 96.0;
-            let size = ((960.0 * s) as i32, (680.0 * s) as i32);
-            let view = RectPx::from_dip(SCROLL_VIEW, dpi);
-            let d = 22.0; // DIPs; an integral pixel count at every tested scale
-            let dpx = (d * s) as i32;
+            let (size, view, dpx) = (((960.0 * s) as i32, (680.0 * s) as i32), RectPx::from_dip(SCROLL_VIEW, dpi), (22.0 * s) as i32);
             let mut surf = RetainedSurface::default();
             surf.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, 0.0).cmds, None).unwrap();
-            // Scroll down by d: content moves up, a strip at the bottom is exposed.
-            let strip = surf.scroll(view, -dpx).unwrap();
-            assert_eq!(strip, RectPx::new(view.l, view.b - dpx, view.r, view.b));
-            let out = surf.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, d).cmds, Some(strip)).unwrap();
-            assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
-            let mut reference = RetainedSurface::default();
-            reference.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, d).cmds, None).unwrap();
-            let worst = worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference));
-            assert!(worst <= 1, "{dpi} dpi: scrolled down differs from a full render by {worst}");
-            // And back up: a strip at the top.
-            let strip = surf.scroll(view, dpx).unwrap();
-            assert_eq!(strip, RectPx::new(view.l, view.t, view.r, view.t + dpx));
-            surf.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, 0.0).cmds, Some(strip)).unwrap();
-            let mut reference = RetainedSurface::default();
-            reference.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, 0.0).cmds, None).unwrap();
-            let worst = worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference));
-            assert!(worst <= 1, "{dpi} dpi: scrolled up differs from a full render by {worst}");
-            // Edge cases.
+            for (dy, scroll, want_strip) in [
+                (-dpx, 22.0, RectPx::new(view.l, view.b - dpx, view.r, view.b)),
+                (dpx, 0.0, RectPx::new(view.l, view.t, view.r, view.t + dpx)),
+            ] {
+                let strip = surf.scroll(view, dy).unwrap();
+                assert_eq!(strip, want_strip);
+                let out = surf.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, scroll).cmds, Some(strip)).unwrap();
+                assert!(matches!(out, Presented::Dirty(_)));
+                let mut reference = RetainedSurface::default();
+                reference.render(&gfx, size, dpi, &tokens, bg, &list_scene(&tokens, scroll).cmds, None).unwrap();
+                assert!(worst_channel_diff(&retained_pixels(&surf), &retained_pixels(&reference), 3) <= 1);
+            }
             assert_eq!(surf.scroll(view, 0), Some(RectPx::default()));
-            assert_eq!(surf.scroll(view, view.height() + 5), Some(view), "whole rect exposed");
-            assert_eq!(surf.scroll(RectPx::new(-50, -50, -10, -10), 4), None, "outside the surface");
-            let clamped = surf.scroll(RectPx::new(view.l, view.t, view.r, size.1 + 100), -4).unwrap();
-            assert_eq!(clamped.b, size.1, "clamped to the surface");
+            assert_eq!(surf.scroll(view, view.height() + 5), Some(view));
+            assert_eq!(surf.scroll(RectPx::new(-50, -50, -10, -10), 4), None);
+            assert_eq!(surf.scroll(RectPx::new(view.l, view.t, view.r, size.1 + 100), -4).unwrap().b, size.1);
         }
-        // Full-width rects take the single-memmove path.
         let mut surf = RetainedSurface::default();
         surf.render(&gfx, (400, 300), 96, &tokens, bg, &list_scene(&tokens, 0.0).cmds, None).unwrap();
         let before = retained_pixels(&surf);
         assert_eq!(surf.scroll(RectPx::new(0, 100, 400, 300), -10), Some(RectPx::new(0, 290, 400, 300)));
         let after = retained_pixels(&surf);
-        assert_eq!(after[100 * 400..101 * 400], before[110 * 400..111 * 400]);
-        assert_eq!(after[50 * 400..51 * 400], before[50 * 400..51 * 400], "outside the rect untouched");
-        assert!(after[295 * 400..296 * 400].iter().all(|p| *p == 0), "exposed strip cleared");
+        assert_eq!((&after[100 * 400..101 * 400], &after[50 * 400..51 * 400]), (&before[110 * 400..111 * 400], &before[50 * 400..51 * 400]));
+        assert!(after[295 * 400..296 * 400].iter().all(|p| *p == 0));
     }
 
     #[test]
     #[cfg_attr(debug_assertions, ignore = "4.0 ms gate is a release-build gate")]
     fn retained_scroll_strip_200_p99() {
         const DPI: u32 = 192;
-        let gfx = Gfx::new().unwrap();
-        let tokens = DesignTokens::from_config(&Config::default());
-        let bg = tokens.palette.panel_bg;
-        let size = (1920, 1360);
-        let view = RectPx::from_dip(SCROLL_VIEW, DPI);
+        let (gfx, tokens) = test_ctx();
+        let (bg, size, view) = (tokens.palette.panel_bg, (1920, 1360), RectPx::from_dip(SCROLL_VIEW, DPI));
         let scenes = [list_scene(&tokens, 0.0).cmds, list_scene(&tokens, 22.0).cmds];
-        let dst = DibBuffer::new(size.0, size.1).unwrap();
-        let mut surf = RetainedSurface::default();
+        let (dst, mut surf) = (DibBuffer::new(size.0, size.1).unwrap(), RetainedSurface::default());
         surf.render(&gfx, size, DPI, &tokens, bg, &scenes[0], None).unwrap();
         let rc = RECT { left: view.l, top: view.t, right: view.r, bottom: view.b };
-        let p99 = best_of_three("Retained list 1920x1360 @200% scroll 44px + strip", 4.0, || {
-            (0..300)
-                .map(|i| {
-                    let t0 = Instant::now();
-                    let dy = if i % 2 == 0 { -44 } else { 44 };
-                    let strip = surf.scroll(view, dy).unwrap();
-                    let out = surf.render(&gfx, size, DPI, &tokens, bg, &scenes[(i + 1) % 2], Some(strip)).unwrap();
-                    assert!(surf.blit(dst.mem_dc, rc));
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
-                    ms
-                })
-                .collect()
+        check_p99("Retained list 1920x1360 @200% scroll 44px + strip", 4.0, true, false, || {
+            (0..300).map(|i| {
+                let t0 = Instant::now();
+                let strip = surf.scroll(view, if i % 2 == 0 { -44 } else { 44 }).unwrap();
+                let out = surf.render(&gfx, size, DPI, &tokens, bg, &scenes[(i + 1) % 2], Some(strip)).unwrap();
+                assert!(surf.blit(dst.mem_dc, rc));
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert!(matches!(out, Presented::Dirty(_)), "{out:?}");
+                ms
+            }).collect()
         });
-        let dlls = gpu_driver_dlls();
-        assert!(dlls.is_empty(), "GPU driver DLLs loaded unexpectedly: {dlls:?}");
-        assert!(p99 <= 4.0, "scroll strip p99={p99:.3}ms exceeded 4.0ms gate");
     }
 }

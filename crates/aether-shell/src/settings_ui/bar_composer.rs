@@ -14,7 +14,7 @@ pub const NOTICE_TEXT: &str = "Clock and date moved to the center";
 pub const NOTICE_CLEAN: &str = "Use clean layout";
 pub const NOTICE_UNDO: &str = "Undo";
 /// Ids drawn by dedicated controls, not by the trailing "Bar" rows.
-const CUSTOM_ROWS: [&str; 5] = ["bar.layout", "bar.reset", "bar.quick_action", "bar.layout_preset", "bar.clear_usage"];
+const CUSTOM_ROWS: [&str; 8] = ["clock_date", "twelve_hour_clock", "show_seconds", "bar.layout", "bar.reset", "bar.quick_action", "bar.layout_preset", "bar.clear_usage"];
 /// Segoe Fluent "More" (`…`).
 const GLYPH_MORE: &str = "\u{E712}";
 
@@ -40,7 +40,7 @@ fn mode_label(m: BarDisplayMode) -> &'static str {
 }
 
 /// Display name and fallback glyph.
-pub(super) fn module_info(id: &BarModuleId) -> (&str, &'static str) {
+pub(crate) fn module_info(id: &BarModuleId) -> (&str, &'static str) {
     match id {
         BarModuleId::Clock => ("Clock", "\u{E823}"),
         BarModuleId::Cpu => ("CPU", "\u{EEA1}"),
@@ -50,8 +50,6 @@ pub(super) fn module_info(id: &BarModuleId) -> (&str, &'static str) {
         BarModuleId::Audio => ("Audio", "\u{E767}"),
         BarModuleId::Keyboard => ("Keyboard", "\u{E765}"),
         BarModuleId::AiUsage => ("AI usage", "\u{E99A}"),
-        BarModuleId::Schedule => ("Schedule", "\u{E787}"),
-        BarModuleId::Obs => ("OBS", "\u{E714}"),
         BarModuleId::Gaming => ("Gaming", "\u{E7FC}"),
         BarModuleId::Focus => ("Focus", "\u{E945}"),
         BarModuleId::Files => ("Files", "\u{E8B7}"),
@@ -66,13 +64,20 @@ pub(super) fn module_info(id: &BarModuleId) -> (&str, &'static str) {
         BarModuleId::TrayPeek => ("Tray", "\u{E76C}"),
         BarModuleId::Island => ("Activity", "\u{E7C4}"),
         BarModuleId::QuickAction => ("Quick action", "\u{E722}"),
+        BarModuleId::Spotlight => ("Spotlight", "\u{E721}"),
+        BarModuleId::WindowPicker => ("Switch windows", "\u{E7C4}"),
+        BarModuleId::QuickNote => ("Quick note", "\u{E70B}"),
+        BarModuleId::ShowDesktop => ("Show desktop", "\u{E7F4}"),
         BarModuleId::Unknown(name) => (name, "\u{E9CE}"),
     }
 }
 
-/// Indices into `layout.modules` of one zone in visual order.
+/// Indices into `layout.modules` of one zone in visual order (omitting retired/unknown ids so
+/// old configs round-trip without showing dead rows in the Bar Composer or bar preview).
 pub fn zone_modules(layout: &BarLayoutConfig, zone: BarZone) -> Vec<usize> {
-    let mut v: Vec<usize> = (0..layout.modules.len()).filter(|i| layout.modules[*i].zone == zone).collect();
+    let mut v: Vec<usize> = (0..layout.modules.len())
+        .filter(|i| layout.modules[*i].zone == zone && !matches!(layout.modules[*i].id, BarModuleId::Unknown(_)))
+        .collect();
     v.sort_by_key(|i| (layout.modules[*i].order, *i));
     v
 }
@@ -154,7 +159,8 @@ pub fn reset(layout: &mut BarLayoutConfig) {
 
 pub(super) fn draw(ui: &mut Ui<'_>) {
     migration_notice(ui);
-    ui.card("", &[Item::Spec("bar.quick_action"), Item::Spec("bar.layout_preset")]);
+    ui.card("", &[Item::Spec("bar.layout_preset"), Item::Spec("bar.quick_action")]);
+    ui.card("Clock", &[Item::Spec("clock_date"), Item::Spec("twelve_hour_clock"), Item::Spec("show_seconds")]);
     let s = ui.s();
     let h = ui.control_h();
     ui.y += GROUP_GAP * s;
@@ -487,5 +493,14 @@ mod tests {
         l.modules.remove(0);
         reset(&mut l);
         assert_eq!(l, BarLayoutConfig::default(), "reset restores the v5 default");
+    }
+
+    #[test]
+    fn unknown_and_retired_modules_are_hidden_from_composer_zones() {
+        let l = BarLayoutConfig::v4_default();
+        assert!(l.modules.iter().any(|m| matches!(m.id, BarModuleId::Unknown(_))));
+        for z in ZONES {
+            assert!(ids(&l, z).iter().all(|id| !matches!(id, BarModuleId::Unknown(_))));
+        }
     }
 }

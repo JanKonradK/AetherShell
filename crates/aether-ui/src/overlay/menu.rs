@@ -387,6 +387,8 @@ pub struct ContextMenuHost {
     prev_foreground: HWND,
 }
 
+pub(super) const OUTSIDE_TIMER: usize = 0x534E;
+
 impl Default for ContextMenuHost {
     fn default() -> Self {
         Self {
@@ -435,6 +437,7 @@ impl ContextMenuHost {
         if let Some(hwnd) = self.window.hwnd() {
             // SAFETY: plain foreground handoff to our own visible window.
             unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), OUTSIDE_TIMER, 16, None);
                 self.prev_foreground = GetForegroundWindow();
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -463,6 +466,10 @@ impl ContextMenuHost {
     }
 
     fn close(&mut self, animate: bool) {
+        if let Some(hwnd) = self.window.hwnd() {
+            // SAFETY: this timer belongs only to this menu host.
+            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), OUTSIDE_TIMER); }
+        }
         let was_open = self.state.open;
         self.state.dismiss();
         self.mouse = None;
@@ -486,11 +493,13 @@ impl ContextMenuHost {
                 if !self.window.transit_active() {
                     self.shadow.hide();
                     self.window.hide();
+                    self.surface.reset();
                 }
             }
             _ => {
                 self.shadow.hide();
                 self.window.hide();
+                self.surface.reset();
             }
         }
     }
@@ -512,6 +521,12 @@ impl ContextMenuHost {
             return None;
         }
         for ev in events {
+            if matches!(ev, OverlayEvent::Dismiss) {
+                // A click elsewhere already chose a destination. Do not steal its focus back.
+                self.prev_foreground = HWND::default();
+                self.close(false);
+                return Some(MenuOutcome::Dismissed);
+            }
             if let Some(outcome) = self.apply(tokens, ev) {
                 self.dismiss();
                 return Some(outcome);

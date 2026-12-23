@@ -258,9 +258,14 @@ pub enum BarShape {
     CustomCenter,
 }
 
+/// The retired Schedule pill, which old configs still list (it loads as an unknown module id).
+fn is_schedule(id: &BarModuleId) -> bool {
+    matches!(id, BarModuleId::Unknown(k) if k == "schedule")
+}
+
 /// Classifies `layout` for [`migrate_bar_v51`]. Pure.
 pub fn classify_bar(layout: &BarLayoutConfig) -> BarShape {
-    use BarModuleId::{Clock, Focus, Island, Schedule};
+    use BarModuleId::{Clock, Focus, Island};
     let pristine = [BarLayoutConfig::v4_default(), BarLayoutConfig::v5_0_default(), BarLayoutConfig::v51_default()];
     if pristine.iter().any(|p| same_modules(&layout.modules, &p.modules)) {
         return BarShape::Pristine;
@@ -268,13 +273,13 @@ pub fn classify_bar(layout: &BarLayoutConfig) -> BarShape {
     let center: Vec<&BarModuleConfig> = layout.modules.iter().filter(|m| m.zone == BarZone::Center).collect();
     // The v4 clock lives on the right; a clock the user moved elsewhere marks a custom layout.
     let clock_right_or_missing = layout.modules.iter().filter(|m| m.id == Clock).all(|m| m.zone == BarZone::Right);
-    if clock_right_or_missing && center.iter().all(|m| matches!(m.id, Schedule | Focus | Island)) {
+    if clock_right_or_missing && center.iter().all(|m| matches!(m.id, Focus | Island) || is_schedule(&m.id)) {
         return BarShape::V4Center;
     }
     let clock_visible = center.iter().any(|m| m.id == Clock && m.visible);
     let v50 = center.iter().all(|m| match m.id {
         Clock | Island => true,
-        Schedule => !m.visible,
+        ref id if is_schedule(id) => !m.visible,
         _ => false,
     });
     if clock_visible && v50 {
@@ -291,7 +296,7 @@ pub fn classify_bar(layout: &BarLayoutConfig) -> BarShape {
 /// visibility, labels and icons are never edited; `TrayPeek` and `QuickAction` are only appended.
 /// A custom center is left alone and only gains a hidden `QuickAction`.
 pub fn migrate_bar_v51(layout: &mut BarLayoutConfig) {
-    use BarModuleId::{Clock, Focus, Island, QuickAction, Schedule, StatusCluster, TrayPeek};
+    use BarModuleId::{Clock, Focus, Island, QuickAction, StatusCluster, TrayPeek};
     if layout.version >= 6 {
         return;
     }
@@ -334,7 +339,7 @@ pub fn migrate_bar_v51(layout: &mut BarLayoutConfig) {
             for m in layout.modules.iter_mut().filter(|m| m.zone == BarZone::Center) {
                 match m.id {
                     Focus => (m.visible, m.order) = (false, 100),
-                    Schedule => (m.visible, m.order) = (false, 110),
+                    ref id if is_schedule(id) => (m.visible, m.order) = (false, 110),
                     Island => m.order = 40,
                     _ => {}
                 }
@@ -456,8 +461,6 @@ pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
             freeze_search: true,
             freeze_widgets: true,
             settings_win_i: true,
-            files_win_e: true,
-            files_internal: true,
             ..before.clone()
         },
     };
@@ -530,6 +533,7 @@ fn clamp_config(cfg: &mut Config) {
     cfg.bar_height = cfg.bar_height.clamp(24, 56);
     cfg.opacity = cfg.opacity.clamp(0.4, 1.0);
     cfg.wm.gap_dip = cfg.wm.gap_dip.min(32);
+    cfg.dock.icon_size = aether_types::DockConfig::clamp_icon(cfg.dock.icon_size);
     let mut seen = std::collections::HashSet::new();
     let exes = std::mem::take(&mut cfg.wm.exclude_exes);
     cfg.wm.exclude_exes = exes
@@ -830,12 +834,12 @@ fn clean_value(value: &mut Value) {
 
 /// `Option<T>` config fields that sit directly in a table (path, key). `toml` omits a `None` field,
 /// so [`merge_tables`] removes these keys from the document when the fresh serialization lacks them.
-/// Options inside arrays of tables (`obs` game profiles, `bar_layout.modules`) are replaced
+/// Options inside arrays of tables (`bar_layout.modules`) are replaced
 /// wholesale and need no entry. The `nullable_keys_are_complete` test keeps this list exhaustive.
 pub const NULLABLE_KEYS: &[(&[&str], &str)] = &[
     (&["desktop"], "restore_monitor"),
+    (&["hot_corners"], "saved_shared"),
     (&["media"], "downloads_dir"),
-    (&["media"], "obs_recordings_dir"),
     (&["gaming"], "default_fps_cap"),
 ];
 
@@ -847,6 +851,14 @@ pub const NULLABLE_KEYS: &[(&[&str], &str)] = &[
 fn merge_tables(dst: &mut Table, src: &Table, path: &mut Vec<String>) {
     for (k, v) in src.iter() {
         match (dst.get_mut(k), v) {
+            // Externally tagged monitor targets contain exactly one variant. Recursing
+            // would leave the old device/index alongside the new selection.
+            (Some(existing), new) if (path.is_empty() && k == "monitor"
+                || path.as_slice() == ["desktop"] && k == "restore_monitor")
+                && existing.is_table() && new.is_table() =>
+            {
+                *existing = new.clone();
+            }
             (Some(Item::Table(dt)), Item::Table(st)) => {
                 path.push(k.to_owned());
                 merge_tables(dt, st, path);
@@ -951,6 +963,32 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn appearance_theme_and_accent_save_and_reload_keeping_comments() {
+        use aether_types::AccentChoice;
+        let dir = temp_dir("accent");
+        let v3 = dir.join("config.v3.toml");
+        fs::write(&v3, "# my look\ntheme = \"slate\"\n[appearance]\n# keep me\ncorner_radius = 10.0\n").unwrap();
+        let paths = || (v3.clone(), dir.join("config.toml"), dir.join("config.v3.toml.bak"));
+        let mut store = ConfigStore::load_at(paths().0, paths().1, paths().2);
+        assert_eq!(store.config().theme, ThemeName::Slate, "saved theme must win over the new default");
+        assert!(store.config().appearance.winter_scene);
+        store.update(|c| {
+            c.appearance.winter_scene = false;
+            c.theme = ThemeName::Snow;
+            c.appearance.accent = AccentChoice::Custom;
+            c.appearance.custom_accent = "#E0457B".into();
+        });
+        assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
+        let txt = fs::read_to_string(&v3).unwrap();
+        assert!(txt.contains("# my look") && txt.contains("# keep me") && txt.contains("corner_radius = 10.0"), "{txt}");
+        let back = ConfigStore::load_at(paths().0, paths().1, paths().2);
+        let a = &back.config().appearance;
+        assert!(!a.winter_scene);
+        assert_eq!((back.config().theme, a.accent, a.custom_accent.as_str()), (ThemeName::Snow, AccentChoice::Custom, "#E0457B"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1202,12 +1240,12 @@ mod tests {
         let sc = right.iter().position(|i| *i == StatusCluster).unwrap();
         assert_eq!(right[sc + 1], Clock);
         // No launcher / clock: AppTitle leads the left zone, StatusCluster trails the right one.
-        let mut bare = BarLayoutConfig { version: 0, modules: vec![BarModuleConfig { id: Obs, zone: BarZone::Right, order: 20, ..Default::default() }], ..Default::default() };
+        let mut bare = BarLayoutConfig { version: 0, modules: vec![BarModuleConfig { id: Unknown("obs".into()), zone: BarZone::Right, order: 20, ..Default::default() }], ..Default::default() };
         let mut c2 = Config { bar_layout: bare.clone(), config_version: 0, ..Config::default() };
         migrate_v4_to_v5(&mut c2, None);
         bare.modules = c2.bar_layout.modules.clone();
         assert_eq!(ids(&bare, BarZone::Left), [AppTitle]);
-        assert_eq!(ids(&bare, BarZone::Right), [Obs, StatusCluster]);
+        assert_eq!(ids(&bare, BarZone::Right), [Unknown("obs".into()), StatusCluster]);
     }
 
     #[test]
@@ -1381,8 +1419,6 @@ mod tests {
             s.freeze_search,
             s.freeze_widgets,
             s.settings_win_i,
-            s.files_win_e,
-            s.files_internal,
             s.wm_enabled,
             s.wm_tiling_chords,
         ]
@@ -1404,6 +1440,11 @@ mod tests {
         c.wm.gap_dip = 0;
         clamp_config(&mut c);
         assert_eq!(c.wm.gap_dip, 0);
+        for (size, want) in [(4.0, 20.0), (20.0, 20.0), (44.0, 44.0), (60.0, 60.0), (200.0, 60.0), (f32::NAN, 48.0)] {
+            c.dock.icon_size = size;
+            clamp_config(&mut c);
+            assert_eq!(c.dock.icon_size, want);
+        }
     }
 
     /// Walks objects (not arrays) and collects the path of every `null` leaf.
@@ -1433,6 +1474,57 @@ mod tests {
             .collect();
         listed.sort();
         assert_eq!(found, listed, "every Option field defaulting to None must be listed in NULLABLE_KEYS");
+    }
+
+    #[test]
+    fn display_membership_survives_reload_preset_and_clear() {
+        use aether_types::{DisplayCorners, CornerAction};
+        let (dir, mut store) = store_with("display-membership", "config_version = 7\nkeep = 1\n[monitor]\ndevice = 'old'\n");
+        let selected = MonitorTarget::Selected(vec!["panel-b".into(), "panel-a".into()]);
+        store.update(|c| {
+            c.monitor = selected.clone();
+            c.dock.displays = vec!["panel-b".into()];
+            c.dock.pinned_only = true;
+            c.dock.magnification_pct = 7;
+            c.dock.icon_size = 37.0;
+            c.dock.lock_position = true;
+            c.dock.lock_display = "panel-b".into();
+            c.hot_corners.saved_overrides = vec![DisplayCorners { display: "panel-c".into(), actions: [CornerAction::QuickNote; 4] }];
+            c.hot_corners.saved_shared = Some([CornerAction::Sound; 4]);
+            c.hot_corners.overrides = vec![DisplayCorners { display: "panel-a".into(), actions: [CornerAction::Today; 4] }];
+        });
+        let reload = |store: &mut ConfigStore| {
+            assert_eq!(store.flush(false).unwrap(), FlushStatus::Written);
+            let text = fs::read_to_string(dir.join("config.v3.toml")).unwrap();
+            assert!(text.contains("keep = 1"));
+            toml::from_str::<Config>(&text).unwrap()
+        };
+        let cfg = reload(&mut store);
+        assert_eq!(cfg.monitor, selected);
+        assert_eq!(cfg.dock.displays, ["panel-b"]);
+        assert!(cfg.dock.pinned_only && cfg.dock.magnification_pct == 7);
+        assert!(cfg.dock.icon_size == 37.0 && cfg.dock.lock_position && cfg.dock.lock_display == "panel-b");
+        assert_eq!(cfg.hot_corners.saved_overrides[0].display, "panel-c");
+        assert_eq!(cfg.hot_corners.saved_shared, Some([CornerAction::Sound; 4]));
+        assert_eq!(cfg.hot_corners.overrides[0].actions, [CornerAction::Today; 4]);
+        let all = preset_plan(PresetId::FullShell, &cfg);
+        store.update(|c| all.after.apply_to(c));
+        let cfg = reload(&mut store);
+        let restore = preset_plan(PresetId::Companion, &cfg);
+        store.update(|c| restore.after.apply_to(c));
+        assert_eq!(reload(&mut store).monitor, selected);
+        store.update(|c| {
+            c.monitor = MonitorTarget::Selected(vec![]);
+            c.dock.displays.clear();
+            c.hot_corners.overrides.clear();
+            c.hot_corners.saved_overrides.clear();
+            c.hot_corners.saved_shared = None;
+        });
+        let cfg = reload(&mut store);
+        assert_eq!(cfg.monitor, MonitorTarget::Selected(vec![]));
+        assert!(cfg.hot_corners.overrides.is_empty() && cfg.dock.displays.is_empty());
+        assert!(cfg.hot_corners.saved_overrides.is_empty() && cfg.hot_corners.saved_shared.is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1491,7 +1583,6 @@ mod tests {
         assert!(a.clipboard_disk_cache && a.hot_corners_enabled, "privacy and corners unchanged");
         assert!(!a.win_n_button);
         assert!(a.hard_lock && a.freeze_start && a.freeze_search && a.freeze_widgets && a.settings_win_i);
-        assert!(a.files_win_e && a.files_internal, "v6.0-M2: Full Shell routes Win+E and folder opens to Aether Files");
         assert!(!a.wm_enabled && !a.wm_tiling_chords, "the styler is separately opt-in");
         assert_eq!(
             full.changes,
@@ -1501,7 +1592,6 @@ mod tests {
                 OsChange::ShellChords(true),
                 OsChange::ReplaceOsd(true),
                 OsChange::SettingsWinI(true),
-                OsChange::FilesWinE(true),
                 OsChange::Dock(true),
                 OsChange::HideDesktopIcons(true),
                 OsChange::BarAllMonitors(true),
@@ -1510,7 +1600,6 @@ mod tests {
                 OsChange::FreezeStart(true),
                 OsChange::FreezeSearch(true),
                 OsChange::FreezeWidgets(true),
-                OsChange::FilesInternal(true),
             ]
         );
         // Apply + Keep: the pending plan is gone, but the old monitor is remembered in config (T4).
@@ -1635,7 +1724,7 @@ mod tests {
         let added: Vec<_> = right_out.iter().filter(|m| !right_in.contains(m)).map(|m| m.id.clone()).collect();
         assert_eq!(added, [StatusCluster, TrayPeek]);
         assert_eq!(visible(l, BarZone::Center), [Clock, QuickAction, Island]);
-        assert!(!find(l, Schedule).visible && !find(l, Focus).visible);
+        assert!(!find(l, Unknown("schedule".into())).visible && !find(l, Focus).visible);
         let clock = find(l, Clock);
         assert_eq!((clock.zone, clock.order, clock.display_mode), (BarZone::Center, 20, BarDisplayMode::IconAndText));
         assert!(!find(l, Network).visible, "hidden stays hidden");
@@ -1677,7 +1766,7 @@ mod tests {
         assert_eq!(find(l, Clock).zone, BarZone::Right, "clock stays right");
         let qa = find(l, QuickAction);
         assert!(!qa.visible && qa.zone == BarZone::Center && qa.order == 30);
-        assert_eq!(visible(l, BarZone::Center), [Schedule, Cpu, Focus]);
+        assert_eq!(visible(l, BarZone::Center), [Unknown("schedule".into()), Cpu, Focus]);
         // Nothing else moved: every v4 module is still there unchanged.
         assert!(bar.modules.iter().all(|m| l.modules.contains(m)));
     }
@@ -1713,7 +1802,7 @@ mod tests {
         let mut cfg = Config { config_version: 5, ..Config::default() };
         let mut bar = BarLayoutConfig::v5_0_default();
         bar.modules.iter_mut().find(|m| m.id == Cpu).unwrap().visible = true;
-        bar.modules.iter_mut().find(|m| m.id == Obs).unwrap().visible = false;
+        bar.modules.iter_mut().find(|m| m.id == Unknown("obs".into())).unwrap().visible = false;
         bar.modules.push(BarModuleConfig { id: Custom("weather".into()), zone: BarZone::Right, order: 45, ..Default::default() });
         cfg.bar_layout = bar.clone();
         let (out, _) = migrated(&toml::to_string(&cfg).unwrap());
@@ -1733,7 +1822,7 @@ mod tests {
         let mut bar = BarLayoutConfig::v5_0_default();
         let clock = bar.modules.iter_mut().find(|m| m.id == Clock).unwrap();
         (clock.zone, clock.order) = (BarZone::Left, 5);
-        bar.modules.iter_mut().find(|m| m.id == Schedule).unwrap().visible = true;
+        bar.modules.iter_mut().find(|m| m.id == Unknown("schedule".into())).unwrap().visible = true;
         cfg.bar_layout = bar.clone();
         let (out, _) = migrated(&toml::to_string(&cfg).unwrap());
         let l = &out.bar_layout;
@@ -1744,7 +1833,7 @@ mod tests {
         assert!(!qa.visible && qa.zone == BarZone::Center && qa.order == 110);
         // Schedule visible next to the clock is custom too.
         let mut next = BarLayoutConfig::v5_0_default();
-        next.modules.iter_mut().find(|m| m.id == Schedule).unwrap().visible = true;
+        next.modules.iter_mut().find(|m| m.id == Unknown("schedule".into())).unwrap().visible = true;
         assert_eq!(classify_bar(&next), BarShape::CustomCenter);
     }
 

@@ -14,14 +14,14 @@ fn explicit_v4_author_config_survives_new_defaults() {
     assert_eq!(c.everything_exe, r"C:\Program Files (x86)\Everything\Everything.exe");
     assert_eq!(c.game_executables.len(), 5);
     assert_eq!(c.pinned_apps[0], "FPilot.exe");
-    assert_eq!(c.obs.game_profiles.len(), 2);
-    assert_eq!(c.obs.game_profiles[0].name, "Genshin Impact Replay");
+    // Retired `[obs]`, `calendar_feeds` and media-library keys are ignored, never rejected.
+    assert!(AUTHOR.contains("[obs]") && AUTHOR.contains("calendar_feeds") && AUTHOR.contains("watch_obs"));
     assert!(c.favorite_folders.iter().any(|f| f.name == "AetherShell"));
 
     // Explicit opt-ins stay on; nothing else flips.
     assert!(c.dock.enabled);
     assert_eq!(c.dock.position, DockPosition::Left);
-    assert!(c.dock.trash, "new key defaults on");
+    assert!(!c.dock.trash, "Recycle Bin tile is opt-in");
     assert!(!c.replace_win_key && !c.desktop.replace_win_s && !c.desktop.win_n_button);
     assert!(!c.hot_corners.enabled && !c.media.clipboard_disk_cache);
     assert_eq!(c.desktop.taskbar_mode, TaskbarMode::Untouched);

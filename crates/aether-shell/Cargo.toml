@@ -15,22 +15,17 @@ aether-ai = { path = "../aether-ai" }
 aether-audio = { path = "../aether-audio" }
 aether-config = { path = "../aether-config" }
 aether-connectivity = { path = "../aether-connectivity" }
-aether-explorer = { path = "../aether-explorer" }
 aether-files = { path = "../aether-files" }
 aether-games = { path = "../aether-games" }
 aether-launcher = { path = "../aether-launcher" }
 aether-lens = { path = "../aether-lens" }
-aether-media = { path = "../aether-media" }
-aether-obs = { path = "../aether-obs" }
 aether-oleio = { path = "../aether-oleio" }
-aether-photos = { path = "../aether-photos" }
-aether-schedule = { path = "../aether-schedule" }
 aether-system = { path = "../aether-system" }
 aether-types = { path = "../aether-types" }
 aether-ui = { path = "../aether-ui" }
-aether-video = { path = "../aether-video" }
 aether-wm = { path = "../aether-wm" }
 chrono = { workspace = true }
+dirs = { workspace = true }
 image = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
@@ -42,7 +37,6 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
@@ -75,3 +69,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+image = { workspace = true, features = ["ico"] }

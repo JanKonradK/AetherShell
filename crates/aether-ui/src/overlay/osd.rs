@@ -253,13 +253,15 @@ impl OsdHost {
         Ok(())
     }
 
-    /// Hides at once (no animation), dropping every subscription and timer.
+    /// Hides at once (no animation), dropping every subscription, surface backing, and timer.
     pub fn hide_now(&mut self) {
         self.reveal.snap(false);
         self.closing = false;
         self.msg = None;
         self.hide_at = None;
         self.window.hide();
+        self.surface.reset();
+        self.shadow = None;
     }
 
     /// Drains queued frames: plays the reveal, the value spring and the auto-hide. Returns whether

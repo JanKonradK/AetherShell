@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use windows::core::{w, Interface, BOOL, BSTR, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Devices::Display::{
-    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetVCPFeatureAndVCPFeatureReply, SetVCPFeature, DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
     GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
 };
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
@@ -69,6 +69,11 @@ pub fn list() -> Vec<DisplayBrightness> {
     if GAME_FOCUS.load(Ordering::Relaxed) {
         return last().lock().clone();
     }
+    list_for_controls()
+}
+
+/// An explicit Control Center visit may query monitors even with a game in front.
+pub fn list_for_controls() -> Vec<DisplayBrightness> {
     let (tx, rx) = mpsc::channel();
     let sent = worker().lock().as_ref().is_some_and(|w| w.send(Req::List(tx)).is_ok());
     if !sent {
@@ -89,8 +94,13 @@ pub fn set(monitor_key: &str, pct: u8) -> Result<(), String> {
     if GAME_FOCUS.load(Ordering::Relaxed) {
         return Err("Brightness is paused while a game is in focus".into());
     }
+    set_from_controls(monitor_key, pct)
+}
+
+/// Apply a deliberate slider release even if focus returned to a game.
+pub fn set_from_controls(monitor_key: &str, pct: u8) -> Result<(), String> {
     if last().lock().is_empty() {
-        let _ = list();
+        let _ = list_for_controls();
     }
     if !last().lock().iter().any(|d| &*d.monitor_key == monitor_key) {
         return Err("This display doesn't support brightness control".into());
@@ -153,6 +163,7 @@ fn run(rx: Receiver<Req>) {
                     wmi = Wmi::connect();
                 }
                 let mut v = wmi.as_ref().map(Wmi::list).unwrap_or_default();
+                ddc_range.clear();
                 for (d, range) in ddc_list() {
                     ddc_range.insert(d.monitor_key.clone(), range);
                     v.push(d);
@@ -165,9 +176,6 @@ fn run(rx: Receiver<Req>) {
         }
         let (writes, next) = co.due(Instant::now());
         for (key, pct) in writes {
-            if GAME_FOCUS.load(Ordering::Relaxed) {
-                continue;
-            }
             if let Some(name) = key.strip_prefix("wmi:") {
                 if wmi.is_none() {
                     wmi = Wmi::connect();
@@ -599,14 +607,21 @@ fn ddc_list() -> Vec<(DisplayBrightness, (u32, u32))> {
         for (i, p) in phys.0.iter().enumerate() {
             let (mut lo, mut cur, mut hi) = (0u32, 0u32, 0u32);
             // SAFETY: valid physical monitor handle; one DDC read, no capabilities query.
-            if unsafe { GetMonitorBrightness(p.hPhysicalMonitor, &mut lo, &mut cur, &mut hi) } == 0 || hi <= lo {
-                continue;
+            let fallback = unsafe { GetMonitorBrightness(p.hPhysicalMonitor, &mut lo, &mut cur, &mut hi) } == 0 || hi <= lo;
+            let mut key = ddc_key(&device, i);
+            if fallback {
+                // Some panels expose luminance only through the MCCS 0x10 control.
+                lo = 0;
+                // SAFETY: same live physical monitor, bounded output parameters.
+                if unsafe { GetVCPFeatureAndVCPFeatureReply(p.hPhysicalMonitor, 0x10, None, &mut cur, Some(&mut hi)) } == 0
+                    || hi == 0 || hi > 65535 || cur > hi { continue; }
+                key.insert_str(0, "vcp:");
             }
             let base = display_label(&device);
             let name = if many { format!("{base} ({})", i + 1) } else { base };
             out.push((
                 DisplayBrightness {
-                    monitor_key: ddc_key(&device, i).into(),
+                    monitor_key: key.into(),
                     name: name.into(),
                     pct: to_pct(cur, lo, hi),
                     backend: BrightnessBackend::DdcCi,
@@ -619,13 +634,19 @@ fn ddc_list() -> Vec<(DisplayBrightness, (u32, u32))> {
 }
 
 fn ddc_set(key: &str, lo: u32, hi: u32, pct: u8) -> bool {
+    let fallback = key.starts_with("vcp:");
+    let key = key.strip_prefix("vcp:").unwrap_or(key);
     let Some((device, idx)) = key.strip_prefix("ddc:").and_then(|k| k.rsplit_once('#')) else { return false };
     let Ok(idx) = idx.parse::<usize>() else { return false };
     let Some((m, _)) = monitors().into_iter().find(|(_, d)| d == device) else { return false };
     let Some(phys) = Physical::of(m) else { return false };
     let Some(p) = phys.0.get(idx) else { return false };
     // SAFETY: valid physical monitor handle.
-    unsafe { SetMonitorBrightness(p.hPhysicalMonitor, from_pct(pct, lo, hi)) != 0 }
+    unsafe {
+        let value = from_pct(pct, lo, hi);
+        if fallback { SetVCPFeature(p.hPhysicalMonitor, 0x10, value) != 0 }
+        else { SetMonitorBrightness(p.hPhysicalMonitor, value) != 0 }
+    }
 }
 
 #[cfg(test)]

@@ -26,6 +26,8 @@ pub enum ShellEvent {
     Activated(isize),
     /// A window asks for attention (taskbar flash).
     Flash(isize),
+    /// A window changed its title or icon.
+    Redraw(isize),
 }
 
 /// `RegisterWindowMessageW("SHELLHOOK")`; `None` if the system refuses.
@@ -66,6 +68,7 @@ pub const fn decode(wparam: usize, lparam: isize) -> Option<ShellEvent> {
         HSHELL_WINDOWDESTROYED => Some(ShellEvent::Destroyed(lparam)),
         HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => Some(ShellEvent::Activated(lparam)),
         HSHELL_FLASH => Some(ShellEvent::Flash(lparam)),
+        HSHELL_REDRAW => Some(ShellEvent::Redraw(lparam)),
         _ => None,
     }
 }
@@ -81,7 +84,8 @@ mod tests {
         assert_eq!(decode(4, 7), Some(ShellEvent::Activated(7)));
         assert_eq!(decode(1, 3), Some(ShellEvent::Created(3)));
         assert_eq!(decode(2, 3), Some(ShellEvent::Destroyed(3)));
-        assert_eq!(decode(6, 3), None);
+        assert_eq!(decode(6, 3), Some(ShellEvent::Redraw(3)));
+        assert_eq!(decode(5, 3), None);
         assert!(register(0).is_none());
         assert!(register(1).is_none());
         assert!(shellhook_message().is_some());

@@ -261,12 +261,6 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     }
 }
 
-/// Arguments that open `saved` in the Aether Photos editor: `--photos <path> --edit`, each a
-/// separate OS argument (never one shell-concatenated string).
-pub fn photos_edit_args(saved: &Path) -> [std::ffi::OsString; 3] {
-    ["--photos".into(), saved.as_os_str().to_os_string(), "--edit".into()]
-}
-
 pub fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.as_bytes() {
@@ -320,11 +314,6 @@ mod tests {
         assert!(save_crop_png(&[], 0, 0, &dir).is_err());
         let _ = fs::remove_dir_all(&dir);
 
-        let p = Path::new(r#"C:\My Shots\a "b" & c.png"#);
-        let args = photos_edit_args(p);
-        assert_eq!(args[0], "--photos");
-        assert_eq!(args[1], p.as_os_str());
-        assert_eq!(args[2], "--edit");
         assert_eq!(resolve_capture_dir(r" D:\Shots "), PathBuf::from(r"D:\Shots"));
         assert!(resolve_capture_dir("").is_absolute());
     }

@@ -1,4 +1,4 @@
-//! Thin `DwmSetWindowAttribute` helpers shared by our own windows (`chrome`) and the window styler.
+//! Thin `DwmSetWindowAttribute` helpers shared by our own windows and the window styler.
 //!
 //! Every setter is best effort: DWM refuses attributes on windows of other integrity levels or
 //! sessions, and older builds ignore the Win11-only ones. Nothing here creates GPU resources.

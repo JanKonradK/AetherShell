@@ -138,7 +138,7 @@ pub fn toggle_at(anchor: &BarAnchor) {
         hide();
         return;
     }
-    if crate::app::shared().game_focus() != crate::worker::GAME_FOCUS_NONE {
+    if crate::app::game_on_panel_monitor(anchor.popover()) {
         return;
     }
     // Capture the foreground window BEFORE showing our popover so switching applies to it.
@@ -146,13 +146,7 @@ pub fn toggle_at(anchor: &BarAnchor) {
     let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
     let target = (!fg.is_invalid()).then_some(fg.0 as isize);
 
-    crate::control_center::hide();
-    crate::sound_flyout::hide();
-    crate::today::hide();
-    crate::quick_captures::hide();
-    crate::background_apps::hide();
-    crate::gaming_flyout::hide();
-    crate::ai_flyout::hide();
+    pop::hide_all_except("keyboard_flyout");
 
     let layouts = aether_system::list_keyboard_layouts(target);
     let initial_focus = layouts.iter().position(|l| l.active);
@@ -190,17 +184,14 @@ fn render() {
         }
         let max_h = p.max_height_dip().unwrap_or(560.0).max(200.0);
         let view = KbView { layouts: &s.layouts, focused: s.focused, scroll: s.scroll };
-        let (canvas, total_h) = build(&view, &tokens, p.mouse);
+        let (mut canvas, total_h) = build(&view, &tokens, p.mouse);
         s.content_h = total_h;
         let clamped_scroll = s.scroll.clamp(0.0, (total_h - max_h).max(0.0));
         if (clamped_scroll - s.scroll).abs() > 0.5 {
             s.scroll = clamped_scroll;
-            let view = KbView { layouts: &s.layouts, focused: s.focused, scroll: s.scroll };
-            let (canvas, _) = build(&view, &tokens, p.mouse);
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
-        } else {
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
+            canvas = build(&KbView { scroll: s.scroll, ..view }, &tokens, p.mouse).0;
         }
+        p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
     });
 }
 
@@ -235,55 +226,34 @@ pub fn pump() {
             Input::Wheel(delta) => {
                 redraw |= with_state(|s| {
                     let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(560.0);
-                    let max_scroll = (s.content_h - max_h).max(0.0);
-                    if max_scroll <= 0.0 {
-                        return false;
-                    }
-                    let next = (s.scroll - (delta as f32 / 120.0) * ROW_H).clamp(0.0, max_scroll);
-                    let changed = (next - s.scroll).abs() > 0.5;
-                    s.scroll = next;
-                    changed
+                    pop::wheel_scroll(&mut s.scroll, delta, ROW_H, s.content_h, max_h)
                 })
                 .unwrap_or(false);
             }
-            Input::Key(vk) => {
-                const VK_UP: u16 = 0x26;
-                const VK_DOWN: u16 = 0x28;
-                const VK_RETURN: u16 = 0x0D;
-                const VK_SPACE: u16 = 0x20;
-                const VK_TAB: u16 = 0x09;
-                match vk {
-                    VK_UP | VK_DOWN | VK_TAB => {
-                        redraw |= with_state(|s| {
-                            let count = s.layouts.len() + 1;
-                            if count == 0 {
-                                return false;
-                            }
-                            let next = match (s.focused, vk == VK_UP) {
-                                (None, false) => 0,
-                                (None, true) => count - 1,
-                                (Some(i), false) => (i + 1) % count,
-                                (Some(i), true) => (i + count - 1) % count,
-                            };
-                            s.focused = Some(next);
+            Input::Key(vk) => match vk {
+                pop::VK_UP | pop::VK_DOWN | pop::VK_TAB => {
+                    redraw |= with_state(|s| {
+                        let next = pop::step_focus(s.focused, s.layouts.len() + 1, vk == pop::VK_UP);
+                        next.is_some_and(|i| {
+                            s.focused = Some(i);
                             true
                         })
-                        .unwrap_or(false);
-                    }
-                    VK_RETURN | VK_SPACE => {
-                        run = with_state(|s| {
-                            let idx = s.focused?;
-                            if idx < s.layouts.len() {
-                                Some(KbAction::Select(s.layouts[idx].hkl))
-                            } else {
-                                Some(KbAction::LanguageSettings)
-                            }
-                        })
-                        .flatten();
-                    }
-                    _ => {}
+                    })
+                    .unwrap_or(false);
                 }
-            }
+                pop::VK_RETURN | pop::VK_SPACE => {
+                    run = with_state(|s| {
+                        let idx = s.focused?;
+                        Some(if idx < s.layouts.len() {
+                            KbAction::Select(s.layouts[idx].hkl)
+                        } else {
+                            KbAction::LanguageSettings
+                        })
+                    })
+                    .flatten();
+                }
+                _ => {}
+            },
             Input::Down(..) | Input::RightUp(..) | Input::Frame(_) | Input::Back => {}
         }
     }

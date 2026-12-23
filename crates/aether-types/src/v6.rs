@@ -438,8 +438,6 @@ pub enum ShellChord {
     MediaPlayPause,
     MediaNext,
     MediaPrev,
-    /// v6.0: Win+E (`apps.files_win_e`).
-    Files,
     /// v6.0: Win+I (`apps.settings_win_i`).
     Settings,
     /// v6.0: Win+Alt+Left (`wm.tiling_chords`).
@@ -454,6 +452,8 @@ pub enum ShellChord {
     TileCenter,
     /// v6.0: Win+Alt+F.
     TileMax,
+    /// Win+T (`desktop.shell_chords`): keyboard focus on the Dock, then the next app.
+    DockFocus,
 }
 
 impl ShellChord {
@@ -482,7 +482,6 @@ impl ShellChord {
         Self::MediaPlayPause,
         Self::MediaNext,
         Self::MediaPrev,
-        Self::Files,
         Self::Settings,
         Self::TileLeft,
         Self::TileRight,
@@ -490,6 +489,7 @@ impl ShellChord {
         Self::TileDown,
         Self::TileCenter,
         Self::TileMax,
+        Self::DockFocus,
     ];
 
     pub const fn to_wparam(self) -> usize {
@@ -636,12 +636,12 @@ mod tests {
         for w in 1..=32 {
             assert_eq!(ShellChord::from_wparam(w).map(ShellChord::to_wparam), Some(w));
         }
-        assert_eq!((ShellChord::Files.to_wparam(), ShellChord::Settings.to_wparam()), (25, 26));
-        assert_eq!((ShellChord::TileLeft.to_wparam(), ShellChord::TileMax.to_wparam()), (27, 32));
+        assert_eq!(ShellChord::Settings.to_wparam(), 25);
+        assert_eq!((ShellChord::TileLeft.to_wparam(), ShellChord::TileMax.to_wparam()), (26, 31));
         let tiles: Vec<_> = ShellChord::ALL.into_iter().filter_map(ShellChord::tile_cmd).collect();
         assert_eq!(tiles, [TileCmd::Left, TileCmd::Right, TileCmd::Top, TileCmd::Bottom, TileCmd::Center, TileCmd::Max]);
-        assert_eq!(ShellChord::Files.tile_cmd(), None);
-        assert_eq!(ShellChord::Files.dock_index(), None);
+        assert_eq!(ShellChord::Settings.tile_cmd(), None);
+        assert_eq!(ShellChord::Settings.dock_index(), None);
         assert_eq!(ShellChord::DockItem1.dock_index(), Some(0));
         assert_eq!(ShellChord::DockItem9.dock_index(), Some(8));
         assert_eq!(ShellChord::VolumeUp.dock_index(), None);

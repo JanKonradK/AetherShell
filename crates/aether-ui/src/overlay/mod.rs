@@ -686,6 +686,20 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 shared.sync_frames(hwnd);
                 return LRESULT(0);
             }
+            WM_TIMER if wp.0 == menu::OUTSIDE_TIMER => {
+                // A no-activate surface (Dock, bar or desktop) may never send WA_INACTIVE.
+                // Observe the press without capturing it or consuming the destination click.
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON,VK_RBUTTON,VK_MBUTTON};
+                if [VK_LBUTTON,VK_RBUTTON,VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
+                    let mut p = windows::Win32::Foundation::POINT::default();
+                    let mut r = RECT::default();
+                    if GetCursorPos(&mut p).is_ok() && GetWindowRect(hwnd,&mut r).is_ok()
+                        && (p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom) {
+                        shared.push(OverlayEvent::Dismiss);
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_TIMER if wp.0 == WAKE_TIMER_ID => {
                 let _ = KillTimer(Some(hwnd), WAKE_TIMER_ID);
                 shared.last_dt.set(0.0);
@@ -777,7 +791,9 @@ pub(crate) fn card_radius_px(tokens: &DesignTokens, card: Rect, dpi: u32) -> i32
 /// Near-opaque floating popover surface. DWM does not clip layered popups, so the card draws its own
 /// squircle; the window itself is cleared to transparent.
 pub(crate) fn popup_card<A>(c: &mut Canvas<A>, rect: Rect, border: u32) {
-    let surface = c.tokens.surface_hi;
+    let surface = if c.tokens.theme == aether_types::ThemeName::Hearth {
+        c.pal.panel_bg
+    } else { c.tokens.surface_hi };
     let bg = ThemePalette::with_alpha(surface, ((surface & 0xFF) as u8).max(0xF2));
     let (radius, width) = (c.tokens.corner_radius, c.tokens.border_width.max(1.0));
     c.fill(rect, radius, bg);
@@ -911,7 +927,7 @@ mod tests {
         let mut c = Canvas::<u32>::new(tokens(), None);
         popup_card(&mut c, Rect::new(0.0, 0.0, 200.0, 120.0), 0x8080_80FF);
         assert_circle_free(&c.cmds);
-        let hi = c.tokens.surface_hi;
+        let hi = if c.tokens.theme == aether_types::ThemeName::Hearth { c.pal.panel_bg } else { c.tokens.surface_hi };
         assert!(matches!(&c.cmds[0], Cmd::FillRect { radius, color, .. }
             if *radius == c.tokens.corner_radius && *color >> 8 == hi >> 8 && *color & 0xFF >= 0xF2));
         assert!(matches!(&c.cmds[1], Cmd::StrokeRect { .. }) && c.cmds.len() == 2);
@@ -1032,7 +1048,7 @@ mod tests {
 
     #[test]
     fn clear_thread_gfx_releases_cached_factory_and_recreates_cleanly() {
-        let _com = crate::role_host::ComApartment::sta();
+        let _com = crate::com::ComApartment::sta();
         let g1 = thread_gfx().expect("first thread_gfx");
         let weak = Rc::downgrade(&g1);
         drop(g1);

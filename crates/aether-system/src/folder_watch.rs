@@ -1,4 +1,4 @@
-//! Unified, event-driven folder watcher for capture pop-ups and the media dirty flag.
+//! Unified, event-driven folder watcher for capture pop-ups and the screenshot dirty flag.
 //!
 //! One thread, one overlapped `ReadDirectoryChangesW` per folder, kernel-blocked in
 //! `WaitForMultipleObjects` (0 CPU while idle). A file is reported once it is *stable*: 250 ms
@@ -8,8 +8,8 @@
 //! through `on_overflow` so the consumer can do one full rescan.
 //!
 //! Two watch modes share the same thread and plumbing ([`WatchMode`]): `Capture(kind)` (the
-//! screenshot / download / recording pop-ups above, unchanged) and `Entries`, which reports every
-//! file *and* folder change immediately (no settle, no name filter) for Aether Files listings.
+//! screenshot / download pop-ups above, unchanged) and `Entries`, which reports every file *and*
+//! folder change immediately (no settle, no name filter).
 
 use std::collections::HashMap;
 use std::io;
@@ -33,7 +33,7 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// Debounce after the last change before a file is checked.
 pub const SETTLE: Duration = Duration::from_millis(250);
-/// Longest re-check interval for a file that keeps growing (e.g. a live OBS recording).
+/// Longest re-check interval for a file that keeps growing (e.g. a large download).
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// Emitted paths are remembered this long to swallow trailing change notifications.
 const EMITTED_TTL: Duration = Duration::from_secs(60);
@@ -54,14 +54,12 @@ const ACTION_RENAMED_NEW: u32 = 5;
 /// Partial / in-flight names written by browsers, download managers and editors.
 const PARTIAL_EXTS: &[&str] = &["crdownload", "part", "partial", "tmp", "opdownload", "download"];
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "jxr", "heic", "avif"];
-const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "ts", "flv", "webm", "avi"];
 
 /// Which watched folder a capture landed in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DropKind {
     Screenshot,
     Download,
-    Recording,
 }
 
 /// A newly landed, fully written file.
@@ -136,7 +134,6 @@ pub fn wants(kind: DropKind, p: &Path) -> bool {
     let ext = ext_lower(p);
     match kind {
         DropKind::Screenshot => IMAGE_EXTS.contains(&ext.as_str()),
-        DropKind::Recording => VIDEO_EXTS.contains(&ext.as_str()) || IMAGE_EXTS.contains(&ext.as_str()),
         DropKind::Download => !ext.is_empty(),
     }
 }
@@ -669,7 +666,7 @@ mod tests {
         );
         assert!(r.is_err());
         let d = temp("drop");
-        let (w, _rx) = watcher(&d, DropKind::Recording);
+        let (w, _rx) = watcher(&d, DropKind::Download);
         assert!(w.is_healthy());
         let t = Instant::now();
         drop(w);
@@ -682,8 +679,8 @@ mod tests {
         let mut g = Gate::default();
         let t0 = Instant::now();
         let p = PathBuf::from(r"C:\x\rec.mkv");
-        g.note(DropKind::Recording, ACTION_ADDED, p.clone(), t0);
-        g.note(DropKind::Recording, ACTION_ADDED, PathBuf::from(r"C:\x\rec.mkv.tmp"), t0);
+        g.note(DropKind::Download, ACTION_ADDED, p.clone(), t0);
+        g.note(DropKind::Download, ACTION_ADDED, PathBuf::from(r"C:\x\rec.mkv.tmp"), t0);
         assert_eq!(g.pending.len(), 1);
         assert!(g.check(t0, |_| Some((10, true))).is_empty(), "not due yet");
         let t1 = t0 + SETTLE;
@@ -694,14 +691,14 @@ mod tests {
         assert!(t3 - t2 >= SETTLE * 2, "backs off while growing");
         assert!(g.check(t3, |_| Some((20, false))).is_empty(), "still locked by writer");
         let t4 = g.next_due().unwrap();
-        assert_eq!(g.check(t4, |_| Some((20, true))), [(DropKind::Recording, p.clone())]);
+        assert_eq!(g.check(t4, |_| Some((20, true))), [(DropKind::Download, p.clone())]);
         // Trailing MODIFIED for the same content is swallowed.
-        g.note(DropKind::Recording, ACTION_MODIFIED, p.clone(), t4);
+        g.note(DropKind::Download, ACTION_MODIFIED, p.clone(), t4);
         let t5 = t4 + SETTLE;
         assert!(g.check(t5, |_| Some((20, true))).is_empty());
         assert!(g.check(t5 + SETTLE, |_| Some((20, true))).is_empty());
         // Deleted before stable: dropped.
-        g.note(DropKind::Recording, ACTION_ADDED, PathBuf::from(r"C:\x\gone.mp4"), t5);
+        g.note(DropKind::Download, ACTION_ADDED, PathBuf::from(r"C:\x\gone.mp4"), t5);
         assert!(g.check(t5 + SETTLE, |_| None).is_empty());
         assert!(g.pending.is_empty());
     }
@@ -768,7 +765,6 @@ mod tests {
     fn kind_filters() {
         assert!(wants(DropKind::Screenshot, Path::new("a.PNG")));
         assert!(!wants(DropKind::Screenshot, Path::new("a.mp4")));
-        assert!(wants(DropKind::Recording, Path::new("a.mkv")));
         assert!(wants(DropKind::Download, Path::new("a.pdf")));
         assert!(!wants(DropKind::Download, Path::new("a.pdf.crdownload")));
         assert!(!wants(DropKind::Download, Path::new("noext")));

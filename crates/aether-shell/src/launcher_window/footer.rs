@@ -33,8 +33,8 @@ impl FooterButton {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Windows => "Windows",
-            Self::Aether => "Aether",
+            Self::Windows => "System",
+            Self::Aether => "Snow",
             Self::Power => "Power",
         }
     }

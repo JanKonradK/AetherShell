@@ -37,14 +37,19 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyS
 use windows::Win32::UI::Shell::{IShellItem, IShellLinkW, SHCreateItemFromParsingName, ShellLink, SIGDN_NORMALDISPLAY};
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsWindow};
 
+use crate::web_app;
 use crate::windows_ctl::resolve_app_pid;
 
 /// LRU capacity for both caches.
 const CACHE_CAP: usize = 128;
 
 /// `PKEY_AppUserModel_ID` = `{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5`.
-const PKEY_APP_USER_MODEL_ID: PROPERTYKEY =
-    PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = app_user_model(5);
+
+/// `PKEY_AppUserModel_*` property `pid`: 2 relaunch command, 3 relaunch icon, 4 relaunch name.
+const fn app_user_model(pid: u32) -> PROPERTYKEY {
+    PROPERTYKEY { fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid }
+}
 
 /// Desktop / shell surfaces that are never "an app".
 const SHELL_CLASSES: &[&str] = &["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
@@ -153,11 +158,18 @@ pub fn foreground_app(hwnd: isize, game_exes: &[String]) -> Option<ForegroundApp
         return Some(game_identity(pid, exe));
     }
     let (create_time, path) = query_process(pid)?;
-    if let Some(hit) = id_cache().lock().get(&(pid, create_time)) {
-        return Some(hit);
+    let cached = id_cache().lock().get(&(pid, create_time));
+    // One browser process owns ordinary windows and web apps, told apart by their AUMID.
+    if let Some(hit) = &cached {
+        if hit.aumid.is_none() || hit.aumid == window_aumid(h) {
+            return cached;
+        }
     }
     let aumid = window_aumid(h);
-    let display_name = resolve_display_name(&path, aumid.as_deref());
+    let installed_site = aumid.as_deref().and_then(web_app::id_of).filter(|id| web_app::site_name(id).is_none());
+    let display_name = installed_site
+        .and_then(|_| window_relaunch(h).name)
+        .map_or_else(|| resolve_display_name(&path, aumid.as_deref()), Arc::from);
     let app = ForegroundApp {
         pid,
         create_time,
@@ -287,16 +299,46 @@ fn query_process(pid: u32) -> Option<(u64, String)> {
 
 /// `PKEY_AppUserModel_ID` of the window's property store (packaged and AUMID-tagged apps).
 pub fn window_aumid(hwnd: HWND) -> Option<Arc<str>> {
+    // SAFETY: a property store query of any window; a stale handle just fails.
+    let store: IPropertyStore = unsafe { SHGetPropertyStoreForWindow(hwnd).ok()? };
+    store_string(&store, &PKEY_APP_USER_MODEL_ID).map(Arc::from)
+}
+
+fn store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     // SAFETY: PROPVARIANT is cleared after reading; the string is copied out first.
     unsafe {
-        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
-        let mut pv: PROPVARIANT = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let mut pv: PROPVARIANT = store.GetValue(key).ok()?;
         let inner = &pv.Anonymous.Anonymous;
         let s = (inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null())
             .then(|| inner.Anonymous.pwszVal.to_string().ok())
             .flatten();
         let _ = PropVariantClear(&mut pv);
-        s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).map(Arc::from)
+        s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+}
+
+/// How a window asks the taskbar to show and reopen it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Relaunch {
+    pub command: Option<String>,
+    /// Icon file, without its index.
+    pub icon: Option<String>,
+    pub name: Option<String>,
+}
+
+/// `PKEY_AppUserModel_Relaunch*` of a window; empty when it sets none.
+pub fn window_relaunch(hwnd: HWND) -> Relaunch {
+    // SAFETY: a property store query of any window; a stale handle just fails.
+    let Ok(store) = (unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) }) else {
+        return Relaunch::default();
+    };
+    let get = |pid| store_string(&store, &app_user_model(pid));
+    let file = |s: String| s.rsplit_once(',').filter(|(_, i)| i.trim().parse::<i32>().is_ok()).map_or(s.clone(), |(f, _)| f.to_string());
+    Relaunch {
+        command: get(2),
+        icon: get(3).map(file).filter(|f| Path::new(f).is_file()),
+        // An indirect string (`@file,-id`) is a resource, not a name.
+        name: get(4).filter(|n| !n.starts_with('@')),
     }
 }
 
@@ -326,6 +368,9 @@ pub fn resolve_display_name(path: &str, aumid: Option<&str>) -> Arc<str> {
 }
 
 fn compute_display_name(path: &str, aumid: Option<&str>) -> String {
+    if let Some(site) = aumid.and_then(web_app::id_of).and_then(web_app::site_name) {
+        return site;
+    }
     let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
     if let Some(k) = known_name(&stem) {
         return k.to_string();
@@ -474,6 +519,12 @@ pub fn shell_display_name(parsing_name: &str) -> Option<String> {
 
 /// Start Menu shortcut name whose target is `exe_path`; `None` until the background index is built.
 pub fn lnk_display_name(exe_path: &str) -> Option<String> {
+    let path = lnk_for_exe(exe_path)?;
+    Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned())
+}
+
+/// Start Menu shortcut whose target is `exe_path`; `None` until the background index is built.
+pub fn lnk_for_exe(exe_path: &str) -> Option<String> {
     let idx = lnk_index();
     let guard = idx.lock();
     match &*guard {
@@ -513,7 +564,7 @@ fn start_menu_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Lower-case target path -> shortcut name; the shallowest, shortest name wins.
+/// Lower-case target path -> shortcut; the shallowest, shortest name wins.
 fn build_lnk_index() -> HashMap<String, String> {
     let _com = ComGuard::init();
     let mut out: HashMap<String, String> = HashMap::new();
@@ -541,10 +592,11 @@ fn build_lnk_index() -> HashMap<String, String> {
             if !key.ends_with(".exe") {
                 continue;
             }
+            let stem_len = |s: &str| Path::new(s).file_stem().map_or(0, |s| s.len());
             match out.get(&key) {
-                Some(cur) if cur.len() <= name.len() => {}
+                Some(cur) if stem_len(cur) <= name.len() => {}
                 _ => {
-                    out.insert(key, name);
+                    out.insert(key, p.to_string_lossy().into_owned());
                 }
             }
         }
@@ -553,18 +605,50 @@ fn build_lnk_index() -> HashMap<String, String> {
 }
 
 fn lnk_target(path: &Path) -> Option<String> {
-    // SAFETY: COM objects used on this thread only.
+    read_shortcut(path).map(|s| s.target)
+}
+
+/// Contents of a `.lnk` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shortcut {
+    pub target: String,
+    pub args: String,
+    /// Icon file it names; empty when it uses its target's icon.
+    pub icon: String,
+}
+
+/// Reads a `.lnk`; `None` when it cannot be read or points at no file.
+pub fn read_shortcut(path: &Path) -> Option<Shortcut> {
+    let _com = ComGuard::init();
+    let text = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(buf.len())]);
+    // SAFETY: COM objects used on this thread only and released before `_com`; sized buffers.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         windows::core::Interface::cast::<IPersistFile>(&link)
             .ok()?
             .Load(&HSTRING::from(path.as_os_str()), STGM_READ)
             .ok()?;
-        let mut buf = [0u16; 1024];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..end]);
-        (!s.is_empty()).then_some(s)
+        let (mut target, mut args, mut icon) = ([0u16; 1024], [0u16; 2048], [0u16; 1024]);
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        let _ = link.GetArguments(&mut args);
+        let _ = link.GetIconLocation(&mut icon, &mut 0);
+        let target = text(&target);
+        (!target.is_empty()).then(|| Shortcut { target, args: text(&args), icon: text(&icon) })
+    }
+}
+
+/// Writes a `.lnk`, replacing the file at `path`.
+pub fn write_shortcut(path: &Path, to: &Shortcut) -> windows::core::Result<()> {
+    let _com = ComGuard::init();
+    // SAFETY: COM objects used on this thread only and released before `_com`.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(to.target.as_str()))?;
+        link.SetArguments(&HSTRING::from(to.args.as_str()))?;
+        if !to.icon.is_empty() {
+            link.SetIconLocation(&HSTRING::from(to.icon.as_str()), 0)?;
+        }
+        windows::core::Interface::cast::<IPersistFile>(&link)?.Save(&HSTRING::from(path.as_os_str()), true)
     }
 }
 

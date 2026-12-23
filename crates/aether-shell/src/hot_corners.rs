@@ -16,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, IsIconic, IsWindow, KillTimer, SetCoalescableTimer, ShowWindowAsync, SW_MINIMIZE, SW_RESTORE,
 };
 
-const POLL_MS: u32 = 64;
-const COALESCABLE_TOLERANCE_MS: u32 = 16;
+const POLL_MS: u32 = 100;
+const COALESCABLE_TOLERANCE_MS: u32 = 32;
 /// Cursor distance (physical px) from the Dock edge that counts as "at the edge".
 pub const DOCK_EDGE_PX: i32 = 2;
 /// Edge band while the left button is held (a file drag reveals the Dock to drop on it).
@@ -26,6 +26,16 @@ pub const DOCK_EDGE_DRAG_PX: i32 = 8;
 pub const DOCK_EDGE_END_PX: i32 = 48;
 /// Dwell at the Dock edge before revealing.
 pub const DOCK_EDGE_DWELL: Duration = Duration::from_millis(120);
+/// Minimum gap between self-heal re-enumerations of a stale monitor cache.
+const MONITOR_RESYNC: Duration = Duration::from_secs(2);
+
+/// The cursor is always on some monitor: outside every cached bound means the cache is stale (a
+/// topology / DPI change whose `WM_DISPLAYCHANGE` resync was lost), which silently kills corners
+/// and the edge reveal on the new area.
+fn cache_stale(pt: (i32, i32), monitors: &[MonitorBounds], last: Option<Instant>, now: Instant) -> bool {
+    !monitors.iter().any(|r| pt.0 >= r.left && pt.0 < r.right && pt.1 >= r.top && pt.1 < r.bottom)
+        && last.is_none_or(|t| now.saturating_duration_since(t) >= MONITOR_RESYNC)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CornerId {
@@ -190,9 +200,14 @@ pub struct HotCornerTracker {
     fired_for_visit: bool,
     timer_armed: bool,
     monitors: Vec<MonitorBounds>,
+    routes: Vec<([CornerAction; 4], bool)>,
+    dock_monitor: Option<usize>,
     /// Dock edge dwell start and whether this visit already revealed the Dock.
     dock_edge_since: Option<Instant>,
+    dock_edge_anchor: Option<(i32, i32)>,
     dock_edge_fired: bool,
+    resynced_at: Option<Instant>,
+    editing: bool,
 }
 
 impl HotCornerTracker {
@@ -206,54 +221,44 @@ impl HotCornerTracker {
         self.fired_for_visit = false;
     }
 
-    /// Arm/stop the coalescable poll timer and cache monitor bounds.
-    pub fn sync_runtime(
-        &mut self,
-        bar_hwnd: HWND,
-        timer_id: usize,
-        cfg: &HotCornersConfig,
-        monitors: &[MonitorBounds],
-        fullscreen_block: bool,
-    ) {
-        self.sync_inner(bar_hwnd, timer_id, cfg, cfg.enabled, monitors, fullscreen_block);
-    }
-
-    /// `arm`: keep the poll timer running even when hot corners themselves are off (Dock edge).
-    fn sync_inner(
-        &mut self,
-        bar_hwnd: HWND,
-        timer_id: usize,
-        cfg: &HotCornersConfig,
-        arm: bool,
-        monitors: &[MonitorBounds],
-        fullscreen_block: bool,
-    ) {
-        if self.monitors != monitors {
-            self.monitors = monitors.to_vec();
-        }
-        if !arm || fullscreen_block {
-            self.stop_timer(bar_hwnd, timer_id);
+    /// Keep all bounds, including excluded displays. They still define interior seams.
+    fn configure(&mut self, cfg: &HotCornersConfig, dock: &DockConfig, screens: &[crate::appbar::MonitorInfo]) {
+        let bounds: Vec<_> = screens.iter().map(|m| MonitorBounds {
+            left: m.rect.left, top: m.rect.top, right: m.rect.right, bottom: m.rect.bottom,
+        }).collect();
+        let routes: Vec<_> = screens.iter().enumerate().map(|(i, m)| {
+            (m.actions(cfg), crate::dock::placement::reveals_on(dock, screens, i))
+        }).collect();
+        if self.monitors != bounds || self.routes != routes {
             self.reset_visit();
             self.reset_dock_edge();
-            return;
+            self.monitors = bounds;
+            self.routes = routes;
         }
-        if !self.timer_armed && !bar_hwnd.is_invalid() {
-            // SAFETY: owns `bar_hwnd` timer ID and tolerates 16ms power coalescing.
-            unsafe {
-                let _ = SetCoalescableTimer(
-                    Some(bar_hwnd),
-                    timer_id,
-                    POLL_MS,
-                    None,
-                    COALESCABLE_TOLERANCE_MS,
-                );
-            }
-            self.timer_armed = true;
+    }
+
+    pub fn sync_runtime(
+        &mut self, hwnd: HWND, timer: usize, cfg: &HotCornersConfig, dock: &DockConfig,
+        screens: &[crate::appbar::MonitorInfo], paused: bool,
+    ) -> bool {
+        self.configure(cfg, dock, screens);
+        let edge = dock.enabled && dock.auto_hide && self.routes.iter().any(|r| r.1);
+        let corners = cfg.enabled && self.routes.iter().any(|r| r.0 != [CornerAction::None; 4]);
+        if !edge {
+            self.reset_dock_edge();
         }
-        if !cfg.enabled {
-            // Polling only for the Dock edge: no corner visit state.
+        if !corners {
             self.reset_visit();
         }
+        if paused || !(corners || edge) {
+            self.pause(hwnd, timer);
+        } else if !self.timer_armed && !hwnd.is_invalid() {
+            // SAFETY: timer belongs to the controller, including while its bar is hidden.
+            self.timer_armed = unsafe {
+                SetCoalescableTimer(Some(hwnd), timer, POLL_MS, None, COALESCABLE_TOLERANCE_MS) != 0
+            };
+        }
+        paused || !(corners || edge) || self.timer_armed
     }
 
     /// Pure testable state step at cursor `(x, y)` and timestamp `now`.
@@ -273,7 +278,7 @@ impl HotCornerTracker {
             self.reset_visit();
             return None;
         };
-        let action = action_for(cfg, corner);
+        let action = self.routes.get(idx).map_or_else(|| action_for(cfg, corner), |r| r.0[corner as usize]);
         if action == CornerAction::None {
             self.reset_visit();
             return None;
@@ -295,64 +300,53 @@ impl HotCornerTracker {
         None
     }
 
-    /// Sample OS cursor and evaluate dwell trigger against cached monitor bounds.
-    pub fn poll_trigger(
-        &mut self,
-        cfg: &HotCornersConfig,
-        fullscreen_block: bool,
-    ) -> Option<CornerAction> {
-        if !cfg.enabled || fullscreen_block {
+    /// Moving over a corner in the editor must never run the action just assigned.
+    /// Require a fresh visit after closing it with the keyboard while still at the edge.
+    fn suppress_editor_visit(&mut self, editing: bool, at_edge: bool) -> bool {
+        self.editing = editing || (self.editing && at_edge);
+        if self.editing {
             self.reset_visit();
-            return None;
-        }
-        let mut pt = POINT::default();
-        // SAFETY: stateless out-pointer cursor query.
-        if unsafe { GetCursorPos(&mut pt) }.is_err() {
-            return None;
-        }
-        let mons = self.monitors.clone();
-        self.poll_at((pt.x, pt.y), &mons, cfg, fullscreen_block, Instant::now())
-    }
-
-    /// Arms hot-corner / dock-edge polling whenever either hot corners or auto-hide Dock needs it.
-    /// Corner actions still fire only when `cfg.enabled`.
-    pub fn sync_runtime_with_dock(
-        &mut self,
-        bar_hwnd: HWND,
-        timer_id: usize,
-        cfg: &HotCornersConfig,
-        dock: &aether_types::DockConfig,
-        monitors: &[MonitorBounds],
-        fullscreen_block: bool,
-    ) {
-        let arm = cfg.enabled || (dock.enabled && dock.auto_hide);
-        if !(dock.enabled && dock.auto_hide) {
             self.reset_dock_edge();
         }
-        self.sync_inner(bar_hwnd, timer_id, cfg, arm, monitors, fullscreen_block);
+        self.editing
     }
 
-    /// Evaluates cursor dwell along the configured Dock edge for auto-reveal.
-    pub fn poll_dock_edge(
-        &mut self,
-        dock: &aether_types::DockConfig,
-        dock_visible: bool,
-        fullscreen_block: bool,
-    ) -> bool {
-        if !dock.enabled || !dock.auto_hide || dock_visible || fullscreen_block {
-            self.reset_dock_edge();
-            return false;
-        }
+    /// One pointer sample for both gestures. Check foreground occlusion only at a
+    /// potential trigger, including on screens without an AppBar registration.
+    pub fn poll(&mut self, cfg: &HotCornersConfig, dock: &DockConfig) -> (Option<CornerAction>, bool) {
         let mut pt = POINT::default();
-        // SAFETY: stateless out-pointer cursor query.
+        // SAFETY: stateless input queries with a local out pointer.
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
-            return false;
+            self.reset_visit();
+            self.reset_dock_edge();
+            return (None, false);
         }
-        let mons = self.monitors.clone();
-        // SAFETY: stateless key-state query.
+        let now = Instant::now();
+        if cache_stale((pt.x, pt.y), &self.monitors, self.resynced_at, now) {
+            self.resynced_at = Some(now);
+            self.configure(cfg, dock, &crate::appbar::enumerate_info());
+        }
         let dragging = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16 & 0x8000 != 0;
         let band = if dragging { DOCK_EDGE_DRAG_PX } else { DOCK_EDGE_PX };
-        self.poll_dock_edge_band((pt.x, pt.y), &mons, dock, dock_visible, fullscreen_block, band, Instant::now())
+        let mons = std::mem::take(&mut self.monitors);
+        let candidate = detect_corner(pt.x, pt.y, &mons, cfg.edge_margin_px).map(|p| p.0)
+            .or_else(|| detect_dock_edge(pt.x, pt.y, &mons, dock.position, band, DOCK_EDGE_END_PX));
+        if self.suppress_editor_visit(crate::settings_window::editing_corners(), candidate.is_some()) {
+            self.monitors = mons;
+            return (None, false);
+        }
+        let blocked = candidate.is_some_and(|i| {
+            let MonitorBounds { left, top, right, bottom } = mons[i];
+            // SAFETY: read-only foreground query.
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            crate::dock::fullscreen_on(fg, windows::Win32::Foundation::RECT { left, top, right, bottom })
+        });
+        let p = (pt.x, pt.y);
+        let action = self.poll_at(p, &mons, cfg, blocked || dragging, now);
+        let occupied = candidate.is_some() && dock.auto_hide && crate::dock::edge_occupied(p);
+        let reveal = self.poll_dock_edge_band(p, &mons, dock, occupied, blocked, band, now);
+        self.monitors = mons;
+        (action, reveal)
     }
 
     /// Pure Dock-edge dwell step: `true` once per visit after [`DOCK_EDGE_DWELL`].
@@ -385,14 +379,26 @@ impl HotCornerTracker {
             self.reset_dock_edge();
             return false;
         }
-        if detect_dock_edge(pt.0, pt.1, monitors, dock.position, band, DOCK_EDGE_END_PX).is_none() {
+        let Some(idx) = detect_dock_edge(pt.0, pt.1, monitors, dock.position, band, DOCK_EDGE_END_PX)
+            .filter(|&idx| self.routes.get(idx).is_none_or(|r| r.1)) else {
             self.reset_dock_edge();
             return false;
+        };
+        if self.dock_monitor != Some(idx) {
+            self.reset_dock_edge();
+            self.dock_monitor = Some(idx);
         }
         if dock_visible {
             // Already shown: latch the visit so leaving the Dock onto the edge does not re-fire.
             self.dock_edge_fired = true;
             return false;
+        }
+        // A sweep along the screen edge is usually a trip to a corner.
+        // Tolerate hand jitter and let a file drag keep its larger target.
+        let anchor = *self.dock_edge_anchor.get_or_insert(pt);
+        if band == DOCK_EDGE_PX && (anchor.0.abs_diff(pt.0) > 16 || anchor.1.abs_diff(pt.1) > 16) {
+            self.dock_edge_anchor = Some(pt);
+            self.dock_edge_since = Some(now);
         }
         let since = *self.dock_edge_since.get_or_insert(now);
         if self.dock_edge_fired || now.saturating_duration_since(since) < DOCK_EDGE_DWELL {
@@ -403,7 +409,9 @@ impl HotCornerTracker {
     }
 
     fn reset_dock_edge(&mut self) {
+        self.dock_monitor = None;
         self.dock_edge_since = None;
+        self.dock_edge_anchor = None;
         self.dock_edge_fired = false;
     }
 
@@ -428,6 +436,16 @@ impl HotCornerTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_corner_requires_a_new_visit_before_activation() {
+        let mut tracker = HotCornerTracker::new();
+        assert!(tracker.suppress_editor_visit(true, false));
+        assert!(tracker.suppress_editor_visit(true, true));
+        assert!(tracker.suppress_editor_visit(false, true));
+        assert!(!tracker.suppress_editor_visit(false, false));
+        assert!(!tracker.suppress_editor_visit(false, true));
+    }
 
     fn dual_monitors() -> Vec<MonitorBounds> {
         vec![
@@ -482,6 +500,39 @@ mod tests {
     }
 
     #[test]
+    fn routes_bind_actions_and_dwell_to_the_screen_including_negative_coordinates() {
+        use crate::appbar::{Monitor, MonitorInfo};
+        use windows::Win32::Foundation::RECT;
+        let screens = [("left", -1920), ("right", 0)].map(|(id, left)| MonitorInfo {
+            monitor: Monitor { rect: RECT { left, top: -50, right: left + 1920, bottom: 1030 }, ..Default::default() },
+            device_path: Some(id.into()), ..Default::default()
+        });
+        let mut cfg = HotCornersConfig { enabled: true, dwell_ms: 100, ..Default::default() };
+        let actions = [CornerAction::Today, CornerAction::ControlCenter, CornerAction::WindowPicker, CornerAction::Clipboard];
+        cfg.overrides.push(aether_types::DisplayCorners { display: "LEFT".into(), actions });
+        let mut dock = DockConfig { enabled: true, displays: vec!["right".into()], ..Default::default() };
+        let mut tracker = HotCornerTracker::default();
+        tracker.configure(&cfg, &dock, &screens);
+        let m = tracker.monitors.clone();
+        let t = Instant::now();
+        let later = t + Duration::from_millis(150);
+        for (pt, action) in [(-1920, -50), (-1, -50), (-1920, 1029), (-1, 1029)].into_iter().zip(actions) {
+            assert_eq!(tracker.poll_at(pt, &m, &cfg, false, t), None);
+            assert_eq!(tracker.poll_at(pt, &m, &cfg, false, later), Some(action));
+            assert_eq!(tracker.poll_at(pt, &m, &cfg, false, later), None);
+        }
+        assert_eq!(tracker.poll_at((0, -50), &m, &cfg, false, later), None);
+        assert!(!tracker.poll_dock_edge_at((-300, 1029), &m, &dock, false, false, t));
+        assert!(!tracker.poll_dock_edge_at((-300, 1029), &m, &dock, false, false, later));
+        assert!(!tracker.poll_dock_edge_at((300, 1029), &m, &dock, false, false, t));
+        assert!(tracker.poll_dock_edge_at((300, 1029), &m, &dock, false, false, later));
+        dock.displays.clear();
+        tracker.configure(&cfg, &dock, &screens);
+        assert!(!tracker.poll_dock_edge_at((-300, 1029), &m, &dock, false, false, t));
+        assert!(!tracker.poll_dock_edge_at((300, 1029), &m, &dock, false, false, later));
+    }
+
+    #[test]
     fn dock_edge_detection_respects_position_and_corner_ends() {
         let mons = dual_monitors();
         let b = DockPosition::Bottom;
@@ -507,6 +558,11 @@ mod tests {
         let mut t = HotCornerTracker::new();
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
+        let mut sweep = HotCornerTracker::new();
+        for (i, x) in [300, 450, 600, 750].into_iter().enumerate() {
+            assert!(!sweep.poll_dock_edge_at((x, 1079), &mons, &dock, false, false, ms(i as u64 * 70)));
+        }
+        assert!(sweep.poll_dock_edge_at((753, 1079), &mons, &dock, false, false, ms(340)));
         assert!(!t.poll_dock_edge_at((960, 1079), &mons, &dock, false, false, t0));
         assert!(!t.poll_dock_edge_at((960, 1079), &mons, &dock, false, false, ms(100)));
         assert!(t.poll_dock_edge_at((961, 1079), &mons, &dock, false, false, ms(121)));
@@ -535,6 +591,17 @@ mod tests {
         assert!(!t.poll_dock_edge_at((960, 1079), &mons, &locked, false, false, ms(400)));
         let off = DockConfig { enabled: false, ..dock };
         assert!(!t.poll_dock_edge_at((960, 1079), &mons, &off, false, false, ms(800)));
+    }
+
+    #[test]
+    fn stale_monitor_cache_resyncs_at_most_every_two_seconds() {
+        let mons = dual_monitors();
+        let t0 = Instant::now();
+        assert!(!cache_stale((100, 100), &mons, None, t0), "on a known screen");
+        assert!(cache_stale((100, 100), &[], None, t0), "empty cache");
+        assert!(cache_stale((4000, 100), &mons, None, t0), "a newly attached screen");
+        assert!(!cache_stale((4000, 100), &mons, Some(t0), t0 + Duration::from_millis(500)), "rate limited");
+        assert!(cache_stale((4000, 100), &mons, Some(t0), t0 + MONITOR_RESYNC));
     }
 
     #[test]

@@ -138,6 +138,7 @@ impl Key {
         out
     }
 
+    #[cfg(test)]
     pub(crate) fn set_string(&self, name: &str, value: &str) -> Result<(), String> {
         let wide: Vec<u8> = value.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
         self.set_raw(name, REG_SZ, &wide)

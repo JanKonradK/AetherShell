@@ -19,11 +19,11 @@ pub use controls::{
     format_value, value_at_x, Button, ButtonStyle, ControlTile, ControlTileLayout, Segmented, Slider, SliderLayout,
     Toggle, ToggleLayout,
 };
-pub use data::{clamp_scroll, max_scroll, ScrollArea, Sparkline};
+pub use data::{clamp_scroll, max_scroll, ScrollArea};
 pub use icon_picker::{is_valid_custom_glyph, IconPicker, IconPreset, FLUENT_ICONS};
 pub use input::{scroll_to_caret, TextInputOutput, TextInputWidget};
 pub use surface::{draw_luminous_aura, Badge, Card, SectionHeader, Tone, CARD_RADIUS_DIP};
-pub use virtualized::{Breadcrumb, CrumbPart, VirtualGrid, VirtualList, BREADCRUMB_CHEVRON, BREADCRUMB_OVERFLOW};
+pub use virtualized::VirtualList;
 
 use aether_types::{DesignTokens, ThemePalette};
 

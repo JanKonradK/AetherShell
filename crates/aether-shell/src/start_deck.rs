@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use aether_launcher::indexer::is_setup_noise;
+use aether_launcher::GameCommand;
 use aether_types::{
     AiUsageSnapshot, AppRef, Config, DesignTokens, HubTab, LauncherAction, LauncherCategory, LauncherItem,
-    ScheduleSnapshot,
     ThemePalette,
 };
 use aether_ui::scene::{inner_radius, BitmapData};
@@ -38,8 +38,6 @@ const STRIP_Y: f32 = 86.0;
 const TILE_H: f32 = 88.0;
 const SUGGESTED_Y: f32 = 184.0;
 const ROW_H: f32 = 38.0;
-/// An event this close counts as imminent.
-const SOON_SECS: i64 = 3600;
 
 /// One thing the idle launcher offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,18 +152,8 @@ pub struct Glance {
     pub tab: HubTab,
 }
 
-/// Current event, else an event within the hour, else an exhausted AI fleet, else nothing.
-pub fn glance(schedule: &ScheduleSnapshot, ai: &AiUsageSnapshot, now: i64) -> Option<Glance> {
-    let event = |text: String| Some(Glance { text, alert: false, tab: HubTab::Schedule });
-    if let Some(ev) = &schedule.current_event {
-        return event(format!("{} · now", ev.title));
-    }
-    if let Some(ev) = &schedule.next_event {
-        let left = ev.start_epoch - now;
-        if (0..=SOON_SECS).contains(&left) && !ev.all_day {
-            return event(format!("{} · in {} min", ev.title, (left + 59) / 60));
-        }
-    }
+/// An exhausted AI fleet, else nothing.
+pub fn glance(ai: &AiUsageSnapshot) -> Option<Glance> {
     let (ready, total, lefts) = crate::bar_ui::ai_ready_counts(ai);
     let any_err = ai.accounts.iter().any(|a| a.error.is_some());
     let any_live = lefts.iter().any(Option::is_some);
@@ -200,17 +188,16 @@ pub fn resolve_pin(raw: &str, cfg: &Config) -> (String, LauncherAction) {
                 path: cfg.favorite_folders.first().map_or_else(|| r"C:\".into(), |f| f.path.clone()),
             },
         ),
-        "aether:obs" | "obs64.exe" => ("OBS Studio", A::ObsLaunch(None)),
         "localsend_app.exe" => ("LocalSend", A::LaunchLocalSend),
         "aether:ai" => ("AI Usage", A::OpenHub(HubTab::AiUsage)),
-        "aether:schedule" => ("Schedule", A::OpenHub(HubTab::Schedule)),
+        "aether:schedule" => ("Today", A::OpenHub(HubTab::Schedule)),
         "aether:audio" => ("Audio Mixer", A::OpenHub(HubTab::Audio)),
         "aether:network" => ("Network", A::OpenHub(HubTab::Network)),
         "aether:captures" => ("Captures", A::OpenHub(HubTab::Captures)),
         "aether:notes" | "aether:focus" => ("Focus", A::OpenHub(HubTab::Productivity)),
         "aether:metrics" => ("Metrics", A::OpenHub(HubTab::Metrics)),
-        "aether:gaming" => ("Gaming", A::OpenHub(HubTab::Gaming)),
-        "aether:obs_hub" => ("OBS hub", A::OpenHub(HubTab::Obs)),
+        // `aether:obs_hub`: pins saved before v6.2 (the OBS hub folded into Gaming).
+        "aether:gaming" | "aether:obs_hub" => ("Gaming", A::OpenHub(HubTab::Gaming)),
         "aether:files_hub" => ("Files hub", A::OpenHub(HubTab::Files)),
         _ if lower.starts_with("http://") || lower.starts_with("https://") => {
             return (url_title(target), A::OpenUrl(target.to_string()));
@@ -269,7 +256,6 @@ pub fn pin_key(action: &LauncherAction) -> Option<String> {
         A::OpenHub(HubTab::Productivity) => "aether:focus",
         A::OpenHub(HubTab::Metrics) => "aether:metrics",
         A::OpenHub(HubTab::Gaming) => "aether:gaming",
-        A::OpenHub(HubTab::Obs) => "aether:obs_hub",
         A::OpenHub(HubTab::Files) => "aether:files_hub",
         _ => return None,
     };
@@ -390,9 +376,8 @@ pub fn icon_path(action: &LauncherAction) -> Option<&str> {
         | LauncherAction::OpenPath(path)
         | LauncherAction::RevealPath(path)
         | LauncherAction::OpenFileManager { path, .. }
-        | LauncherAction::LaunchGame(path)
-        | LauncherAction::CopyMediaFile(path)
-        | LauncherAction::ConvertMedia { path, .. } => path,
+        | LauncherAction::LaunchGame(path) => path,
+        LauncherAction::RunCommand(cmd) => aether_launcher::GameCommand::parse(cmd)?.2,
         _ => return None,
     };
     (looks_like_path(path) || is_apps_folder(path)).then_some(path)
@@ -404,29 +389,32 @@ pub fn action_glyph(action: &LauncherAction) -> &'static str {
     match action {
         A::LaunchApp { .. } | A::LaunchAppAdmin { .. } => "\u{ECAA}",
         A::CopyText(_) => "\u{E8C8}",
-        A::RunCommand(_) => "\u{E945}",
+        A::RunCommand(cmd) => match aether_launcher::GameCommand::parse(cmd).map(|(c, ..)| c) {
+            Some(GameCommand::Launcher) => "\u{E8A7}",
+            Some(GameCommand::Direct) => "\u{E768}",
+            Some(GameCommand::AlwaysLauncher | GameCommand::AlwaysDirect) => "\u{E718}",
+            None => "\u{E945}",
+        },
         A::KillProcess(_) => "\u{E711}",
         A::OpenHub(tab) => hub_glyph(*tab),
-        A::ReloadConfig | A::RefreshAiUsage | A::RefreshCalendars => "\u{E72C}",
+        A::ReloadConfig | A::RefreshAiUsage => "\u{E72C}",
         A::OpenConfig => "\u{E943}",
         A::RunDebloat | A::VpnToggle(_) => "\u{EA18}",
         A::OpenPath(_) | A::RevealPath(_) => "\u{E8A5}",
         A::OpenTerminal { .. } => "\u{E756}",
         A::OpenFileManager { .. } => "\u{E8B7}",
         A::StartEverything | A::LensCapture => "\u{E721}",
-        A::ObsToggleReplay | A::ObsSaveReplay | A::ObsToggleRecord | A::ObsToggleOverlay | A::ObsLaunch(_) => "\u{E714}",
         A::LaunchLocalSend => "\u{E72D}",
         A::SwitchAudioOutput(_) => "\u{E767}",
         A::OpenUrl(_) => "\u{E774}",
         A::LensColorPick => "\u{E790}",
         A::ToggleWinKey => "\u{E8A9}",
-        A::OpenSettings | A::ManageWidgets | A::OpenSystemSetting(_) => "\u{E713}",
+        A::OpenSettings | A::DisplaySettings | A::ManageWidgets | A::OpenSystemSetting(_) => "\u{E713}",
         A::LaunchGame(_) => "\u{E7FC}",
         A::AdjustMouseScroll(_) | A::AdjustMouseSpeed(_) | A::ToggleEnhancePointerPrecision => "\u{E962}",
         A::ToggleWindowsTheme => "\u{E708}",
         A::SetDisplayRefresh { .. } => "\u{E7F4}",
         A::ToggleDock => "\u{E737}",
-        A::ConvertMedia { .. } | A::CopyMediaFile(_) => "\u{EB9F}",
         A::FocusWindow(_) => "\u{E8A7}",
     }
 }
@@ -437,7 +425,6 @@ fn hub_glyph(tab: HubTab) -> &'static str {
         HubTab::AiUsage => "\u{E99A}",
         HubTab::Audio => "\u{E767}",
         HubTab::Gaming => "\u{E7FC}",
-        HubTab::Obs => "\u{E714}",
         HubTab::Schedule => "\u{E787}",
         HubTab::Network => "\u{E968}",
         HubTab::Files => "\u{E8B7}",
@@ -560,12 +547,11 @@ fn draw_row<A>(c: &mut Canvas<A>, v: &StartDeckView<'_>, r: Rect, entry: &IdleEn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_types::{AiAccountUsage, AiProviderKind, CalendarEvent, ThemeName};
+    use aether_types::{AiAccountUsage, AiProviderKind, ThemeName};
 
     const WIDTH: f32 = 720.0;
     /// Body between the search hairline and the footer.
     const BODY: Rect = Rect::new(0.0, 57.0, WIDTH, 347.0);
-    const NOW: i64 = 1_796_000_000;
 
     fn app(title: &str, path: &str) -> LauncherItem {
         LauncherItem {
@@ -769,7 +755,6 @@ mod tests {
         for (key, tab) in [
             ("aether:metrics", HubTab::Metrics),
             ("aether:gaming", HubTab::Gaming),
-            ("aether:obs_hub", HubTab::Obs),
             ("aether:files_hub", HubTab::Files),
         ] {
             assert_eq!(resolve_pin(key, &cfg).1, LauncherAction::OpenHub(tab), "{key}");
@@ -778,21 +763,12 @@ mod tests {
         for tab in HubTab::ALL {
             assert!(pin_key(&LauncherAction::OpenHub(*tab)).is_some(), "{tab:?} cannot be pinned");
         }
-        assert_eq!(resolve_pin("aether:obs", &cfg).1, LauncherAction::ObsLaunch(None));
+        assert_eq!(resolve_pin("aether:obs_hub", &cfg).1, LauncherAction::OpenHub(HubTab::Gaming));
     }
 
     #[test]
-    fn glance_is_only_events_or_an_exhausted_fleet() {
-        let event = |start: i64| CalendarEvent { title: "Review".into(), start_epoch: start, ..Default::default() };
-        let idle_ai = AiUsageSnapshot::default();
-        assert_eq!(glance(&ScheduleSnapshot::default(), &idle_ai, NOW), None);
-
-        let soon = ScheduleSnapshot { next_event: Some(event(NOW + 600)), ..Default::default() };
-        assert_eq!(glance(&soon, &idle_ai, NOW).unwrap().text, "Review · in 10 min");
-        let far = ScheduleSnapshot { next_event: Some(event(NOW + SOON_SECS + 1)), ..Default::default() };
-        assert_eq!(glance(&far, &idle_ai, NOW), None);
-        let now = ScheduleSnapshot { current_event: Some(event(NOW - 60)), ..soon };
-        assert_eq!(glance(&now, &idle_ai, NOW).unwrap().tab, HubTab::Schedule);
+    fn glance_is_only_an_exhausted_fleet() {
+        assert_eq!(glance(&AiUsageSnapshot::default()), None);
 
         let account = |error: Option<&str>| AiAccountUsage {
             id: String::new(),
@@ -806,14 +782,14 @@ mod tests {
             error: error.map(str::to_string),
         };
         let fleet = |error| AiUsageSnapshot { accounts: vec![account(error)], ..Default::default() };
-        let g = glance(&far, &fleet(Some("limit")), NOW).unwrap();
+        let g = glance(&fleet(Some("limit"))).unwrap();
         assert!(g.alert && g.tab == HubTab::AiUsage);
         assert_eq!(g.text, "AI · check failed");
         let mut spent = account(None);
         spent.windows = vec![aether_types::AiWindowLimit { used_percent: 100.0, ..Default::default() }];
-        let g = glance(&far, &AiUsageSnapshot { accounts: vec![spent], ..Default::default() }, NOW).unwrap();
+        let g = glance(&AiUsageSnapshot { accounts: vec![spent], ..Default::default() }).unwrap();
         assert_eq!(g.text, "AI · 0% left");
-        assert_eq!(glance(&far, &fleet(None), NOW), None);
+        assert_eq!(glance(&fleet(None)), None);
     }
 
     #[test]

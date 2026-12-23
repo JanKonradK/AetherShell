@@ -167,6 +167,17 @@ pub fn is_packaged_host(exe: &str) -> bool {
     l.contains(r"\windowsapps\") || basename_lower(&l) == "applicationframehost.exe"
 }
 
+/// A window whose AUMID names an installed package: UWP, desktop bridge and Edge web apps.
+pub fn is_packaged(item: &DockAppItem) -> bool {
+    is_packaged_host(&item.exe_path)
+        || basename_lower(&item.exe_path) == "msedge.exe" && item.aumid.as_deref().is_some_and(|a| a.contains('!'))
+}
+
+/// Programs that run other people's apps: their own icon says nothing, the window's does.
+fn is_shared_host(exe: &str) -> bool {
+    matches!(basename_lower(exe).as_str(), "electron.exe" | "python.exe" | "pythonw.exe" | "java.exe" | "javaw.exe")
+}
+
 /// `"C:\x\app.exe",0` → `C:\x\app.exe`.
 pub fn clean_icon_location(s: &str) -> String {
     let s = s.trim();
@@ -341,8 +352,13 @@ pub fn resolve_pinned(spec: &str, env: &dyn ResolveEnv) -> Resolved {
 pub fn resolve_running(item: &DockAppItem, env: &dyn ResolveEnv) -> Resolved {
     let exe = item.exe_path.trim();
     let aumid = item.aumid.as_deref().map(str::trim).filter(|a| !a.is_empty());
-    let (target, known) = if let Some(a) = aumid.filter(|_| is_packaged_host(exe)) {
+    let named = || Some(item.display_name.trim().to_string()).filter(|n| !n.is_empty());
+    let (target, known) = if !item.icon_path.is_empty() {
+        (Some(IconTarget::ShellPath(item.icon_path.clone())), named())
+    } else if let Some(a) = aumid.filter(|_| is_packaged(item)) {
         (Some(IconTarget::AppsFolder(a.to_string())), None)
+    } else if is_shared_host(exe) && item.hwnd != 0 {
+        (Some(IconTarget::Hwnd(item.hwnd)), None)
     } else if is_absolute(exe) && env.exists(exe) && !is_windowsapps_alias(exe) {
         (Some(IconTarget::ShellPath(exe.to_string())), None)
     } else if !exe.is_empty() {
@@ -657,7 +673,11 @@ pub fn app_icon_job(identity: String, spec: Option<String>, first: Option<DockAp
             (t, _) => t.clone(),
         };
         names().lock().insert(identity.clone(), resolved.display_name.clone());
-        let icon = extract_target(&target, px)?;
+        let icon = extract_target(&target, px).or_else(|| {
+            // A hosted window without an icon of its own.
+            let exe = first.as_ref().filter(|_| matches!(target, IconTarget::Hwnd(_)))?.exe_path.clone();
+            extract_target(&IconTarget::ShellPath(exe), px)
+        })?;
         lumas().lock().insert(identity, alpha_weighted_luma(&icon.2));
         Some(icon)
     }))

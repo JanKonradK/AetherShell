@@ -85,7 +85,8 @@ const VK_MEDIA_PLAY_PAUSE_CODE: u16 = 0xB3;
 
 /// Full Shell Win chords (only with `shell_chords`): `(vk, shift held, chord)`. Ctrl/Alt chords
 /// always pass. Never contains `VK_TAB` or `VK_F24` (test-enforced).
-pub const CHORDS: [(u16, bool, ShellChord); 15] = [
+pub const CHORDS: [(u16, bool, ShellChord); 16] = [
+    (b'T' as u16, false, ShellChord::DockFocus),
     (b'A' as u16, false, ShellChord::ControlCenter),
     (b'N' as u16, false, ShellChord::Today),
     (b'V' as u16, false, ShellChord::Clipboard),
@@ -106,8 +107,11 @@ pub const CHORDS: [(u16, bool, ShellChord); 15] = [
 /// `Win+9` is the ninth dock item (kept out of the array above only for line length).
 const CHORD_DOCK9: (u16, bool, ShellChord) = (b'9' as u16, false, ShellChord::DockItem9);
 
-/// Win chords swallowed without an action in Full Shell (taskbar focus chords with no taskbar).
-pub const WIN_SWALLOW: [u16; 2] = [b'T' as u16, b'B' as u16];
+/// Win chords swallowed without an action in Full Shell (the tray focus chord with no taskbar).
+pub const WIN_SWALLOW: [u16; 1] = [b'B' as u16];
+
+/// Win held on its own this long shows the Dock's 1..9 (with `shell_chords`).
+pub const HINT_MS: u32 = 450;
 
 /// Volume and media keys routed with `replace_osd`.
 pub const OSD_KEYS: [(u16, ShellChord); 6] = [
@@ -213,8 +217,6 @@ pub struct RouterOpts {
     pub replace_osd: bool,
     /// With `replace_osd`: media keys still reach Windows (SMTC).
     pub pass_media_keys: bool,
-    /// v6.0: Win+E opens Aether Files (`apps.files_win_e`).
-    pub files_e: bool,
     /// v6.0: Win+I opens Settings ▸ System (`apps.settings_win_i`).
     pub settings_i: bool,
     /// v6.0: Win+Alt tiling chords (`wm.tiling_chords`).
@@ -228,7 +230,6 @@ impl RouterOpts {
         shell_chords: false,
         replace_osd: false,
         pass_media_keys: false,
-        files_e: false,
         settings_i: false,
         tiling: false,
     };
@@ -244,7 +245,6 @@ impl RouterOpts {
             shell_chords: cfg.desktop.shell_chords,
             replace_osd: cfg.desktop.replace_osd,
             pass_media_keys: cfg.desktop.pass_media_keys,
-            files_e: cfg.apps.files_win_e,
             settings_i: cfg.apps.settings_win_i,
             tiling: cfg.wm.tiling_chords,
         }
@@ -257,7 +257,7 @@ impl RouterOpts {
 
     /// Routes Win chords (needs the Start-menu mask hotkey and the self-heal watch).
     pub const fn uses_win(self) -> bool {
-        self.win_key || self.win_s || self.shell_chords || self.files_e || self.settings_i || self.tiling
+        self.win_key || self.win_s || self.shell_chords || self.settings_i || self.tiling
     }
 
     const fn pack(self) -> u8 {
@@ -266,9 +266,8 @@ impl RouterOpts {
             | (self.shell_chords as u8) << 2
             | (self.replace_osd as u8) << 3
             | (self.pass_media_keys as u8) << 4
-            | (self.files_e as u8) << 5
-            | (self.settings_i as u8) << 6
-            | (self.tiling as u8) << 7
+            | (self.settings_i as u8) << 5
+            | (self.tiling as u8) << 6
     }
 
     const fn unpack(b: u8) -> Self {
@@ -278,9 +277,8 @@ impl RouterOpts {
             shell_chords: b & 4 != 0,
             replace_osd: b & 8 != 0,
             pass_media_keys: b & 16 != 0,
-            files_e: b & 32 != 0,
-            settings_i: b & 64 != 0,
-            tiling: b & 128 != 0,
+            settings_i: b & 32 != 0,
+            tiling: b & 64 != 0,
         }
     }
 }
@@ -405,9 +403,6 @@ impl ChordRouter {
             if o.win_s && vk == b'S' as u16 && !shift {
                 return self.win_fire(vk, ShellChord::Spotlight);
             }
-            if o.files_e && vk == b'E' as u16 && !shift {
-                return self.win_fire(vk, ShellChord::Files);
-            }
             if o.settings_i && vk == b'I' as u16 && !shift {
                 return self.win_fire(vk, ShellChord::Settings);
             }
@@ -524,6 +519,18 @@ impl ChordRouter {
         self.win_vk as u16
     }
 
+    /// Whether the Dock's 1..9 hints change with `ev`, already routed: `Some(true)` once Win has been
+    /// held alone for [`HINT_MS`], `Some(false)` when that hold ends or becomes a chord. Win's own
+    /// key repeat brings the events, so nothing polls while Win is down.
+    pub fn hint_change(&self, ev: &KeyEv, shown: bool) -> Option<bool> {
+        let alone = self.win_vk != 0 && !self.chorded;
+        if shown {
+            return (!alone).then_some(false);
+        }
+        let long = is_win(ev.vk) && ev.down && ev.time_ms.wrapping_sub(self.down_ms) >= HINT_MS;
+        (alone && long && !ev.mods.keys() && !ev.mods.mouse).then_some(true)
+    }
+
     /// `(hold word, swallow bitset)`, stored lock-free by the hook.
     pub const fn to_bits(&self) -> (u64, [u64; 4]) {
         let hold = (self.win_vk as u64)
@@ -556,6 +563,8 @@ static OPTS: AtomicU8 = AtomicU8::new(0);
 static HOLD: AtomicU64 = AtomicU64::new(0);
 static SWALLOWED: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static ACTIVE_MASK_VK: AtomicU16 = AtomicU16::new(0);
+/// The Dock's 1..9 hints were asked for during this Win hold.
+static HINTS: AtomicBool = AtomicBool::new(false);
 /// The low-level hook is really installed (not just wanted by the config).
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Reconfigurations the hook thread has finished; `set_opts` waits for it to move.
@@ -738,19 +747,45 @@ impl WinKeyGuard {
         Self::start_with(bar_hwnd, notify_msg, opts)
     }
 
-    /// Starts the hook thread routing `opts` (already gated by game focus).
+    /// Starts the hook guard (spawns the `aether-winkey` thread lazily only when `opts.any()`).
     pub fn start_with(bar_hwnd: HWND, notify_msg: u32, opts: RouterOpts) -> Self {
         BAR_HWND.store(bar_hwnd.0 as isize, Ordering::Release);
         NOTIFY_MSG.store(notify_msg, Ordering::Release);
         OPTS.store(opts.pack(), Ordering::Release);
+        let mut g = Self { tid: 0, opts, thread: None };
+        if opts.any() {
+            g.spawn_thread();
+        }
+        g
+    }
+
+    fn spawn_thread(&mut self) {
+        if self.tid != 0 {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("aether-winkey".into())
             .stack_size(256 * 1024)
             .spawn(move || hook_thread(tx))
             .ok();
-        let tid = rx.recv().unwrap_or(0);
-        Self { tid, opts, thread }
+        self.tid = rx.recv().unwrap_or(0);
+        self.thread = thread;
+    }
+
+    fn stop_thread(&mut self) {
+        if self.tid != 0 {
+            for _ in 0..10 {
+                if unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.tid = 0;
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
     }
 
     /// v5.0 entry point (`app::sync_win_key`): the two Win switches as given, the Full Shell
@@ -760,11 +795,15 @@ impl WinKeyGuard {
         self.set_opts(RouterOpts { win_key: replace_win_key, win_s: replace_win_s, ..extras });
     }
 
-    /// Applies `opts`; a wanted hook that is missing gets another try even when nothing changed.
+    /// Applies `opts`; spawns/tears down the hook thread on demand so 0 threads exist when OFF.
     pub fn set_opts(&mut self, opts: RouterOpts) {
         if self.opts == opts {
-            if opts.any() && !hook_installed() {
-                self.reconfigure(RECONF_FORCE);
+            if opts.any() && (self.tid == 0 || !hook_installed()) {
+                if self.tid == 0 {
+                    self.spawn_thread();
+                } else {
+                    self.reconfigure(RECONF_FORCE);
+                }
             }
             return;
         }
@@ -773,7 +812,15 @@ impl WinKeyGuard {
         if !opts.uses_win() {
             reset_router();
         }
-        self.reconfigure(0);
+        if opts.any() {
+            if self.tid == 0 {
+                self.spawn_thread();
+            } else {
+                self.reconfigure(0);
+            }
+        } else {
+            self.stop_thread();
+        }
     }
 
     /// Asks the hook thread to resync and waits briefly for it, so the status read right after
@@ -1072,6 +1119,12 @@ extern "system" fn ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
     let step = router.step(ev, opts);
     store_router(&router);
+    if opts.shell_chords {
+        if let Some(on) = router.hint_change(&ev, HINTS.load(Ordering::Relaxed)) {
+            HINTS.store(on, Ordering::Relaxed);
+            post_to_bar(crate::msg::WM_APP_DOCK_HINTS, usize::from(on));
+        }
+    }
 
     match step.inject {
         Inject::None => {}
@@ -1091,15 +1144,19 @@ extern "system" fn ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// App Menu and Spotlight keep the v5.0 `WM_APP_WIN_START` path the bar already handles; every
 /// other chord goes out as `WM_APP_CHORD` with `chord.to_wparam()`.
 fn post_chord(chord: ShellChord) {
-    let hwnd = BAR_HWND.load(Ordering::Acquire);
-    if hwnd == 0 {
-        return;
-    }
     let (msg, wp) = match chord {
         ShellChord::AppMenu => (NOTIFY_MSG.load(Ordering::Relaxed), NOTIFY_START_DECK),
         ShellChord::Spotlight => (NOTIFY_MSG.load(Ordering::Relaxed), NOTIFY_LAUNCHER_SEARCH),
         other => (crate::msg::WM_APP_CHORD, other.to_wparam()),
     };
+    post_to_bar(msg, wp);
+}
+
+fn post_to_bar(msg: u32, wp: usize) {
+    let hwnd = BAR_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
     // SAFETY: asynchronous post to our own bar window; no allocation, no COM.
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd as *mut _)), msg, WPARAM(wp), LPARAM(0));
@@ -1174,7 +1231,7 @@ mod tests {
 
     /// Every one of the 256 option combinations.
     fn all_opts() -> impl Iterator<Item = RouterOpts> {
-        (0u8..=255).map(RouterOpts::unpack)
+        (0u8..128).map(RouterOpts::unpack)
     }
 
     const FULL: RouterOpts =
@@ -1275,6 +1332,7 @@ mod tests {
             (b'D' as u16, Mods::NONE, ShellChord::ShowDesktop),
             (b'W' as u16, Mods::NONE, ShellChord::WindowPicker),
             (b'X' as u16, Mods::NONE, ShellChord::PowerUserMenu),
+            (b'T' as u16, Mods::NONE, ShellChord::DockFocus),
             (VK_F23_CODE, Mods::SHIFT, ShellChord::Spotlight),
         ];
         let docks = (0u8..9).map(|i| (u16::from(b'1' + i), Mods::NONE, ShellChord::dock_item(i).unwrap()));
@@ -1300,13 +1358,40 @@ mod tests {
     }
 
     #[test]
-    fn win_t_and_win_b_are_swallowed_only_in_full_shell() {
+    fn win_b_is_swallowed_only_in_full_shell() {
         for vk in WIN_SWALLOW {
             let [_, k, ku, wu] = chord(FULL, vk, Mods::NONE);
             assert_eq!(k, Step { route: Route::Swallow, inject: Inject::Mask });
             assert_eq!((ku.route, wu.route), (Route::Swallow, Route::Pass));
             assert!(chord(opts(true, true, false, true, false), vk, Mods::NONE).iter().all(|s| s.route == Route::Pass));
         }
+    }
+
+    #[test]
+    fn holding_win_alone_shows_the_dock_numbers_until_it_ends() {
+        let mut r = ChordRouter::default();
+        let mut shown = false;
+        let mut feed = |r: &mut ChordRouter, ev: KeyEv| {
+            let step = r.step(ev, FULL);
+            let change = r.hint_change(&ev, shown);
+            shown = change.unwrap_or(shown);
+            (change, step.route)
+        };
+        assert_eq!(feed(&mut r, d(LWIN, 1000)).0, None);
+        assert_eq!(feed(&mut r, d(LWIN, 1000 + HINT_MS - 1)).0, None);
+        assert_eq!(feed(&mut r, d(LWIN, 1000 + HINT_MS)).0, Some(true));
+        assert_eq!(feed(&mut r, d(LWIN, 1600)).0, None, "asked once per hold");
+        // The number still fires, and the hints go with it.
+        assert_eq!(feed(&mut r, d(b'2' as u16, 1700)), (Some(false), Route::Fire(ShellChord::DockItem2)));
+        feed(&mut r, u(b'2' as u16, 1750));
+        assert_eq!(feed(&mut r, d(LWIN, 2400)).0, None, "a chord never brings them back");
+        feed(&mut r, u(LWIN, 2500));
+        // A tap and a hold with another modifier stay quiet; letting go drops the hints.
+        assert_eq!((feed(&mut r, d(LWIN, 3000)).0, feed(&mut r, u(LWIN, 3100)).0), (None, None));
+        feed(&mut r, d(LWIN, 4000));
+        assert_eq!(feed(&mut r, KeyEv::down(LWIN, Mods::ALT, 4600)).0, None);
+        assert_eq!(feed(&mut r, d(LWIN, 4650)).0, Some(true));
+        assert_eq!(feed(&mut r, u(LWIN, 4700)).0, Some(false));
     }
 
     #[test]
@@ -1361,11 +1446,9 @@ mod tests {
     }
 
     #[test]
-    fn win_e_win_i_and_win_alt_tiling_route_only_with_their_switch() {
-        let files = RouterOpts { files_e: true, ..RouterOpts::OFF };
+    fn win_i_and_win_alt_tiling_route_only_with_their_switch() {
         let settings = RouterOpts { settings_i: true, ..RouterOpts::OFF };
         let tiling = RouterOpts { tiling: true, ..RouterOpts::OFF };
-        assert_eq!(chord(files, b'E' as u16, Mods::NONE)[1].route, Route::Fire(ShellChord::Files));
         assert_eq!(chord(settings, b'I' as u16, Mods::NONE)[1].route, Route::Fire(ShellChord::Settings));
         for (vk, want) in WIN_ALT_CHORDS {
             let [_, k, ku, wu] = chord(tiling, vk, Mods::ALT);
@@ -1380,20 +1463,16 @@ mod tests {
         for vk in [b'G' as u16, b'R' as u16, b'A' as u16] {
             assert!(chord(tiling, vk, Mods::ALT).iter().all(|s| s.route == Route::Pass));
         }
-        // v6.0-M2: `apps.files_win_e` routes Win+E; the default leaves it to Windows.
+        // Win+E always stays Windows'.
         let mut cfg = Config::default();
         let o = RouterOpts::from_config(&cfg, false);
-        assert!(!o.files_e && !o.uses_win());
+        assert!(!o.uses_win());
         assert!(chord(o, b'E' as u16, Mods::NONE).iter().all(|s| s.route == Route::Pass), "Win+E stays Windows' by default");
         cfg.apps.settings_win_i = true;
         cfg.wm.tiling_chords = true;
         let o = RouterOpts::from_config(&cfg, false);
-        assert!(!o.files_e && o.settings_i && o.tiling && o.uses_win());
-        assert!(chord(o, b'E' as u16, Mods::NONE).iter().all(|s| s.route == Route::Pass), "files_win_e = false passes Win+E");
-        cfg.apps.files_win_e = true;
-        let o = RouterOpts::from_config(&cfg, false);
-        assert!(o.files_e && o.settings_i && o.tiling && o.uses_win());
-        assert_eq!(chord(o, b'E' as u16, Mods::NONE)[1].route, Route::Fire(ShellChord::Files));
+        assert!(o.settings_i && o.tiling && o.uses_win());
+        assert!(chord(o, b'E' as u16, Mods::NONE).iter().all(|s| s.route == Route::Pass), "Win+E passes");
         assert_eq!(RouterOpts::from_config(&cfg, true), RouterOpts::OFF);
     }
 
@@ -1433,8 +1512,7 @@ mod tests {
         ];
         for o in all_opts() {
             for (vk, mods) in system {
-                let own = (o.settings_i && vk == b'I' as u16 && mods == Mods::NONE)
-                    || (o.files_e && vk == b'E' as u16 && mods == Mods::NONE);
+                let own = o.settings_i && vk == b'I' as u16 && mods == Mods::NONE;
                 if own {
                     continue;
                 }
@@ -1580,7 +1658,7 @@ mod tests {
         }
         cfg.desktop.pass_media_keys = true;
         assert!(!hook_wanted(&cfg, false), "pass_media_keys alone routes nothing");
-        assert_eq!(all_opts().count(), 256);
+        assert_eq!(all_opts().count(), 128);
         for o in all_opts() {
             assert_eq!(RouterOpts::unpack(o.pack()), o);
         }

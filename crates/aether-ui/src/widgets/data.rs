@@ -1,77 +1,10 @@
-//! Sparkline charts and scrollable viewports.
+//! Scrollable viewports.
 
 use aether_types::DesignTokens;
 
-use crate::scene::{mix, Canvas, Rect};
+use crate::scene::{Canvas, Rect};
 
 use super::{alpha, interact, scaled, with_clip, Hit};
-
-/// Compact history chart with grid lines and a gradient-faded area.
-#[derive(Debug, Clone, Copy)]
-pub struct Sparkline<'a> {
-    pub values: &'a [f32],
-    /// Fixed `(min, max)` scale; `None` fits the data.
-    pub range: Option<(f32, f32)>,
-    /// Interior horizontal grid lines.
-    pub grid_lines: u32,
-    /// Line color; `None` uses the theme accent.
-    pub color: Option<u32>,
-}
-
-impl<'a> Sparkline<'a> {
-    pub fn new(values: &'a [f32]) -> Self {
-        Self {
-            values,
-            range: None,
-            grid_lines: 3,
-            color: None,
-        }
-    }
-
-    /// Polyline points inside `rect`, oldest left. Non-finite samples are skipped.
-    pub fn points(&self, rect: Rect) -> Vec<(f32, f32)> {
-        let finite = || self.values.iter().copied().filter(|v| v.is_finite());
-        if rect.w <= 0.0 || rect.h <= 0.0 || finite().next().is_none() {
-            return Vec::new();
-        }
-        let (lo, hi) = match self.range {
-            Some((a, b)) if a.is_finite() && b.is_finite() => (a.min(b), a.max(b)),
-            _ => finite().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v))),
-        };
-        let y = |v: f32| {
-            let t = if hi > lo { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.5 };
-            rect.bottom() - t * rect.h
-        };
-        let dx = rect.w / (self.values.len().max(2) - 1) as f32;
-        let mut pts: Vec<_> = self
-            .values
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .map(|(i, v)| (rect.x + i as f32 * dx, y(*v)))
-            .collect();
-        if let [only] = pts[..] {
-            pts = vec![(rect.x, only.1), (rect.right(), only.1)];
-        }
-        pts
-    }
-
-    pub fn draw<A>(&self, c: &mut Canvas<A>, rect: Rect) {
-        let color = self.color.unwrap_or(c.pal.accent);
-        let points = self.points(rect.inset(0.0, 2.0));
-        with_clip(c, rect, |c| {
-            c.grad(rect, 0.0, alpha(color, 0x10), alpha(color, 0), true);
-            let grid = mix(c.pal.border, alpha(c.pal.border, 0), 0.4);
-            for i in 1..=self.grid_lines {
-                let y = rect.y + rect.h * i as f32 / (self.grid_lines + 1) as f32;
-                c.line((rect.x, y), (rect.right(), y), grid, 1.0);
-            }
-            if points.len() >= 2 {
-                c.spark(points, color, alpha(color, 0x58), rect.bottom());
-            }
-        });
-    }
-}
 
 /// Furthest scroll offset for `content_h` inside `viewport_h`.
 pub fn max_scroll(content_h: f32, viewport_h: f32) -> f32 {
@@ -186,7 +119,7 @@ impl ScrollArea {
 mod tests {
     use super::super::test_util::*;
     use super::*;
-    use crate::scene::{hit_test, Cmd};
+    use crate::scene::hit_test;
 
     #[test]
     fn scroll_clamps() {
@@ -233,32 +166,5 @@ mod tests {
         assert!(c.hits.iter().all(|(r, _)| r.y >= v.y && r.bottom() <= v.bottom() && r.right() <= v.right()));
         assert_clips_balanced(&c.cmds);
         assert_no_circles(&c.cmds);
-    }
-
-    #[test]
-    fn sparkline_points_stay_in_bounds() {
-        let rect = Rect::new(10.0, 20.0, 100.0, 40.0);
-        let pts = Sparkline::new(&[0.0, 5.0, f32::NAN, 10.0]).points(rect);
-        assert_eq!(pts.len(), 3);
-        assert_eq!(pts[0], (10.0, 60.0));
-        assert_eq!(pts[2].1, 20.0);
-        assert!((pts[2].0 - 110.0).abs() < 1e-3);
-        let flat = Sparkline::new(&[7.0]).points(rect);
-        assert_eq!(flat, vec![(10.0, 40.0), (110.0, 40.0)]);
-        assert!(Sparkline::new(&[]).points(rect).is_empty());
-        assert!(Sparkline::new(&[f32::NAN]).points(rect).is_empty());
-        let mut ranged = Sparkline::new(&[-50.0, 500.0]);
-        ranged.range = Some((0.0, 100.0));
-        assert!(ranged.points(rect).iter().all(|p| (20.0..=60.0).contains(&p.1)));
-    }
-
-    #[test]
-    fn sparkline_emits_grid_and_polyline() {
-        let mut c = canvas::<u32>(None);
-        Sparkline::new(&[1.0, 2.0, 3.0]).draw(&mut c, Rect::new(0.0, 0.0, 80.0, 30.0));
-        assert_eq!(c.cmds.iter().filter(|k| matches!(k, Cmd::Line { .. })).count(), 3);
-        assert_eq!(c.cmds.iter().filter(|k| matches!(k, Cmd::Spark { .. })).count(), 1);
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::GradRect { .. })));
-        assert_clips_balanced(&c.cmds);
     }
 }

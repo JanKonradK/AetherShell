@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use aether_launcher::LauncherEngine;
 use aether_system as sys;
 use aether_types::{
-    ActionId, BarEdge, Config, DesignTokens, FramePacingStats, HubTab, ObsConfig, ObsSnapshot, PomodoroPhase,
+    ActionId, BarEdge, Config, DesignTokens, FramePacingStats, HubTab, PomodoroPhase,
     QuickActionKind, QuickActionPref, ScreenshotItem, ThemeName, VpnKind,
 };
 use aether_ui::overlay::capture_card::{Anchor, CaptureCard, CaptureCardHost, CaptureKind, CardAction};
@@ -43,7 +43,6 @@ use crate::bar_ui::{self, BarData, HitAction};
 use crate::d2d::{Gfx, Retained, Surface};
 use crate::hotkeys::{self, Binding};
 use crate::launcher_window::{self, Launcher};
-use crate::overlay_window::{self, Overlay};
 use crate::scene::{Font, Rect};
 use aether_ui::scene::Rect as UiRect;
 use crate::tray::{self, Tray, TrayCommand};
@@ -53,10 +52,11 @@ pub const TIMER_CLOCK: usize = 1;
 pub const TIMER_LAYOUT: usize = 2;
 pub const TIMER_REPOSITION: usize = 3;
 pub const TIMER_HOT_CORNERS: usize = 4;
-pub const TIMER_TOAST: usize = 5;
+/// Independent of ABN_POSCHANGED so a noisy AppBar cannot defer recovery forever.
+pub const TIMER_DISPLAY_SYNC: usize = 11;
+// 5 was `TIMER_TOAST` (replay toasts, removed in v6.2).
 // 6 was `TIMER_TASKBAR_CONFIRM` (v5.x); the single Keep/Revert session lives in `confirm` (v6.0).
-/// One-shot step of the recording square's breathing alpha; armed only while it is visible.
-pub const TIMER_REC_PULSE: usize = 7;
+// 7 was `TIMER_REC_PULSE` (OBS recording square, removed in v6.2).
 /// Delay before the bar tooltip shows.
 pub const TIMER_BAR_TIP: usize = 8;
 /// Capture card time-to-live.
@@ -124,8 +124,6 @@ pub struct BarShared {
     /// Subscribed to paced frames ([`crate::frame::Client::Bar`]) while something moves.
     animating: bool,
     pub wheel: i32,
-    rec_pulse: bar_ui::RecPulse,
-    rec_pulse_armed: bool,
     /// Latest screenshot shown by the Shots pill.
     pub shots_latest: Option<ScreenshotItem>,
     pub shots_unseen: u32,
@@ -142,6 +140,8 @@ pub struct BarShared {
     pub live_slot: usize,
     uipi_hinted: bool,
     discovery_hinted: bool,
+    /// A bar tooltip was visible until about now: the next pill's tip skips the delay.
+    tip_warm_until: Option<Instant>,
 }
 
 impl BarShared {
@@ -177,6 +177,8 @@ pub struct BarSlot {
     pub fullscreen: bool,
     /// A fullscreen game has the focus on this slot's monitor: no renders.
     pub suspended: bool,
+    /// Slot zero still owns tray, hotkeys and IPC while no bar is selected.
+    parked: bool,
     /// A render was skipped and is owed.
     pub dirty: bool,
     last_paint: Option<Instant>,
@@ -203,6 +205,10 @@ impl BarSlot {
             self.surface.release();
             self.opaque.release();
         }
+        if self.monitor.name != m.name || self.monitor.rect != m.rect {
+            self.fullscreen = false;
+        }
+        self.parked = false;
         self.monitor = m.monitor.clone();
         self.key = appbar::SlotKey::of(m);
         self.tracker.invalidate();
@@ -258,7 +264,7 @@ impl BarSlot {
     }
 
     fn hit(&self, lp: LPARAM) -> Option<HitAction> {
-        crate::scene::hit_test(&self.hits, mouse_dip(lp, self.monitor.scale()))
+        bar_ui::hit_test(&self.hits, mouse_dip(lp, self.monitor.scale()), self.size_dip().0)
     }
 
     fn motion(&self) -> bool {
@@ -288,12 +294,8 @@ impl Bar {
         self.slots.iter_mut().find(|s| s.hwnd == hwnd)
     }
 
-    pub fn any_fullscreen(&self) -> bool {
-        self.slots.iter().any(|s| s.fullscreen)
-    }
-
     fn all_suspended(&self) -> bool {
-        self.slots.iter().all(|s| s.suspended)
+        self.slots.iter().all(|s| s.parked || s.suspended)
     }
 
     fn live(&self) -> &BarSlot {
@@ -332,13 +334,11 @@ pub struct App {
     pub win_key: crate::win_key::WinKeyGuard,
     pub hot_corners: crate::hot_corners::HotCornerTracker,
     pub taskbar: crate::taskbar_ctl::TaskbarController,
-    pub replay_toast: crate::replay_toast::ReplayToastManager,
     pub capture_card: CaptureCardHost,
     /// Captures held back while the user was busy, shown as one summary card afterwards.
     pub quiet_captures: Vec<CaptureCard>,
     pub bar: Bar,
     pub launcher: Launcher,
-    pub overlay: Overlay,
     pub notes: sys::NotesStore,
 }
 
@@ -346,7 +346,6 @@ pub struct App {
 pub struct Windows {
     pub bar: HWND,
     pub launcher: HWND,
-    pub overlay: HWND,
 }
 
 thread_local! {
@@ -359,7 +358,6 @@ thread_local! {
         Cell::new(Windows {
             bar: HWND(std::ptr::null_mut()),
             launcher: HWND(std::ptr::null_mut()),
-            overlay: HWND(std::ptr::null_mut()),
         })
     };
 }
@@ -391,7 +389,7 @@ pub fn uninstall() {
     crate::dock::teardown();
     crate::settings_window::teardown();
     let wins = WINDOWS.get();
-    for h in [wins.launcher, wins.overlay] {
+    for h in [wins.launcher] {
         if !h.is_invalid() {
             // SAFETY: own shell windows on the UI thread.
             unsafe {
@@ -454,14 +452,6 @@ pub fn tokens() -> Arc<DesignTokens> {
 pub fn edit_config(f: impl FnOnce(&mut Config)) {
     f(Arc::make_mut(&mut *shared().config.lock()));
     shared().save_config();
-    sync_config_mirrors();
-}
-
-/// Copies config values that other crates read from process-wide mirrors (startup, every edit,
-/// reload).
-pub fn sync_config_mirrors() {
-    let manager = shared().config.lock().preferred_file_manager.clone();
-    sys::screenshots::set_preferred_file_manager(&manager);
 }
 
 pub fn animations() -> bool {
@@ -555,14 +545,6 @@ pub fn fg_class(fg: HWND, self_hwnd: HWND) -> crate::autohide::Fg {
         let root = GetAncestor(fg, GA_ROOT);
         let root_raw = if root.is_invalid() { fg.0 as isize } else { root.0 as isize };
         Fg::foreign(root_raw)
-    }
-}
-
-/// Moves a window without resizing, activating or restacking it. Call with nothing borrowed.
-pub fn move_window(hwnd: HWND, x: i32, y: i32) {
-    // SAFETY: own window.
-    unsafe {
-        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -663,6 +645,7 @@ pub fn home_controller(plan: &appbar::SlotPlan) -> (Vec<(usize, usize)>, Vec<usi
 pub fn reposition_bar() {
     reconcile_bars();
     layout_bars();
+    update_suspension();
 }
 
 /// Extra slot window of the already registered "AetherShellBar" class.
@@ -704,6 +687,11 @@ fn destroy_slot_window(hwnd: HWND, registered: bool) {
     }
 }
 
+/// The Windows taskbar is hidden, so AetherShell's bar and Dock are the only ones there are.
+pub(crate) fn taskbar_hidden(cfg: &Config) -> bool {
+    cfg.desktop.taskbar_mode == aether_types::TaskbarMode::Replace
+}
+
 /// Creates, re-homes and destroys slots to match the displays and `cfg.monitor` (`WM_DISPLAYCHANGE`).
 pub fn reconcile_bars() {
     let cfg = config();
@@ -712,19 +700,54 @@ pub fn reconcile_bars() {
         schedule_reposition();
         return;
     };
-    let plan = appbar::plan_slots(&keys, &monitors, &cfg.monitor);
+    let target = appbar::effective_target(&monitors, &cfg.monitor, taskbar_hidden(&cfg));
+    let plan = appbar::plan_slots(&keys, &monitors, &target);
     let (assign, create, _) = home_controller(&plan);
     if !assign.iter().any(|(s, _)| *s == 0) {
-        // No display matched: keep the current layout.
+        // A transient enumeration failure keeps the last layout. An explicit empty
+        // selection (including all selected panels unplugged) releases every reservation.
+        if !monitors.is_empty() && matches!(cfg.monitor, aether_types::MonitorTarget::Selected(_)) {
+            if with_app(|a| a.bar.slots[0].parked).unwrap_or(false) {
+                return;
+            }
+            let removed = with_app(|a| {
+                let b = &mut a.bar;
+                let controller = b.slots[0].hwnd;
+                let registered = b.slots[0].registered;
+                b.slots[0] = BarSlot { parked: true, ..BarSlot::new(controller, false) };
+                b.shared.live_slot = 0;
+                b.shared.press_slot = 0;
+                b.shared.anchor_slot = 0;
+                b.shared.animating = false;
+                a.hub_tooltip.hide();
+                (controller, registered, b.slots.drain(1..).map(|s| (s.hwnd, s.registered)).collect::<Vec<_>>())
+            });
+            if let Some((controller, registered, extra)) = removed {
+                stop_bar_frames();
+                stop_timer(controller, TIMER_CLOCK);
+                // SAFETY: hide our controller without destroying the message sink.
+                unsafe { let _ = ShowWindow(controller, SW_HIDE); }
+                if registered {
+                    appbar::remove(controller);
+                }
+                for (h, registered) in extra {
+                    destroy_slot_window(h, registered);
+                }
+            }
+        }
         return;
     }
     let fresh: Vec<(HWND, usize)> = create.iter().filter_map(|&m| create_slot_window().map(|h| (h, m))).collect();
-    let animate = cfg.animations_enabled;
+    let animate = animations();
+    let waking = with_app(|a| a.bar.slots[0].parked).unwrap_or(false);
     let doomed = with_app(|a| {
         let mut old: Vec<Option<BarSlot>> = std::mem::take(&mut a.bar.slots).into_iter().map(Some).collect();
         let mut next = Vec::with_capacity(assign.len() + fresh.len());
         for &(s, m) in &assign {
             if let Some(mut slot) = old.get_mut(s).and_then(Option::take) {
+                if slot.parked {
+                    slot = BarSlot::new(slot.hwnd, animate);
+                }
                 slot.set_monitor(&monitors[m]);
                 next.push(slot);
             }
@@ -747,23 +770,27 @@ pub fn reconcile_bars() {
     };
     // `ABM_REMOVE` for every dropped slot.
     doomed.into_iter().for_each(|(h, registered)| destroy_slot_window(h, registered));
+    if waking {
+        arm_clock();
+    }
     drain_quick_signals();
 }
 
 /// Docks every slot on its monitor and reserves its edge.
 fn layout_bars() {
     let cfg = config();
-    let Some(targets) = with_app(|a| a.bar.slots.iter().map(|s| (s.hwnd, s.monitor.clone(), s.registered)).collect::<Vec<_>>())
+    let Some(targets) = with_app(|a| a.bar.slots.iter().filter(|s| !s.parked).map(|s| (s.hwnd, s.monitor.clone(), s.registered, s.rect)).collect::<Vec<_>>())
     else {
         return;
     };
     // AppBar messages may re-enter the window procedure: nothing is borrowed here.
     let placed: Vec<(HWND, bool, RECT)> = targets
         .into_iter()
-        .map(|(hwnd, mon, registered)| {
+        .map(|(hwnd, mon, registered, rect)| {
+            let previous = registered.then_some(rect);
             let registered = registered || appbar::register(hwnd, worker::WM_APP_APPBAR);
             let px = appbar::scale_px(cfg.bar_height as f32, mon.dpi);
-            let rect = if registered { appbar::reserve(hwnd, &mon, cfg.edge, px) } else { appbar::edge_rect(mon.rect, cfg.edge, px) };
+            let rect = if registered { appbar::reserve(hwnd, &mon, cfg.edge, px, previous) } else { appbar::edge_rect(mon.rect, cfg.edge, px) };
             (hwnd, registered, rect)
         })
         .collect();
@@ -894,13 +921,9 @@ pub fn arm_clock() {
     }
     let now = chrono::Local::now();
     let ms = now.second() * 1000 + now.timestamp_subsec_millis();
-    let obs = shared().obs.lock();
     let seconds = shared().config.lock().show_seconds
         || shared().pomodoro_snapshot().running
-        || obs.recording
-        || obs.streaming
         || HITCH_UNTIL.get().is_some_and(|t| Instant::now() < t);
-    drop(obs);
     crate::frame::arm_timer(bar, TIMER_CLOCK, bar_ui::next_clock_tick_ms(ms, seconds), None);
 }
 
@@ -1033,6 +1056,7 @@ pub fn on_bar_pause(paused: bool) {
         arm_clock();
         invalidate_bars();
         sync_hot_corners();
+        crate::schedule_display_recheck();
         // Leaving a game / fullscreen pause: Explorer may have shown its taskbar meanwhile.
         crate::taskbar_ctl::reassert();
     }
@@ -1064,7 +1088,7 @@ impl App {
         if slot.rect.right <= slot.rect.left || slot.rect.bottom <= slot.rect.top {
             return Refresh::Nothing;
         }
-        if slot.suspended {
+        if slot.parked || slot.suspended {
             slot.dirty = true;
             return Refresh::Nothing;
         }
@@ -1088,10 +1112,9 @@ impl App {
         let now_epoch = chrono::Utc::now().timestamp();
         let (snapshot, game) = (s.snapshot.lock().clone(), s.game.lock().clone());
         let pacing = s.game_state.lock().pacing.clone();
-        let (ai, schedule, obs) = (s.ai.lock().clone(), s.schedule.lock().clone(), s.obs.lock().clone());
+        let ai = s.ai.lock().clone();
         let (vpn, devices, localsend) = (s.vpn.lock().clone(), s.devices.lock().clone(), s.localsend.lock().clone());
         let pomo = s.pomodoro_snapshot();
-        let overlay_on = cfg.obs.overlay_enabled || obs.input_overlay_visible;
         let live = bar_ui::BarLive::current();
         let launcher = self.launcher.visible;
         let (cc_open, today_open) = (crate::control_center::is_open(), crate::today::is_open());
@@ -1110,19 +1133,10 @@ impl App {
         let pressed = i == sh.press_slot;
         let measure = |t: &str, f: Font| gfx.measure_with(&tokens, t, f).ceil();
         let pal = tokens.palette;
-        let lux = cfg.theme.accent2();
+        let lux = tokens.accent2;
         let hover = slots[i].hover;
         let toast_ref = sh.toast.as_ref().and_then(|t| t.live().then_some((t.text.as_str(), t.ok)));
-        let inp = crate::island::IslandInputs {
-            snap: &snapshot,
-            game: &game,
-            obs: &obs,
-            pomo: &pomo,
-            schedule: &schedule,
-            overlay_on,
-            toast: toast_ref,
-            now: now_epoch,
-        };
+        let inp = crate::island::IslandInputs { snap: &snapshot, game: &game, pomo: &pomo, toast: toast_ref };
         let hover_island = live_island && hover.is_some_and(HitAction::is_island);
         sh.island.step(&inp, &pal, lux, &measure, 0.0, hover_island, cfg.animations_enabled);
         let hitch_ms = sh.hitch.track(&pacing, game.active_game.is_some(), now);
@@ -1150,7 +1164,7 @@ impl App {
                     HitAction::KeyboardLayout => kb_open,
                     HitAction::TrayPeek => tray_open,
                     HitAction::Hub(HubTab::Captures) | HitAction::QuickAction(QuickActionKind::Captures) => qc_open,
-                    HitAction::Hub(HubTab::Gaming | HubTab::Obs) => gaming_open,
+                    HitAction::Hub(HubTab::Gaming) => gaming_open,
                     HitAction::Hub(HubTab::AiUsage) => ai_open,
                     HitAction::Launcher => launcher,
                     _ => false,
@@ -1171,24 +1185,20 @@ impl App {
             cfg: &cfg,
             snap: &snapshot,
             ai: &ai,
-            schedule: &schedule,
             vpn: &vpn,
             devices: &devices,
             localsend: &localsend,
-            obs: &obs,
             game: &game,
             pacing: &pacing,
             pomo: &pomo,
             island: &sh.island.state,
             hitch_ms,
-            rec_alpha: sh.rec_pulse.alpha(),
             shots: bar_ui::ShotsPill {
                 latest: sh.shots_latest.as_ref().map(|i| i.path.as_str()),
                 unseen: sh.shots_unseen,
                 scale: sh.shots_scale(),
             },
             win_key_active,
-            overlay_on,
             now: now_epoch,
             hover,
             glow: &active,
@@ -1255,7 +1265,6 @@ impl App {
         slot.hits = frame.canvas.hits;
         let hovered = slot.hover.is_some();
 
-        self.sync_rec_pulse(obs.recording && cfg.animations_enabled);
         self.kick_motion();
         if tip_changed && hovered {
             if let Some(delay) = self.bar_tip_hover(i) {
@@ -1263,23 +1272,6 @@ impl App {
             }
         }
         out
-    }
-
-    /// Arms the one-shot breathing step only while the recording square is on screen.
-    fn sync_rec_pulse(&mut self, want: bool) {
-        let all_suspended = self.bar.all_suspended();
-        let sh = &mut self.bar.shared;
-        if want && !all_suspended {
-            if !sh.rec_pulse_armed {
-                sh.rec_pulse_armed = true;
-                arm_once(TIMER_REC_PULSE, Duration::from_millis(bar_ui::RecPulse::STEP_MS.into()));
-            }
-        } else {
-            if std::mem::take(&mut sh.rec_pulse_armed) {
-                stop_timer(windows().bar, TIMER_REC_PULSE);
-            }
-            sh.rec_pulse.reset();
-        }
     }
 
     /// Subscribes to paced frames while any bar motion runs (released by [`Self::bar_frame`]).
@@ -1365,9 +1357,15 @@ impl App {
         let now = Instant::now();
         let text = self.bar.slots.get(i).and_then(|s| s.hover.and(s.tip.clone()));
         let tip = &mut self.hub_tooltip;
+        let warm = &mut self.bar.shared.tip_warm_until;
+        if tip.state.hover_target == Some(BAR_TIP_ID) && tip.state.is_visible(now) {
+            *warm = Some(now + bar_ui::TIP_WARM);
+        }
         match text {
             Some(t) => {
-                tip.state.hover(BAR_TIP_ID, &t, now);
+                // Called on a hover change: restart the delay, unless a tip was just visible.
+                tip.state.hover_target = None;
+                tip.state.hover_warm(BAR_TIP_ID, &t, now, *warm);
                 tip.state.remaining(now)
             }
             None => {
@@ -1387,28 +1385,16 @@ impl App {
         let s = shared();
         let cfg = config();
         let tokens = tokens();
-        let now_epoch = chrono::Utc::now().timestamp();
         let (snapshot, game) = (s.snapshot.lock().clone(), s.game.lock().clone());
-        let (schedule, obs) = (s.schedule.lock().clone(), s.obs.lock().clone());
         let pomo = s.pomodoro_snapshot();
-        let overlay_on = cfg.obs.overlay_enabled || obs.input_overlay_visible;
         {
             let App { gfx, bar, .. } = &mut *self;
             let hover_island = bar.live().hover.is_some_and(HitAction::is_island);
             let sh = &mut bar.shared;
             let toast_ref = sh.toast.as_ref().and_then(|t| t.live().then_some((t.text.as_str(), t.ok)));
             let measure = |t: &str, f: Font| gfx.measure_with(&tokens, t, f).ceil();
-            let inp = crate::island::IslandInputs {
-                snap: &snapshot,
-                game: &game,
-                obs: &obs,
-                pomo: &pomo,
-                schedule: &schedule,
-                overlay_on,
-                toast: toast_ref,
-                now: now_epoch,
-            };
-            sh.island.step(&inp, &tokens.palette, cfg.theme.accent2(), &measure, dt, hover_island, cfg.animations_enabled);
+            let inp = crate::island::IslandInputs { snap: &snapshot, game: &game, pomo: &pomo, toast: toast_ref };
+            sh.island.step(&inp, &tokens.palette, tokens.accent2, &measure, dt, hover_island, cfg.animations_enabled);
             sh.press.step(dt);
             if !sh.shots_pulsing() {
                 sh.shots_pulse = None;
@@ -1455,7 +1441,7 @@ pub fn open_hub_tab(tab: HubTab) {
         HubTab::Audio => crate::sound_flyout::toggle(),
         HubTab::Network => crate::control_center::toggle(false),
         HubTab::Captures => open_captures(),
-        HubTab::Gaming | HubTab::Obs => crate::gaming_flyout::toggle(),
+        HubTab::Gaming => crate::gaming_flyout::toggle(),
         HubTab::AiUsage => crate::ai_flyout::toggle(),
         HubTab::Schedule | HubTab::Productivity => crate::today::toggle(),
         HubTab::Files => open_files_app(),
@@ -1469,7 +1455,7 @@ pub fn open_hub_tab_at(tab: HubTab, anchor: &BarAnchor) {
         HubTab::Audio => crate::sound_flyout::toggle_at(anchor),
         HubTab::Network => crate::control_center::toggle_at(anchor, aether_types::CcPage::Main),
         HubTab::Captures => open_captures_at(anchor),
-        HubTab::Gaming | HubTab::Obs => crate::gaming_flyout::toggle_at(anchor),
+        HubTab::Gaming => crate::gaming_flyout::toggle_at(anchor),
         HubTab::AiUsage => crate::ai_flyout::toggle_at(anchor),
         HubTab::Schedule | HubTab::Productivity => crate::today::toggle_at(anchor, false),
         HubTab::Files => open_files_app(),
@@ -1477,16 +1463,10 @@ pub fn open_hub_tab_at(tab: HubTab, anchor: &BarAnchor) {
     }
 }
 
-/// Opens the standalone Aether Files role window (or the user's home folder in preferred manager).
+/// Opens the user's home folder in the preferred file manager.
 pub fn open_files_app() {
-    if config().apps.files_internal {
-        if let Err(e) = launch_role(aether_types::AppRole::Files, &[]) {
-            set_bar_toast(e, false);
-        }
-    } else {
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
-        open_folder_or_files(&home);
-    }
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\"));
+    open_folder(&home);
 }
 
 /// Hides every floating bar popover at once (reload config, display change, game focus).
@@ -1501,22 +1481,22 @@ pub fn hide_all_popovers() {
     crate::ai_flyout::hide();
 }
 
-/// Launches a discovered game directly via its executable (skipping storefront launchers when
-/// enabled for that game) with proper working directory, or via its storefront URI/command.
+/// Launches a discovered game: the game process itself with its working directory, arguments
+/// and elevation route (`aether_games::launch`), or its store URI when the store must run it.
 pub fn launch_discovered_game(game: &aether_types::DiscoveredGame) {
-    let name = game.name.clone();
-    let (target, cwd, args) =
-        aether_games::resolve_launch_target(game, &config().gaming.direct_launch_overrides);
-    shared().record_app_use(name.clone(), 2);
-    shared().run_shell(move || {
-        sys::launch_game(&target, cwd.as_deref(), args.as_deref())
-            .map(|()| format!("Launched {name}"))
-            .map_err(|e| format!("Couldn't launch {name}: {e}"))
-    });
+    let plan = aether_games::plan_launch(game, &config().gaming);
+    shared().record_app_use(game.name.clone(), 2);
+    // Off the UI thread: an admin game may wait on its (single) UAC prompt.
+    shared().run_shell(move || aether_games::execute(&plan));
 }
 
 /// Click on `action`, anchoring popovers at `anchor` (the clicked pill).
 pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
+    with_app(|a| {
+        a.hub_tooltip.state.clear();
+        a.hub_tooltip.hide();
+        a.bar.shared.tip_warm_until = None;
+    });
     match action {
         HitAction::Hub(HubTab::Captures) | HitAction::QuickAction(QuickActionKind::Captures) => open_captures_at(anchor),
         HitAction::QuickAction(kind) => quick_open(kind, anchor),
@@ -1527,6 +1507,10 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
         HitAction::Hub(tab) => open_hub_tab_at(tab, anchor),
         // The Aether mark opens the App Menu.
         HitAction::Launcher => launcher_window::toggle_mode(aether_types::LauncherMode::Apps),
+        HitAction::Spotlight => launcher_window::toggle_mode(aether_types::LauncherMode::Spotlight),
+        HitAction::WindowPicker => launcher_window::open_windows_picker(),
+        HitAction::QuickNote => crate::today::toggle_at(anchor, true),
+        HitAction::ShowDesktop => crate::hot_corners::toggle_show_desktop(),
         HitAction::Lens => launch_lens("--lens"),
         HitAction::TrayPeek => crate::background_apps::toggle_at(anchor),
         HitAction::IslandPrimary => {
@@ -1534,18 +1518,13 @@ pub fn bar_action_at(action: HitAction, anchor: &BarAnchor) {
                 return;
             }
             let tab = with_app(|a| match a.bar.shared.island.state.activity.kind {
-                crate::island::IslandKind::Recording { .. } | crate::island::IslandKind::Alert { .. } => HubTab::Obs,
                 crate::island::IslandKind::GameArmed { .. } => HubTab::Gaming,
-                crate::island::IslandKind::ImminentShift { .. } => HubTab::Schedule,
                 crate::island::IslandKind::Pomodoro { .. } => HubTab::Productivity,
                 _ => HubTab::Metrics,
             })
             .unwrap_or(HubTab::Metrics);
             open_hub_tab_at(tab, anchor);
         }
-        HitAction::ObsRecord => obs_toggle_record(true),
-        HitAction::ObsSaveReplay => obs_save_replay(true),
-        HitAction::Overlay => overlay_window::toggle(),
         HitAction::PauseResume => {
             shared().pomodoro.lock().toggle_pause();
             arm_clock();
@@ -1584,17 +1563,12 @@ fn quick_open(kind: QuickActionKind, anchor: &BarAnchor) {
     record_quick(kind);
 }
 
-/// Right click: mute on the volume pill, cycle keyboard layout, OBS and Shots menus, the Quick Action preference menu,
+/// Right click: mute on the volume pill, cycle keyboard layout, the Shots menu, the Quick Action preference menu,
 /// else the tray menu.
 pub fn bar_secondary(action: Option<HitAction>) {
     match action {
         Some(HitAction::Sound | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
         Some(HitAction::KeyboardLayout) => cycle_keyboard_layout(),
-        Some(HitAction::Hub(HubTab::Obs | HubTab::Gaming)) => {
-            let obs = shared().obs.lock().clone();
-            let overlay_on = config().obs.overlay_enabled || obs.input_overlay_visible;
-            show_bar_menu(obs_menu_entries(&obs, overlay_on));
-        }
         Some(HitAction::Hub(HubTab::Captures)) => show_bar_menu(shots_menu_entries(latest_shot().is_some())),
         Some(HitAction::QuickAction(_)) => show_bar_menu(quick_menu_entries(&config().bar_layout.quick_action)),
         // Clock: Windows Notification Center.
@@ -1605,13 +1579,12 @@ pub fn bar_secondary(action: Option<HitAction>) {
     }
 }
 
-/// Middle click: mute on volume pill, cycle keyboard layout, toggle Win key on Start jewel, save the replay on OBS,
+/// Middle click: mute on volume pill, cycle keyboard layout, toggle Win key on Start jewel,
 /// reveal the latest capture on Shots, Lens on the Captures Quick Action.
 pub fn bar_middle(action: Option<HitAction>) {
     match action {
         Some(HitAction::Sound | HitAction::Hub(HubTab::Audio)) => toggle_mute(),
         Some(HitAction::KeyboardLayout) => cycle_keyboard_layout(),
-        Some(HitAction::Hub(HubTab::Obs)) => obs_save_replay(true),
         Some(HitAction::Hub(HubTab::Captures)) => run_bar_menu(BarMenuCmd::RevealLatest),
         Some(HitAction::QuickAction(QuickActionKind::Captures)) => launch_lens("--lens"),
         Some(HitAction::QuickAction(QuickActionKind::Lens)) => launch_lens("--pick"),
@@ -1696,13 +1669,8 @@ pub fn on_chord(wp: usize) {
         C::MediaPlayPause => media_command(MediaCmd::PlayPause),
         C::MediaNext => media_command(MediaCmd::Next),
         C::MediaPrev => media_command(MediaCmd::Prev),
-        // v6.0-M2: Win+E (`apps.files_win_e`) opens a new Aether Files window.
-        C::Files => {
-            if let Err(e) = launch_role(aether_types::AppRole::Files, &[]) {
-                set_bar_toast(e, false);
-            }
-        }
         C::Settings => crate::settings_window::open_system(),
+        C::DockFocus => crate::dock::focus(),
         _ => {}
     }
 }
@@ -1720,7 +1688,7 @@ fn wm_game() -> &'static std::sync::Arc<std::sync::atomic::AtomicU8> {
 
 /// Styler colours from the active palette tokens (`COLORREF`).
 fn wm_colors(cfg: &Config) -> aether_wm::WmColors {
-    let pal = cfg.theme.palette();
+    let pal = cfg.theme_palette();
     let cr = |rgba: u32| aether_ui::dwm::colorref(rgba).0;
     aether_wm::WmColors { accent: cr(pal.accent), border: cr(pal.border), caption: cr(pal.panel_bg), text: cr(pal.text) }
 }
@@ -1829,7 +1797,6 @@ pub fn repaint_all() {
     let w = windows();
     invalidate_bars();
     invalidate(w.launcher);
-    invalidate(w.overlay);
     crate::control_center::refresh();
     crate::sound_flyout::refresh();
     crate::today::refresh();
@@ -1905,33 +1872,8 @@ pub fn toggle_vpn(id: String, loud: bool) {
     });
 }
 
-pub fn obs_toggle_record(loud: bool) {
-    shared().obs_lane.run(loud, |o, _| o.toggle_record().map(|_| "Recording toggled".into()));
-}
-
-pub fn obs_toggle_replay(loud: bool) {
-    shared().obs_lane.run(loud, |o, _| o.toggle_replay_buffer().map(|_| "Replay buffer toggled".into()));
-}
-
-pub fn obs_save_replay(loud: bool) {
-    shared().obs_lane.run(loud, |o, _| o.save_replay().map(|_| "Replay saved".into()));
-}
-
-pub fn obs_launch(profile: Option<String>, collection: Option<String>, loud: bool) {
-    shared().obs_lane.run(loud, move |o, _| {
-        o.launch_obs(profile.as_deref(), collection.as_deref(), false).map(|_| "OBS launched".into())
-    });
-}
-
 pub fn edit_ai_accounts() {
     shared().run_shell(|| open_text_file(&aether_ai::ensure_accounts_template()?).map(|_| "Opened accounts".into()));
-}
-
-pub fn open_calendars_folder() {
-    shared().run_shell(|| {
-        let dir = aether_schedule::ensure_calendars_dir()?;
-        shell_open(&dir.display().to_string(), None).map(|_| "Opened calendars folder".into())
-    });
 }
 
 pub fn open_terminal(admin: bool) {
@@ -1990,7 +1932,7 @@ pub fn notify(title: &str, text: &str) {
 pub fn pomodoro_phase_changed() {
     let phase = shared().pomodoro_snapshot().phase;
     if phase != PomodoroPhase::Focus {
-        notify("AetherShell", worker::phase_message(phase));
+        notify("Snow", worker::phase_message(phase));
     }
     arm_clock();
     repaint_all();
@@ -2037,16 +1979,13 @@ pub fn reload_config() {
         }
     }
     *s.config.lock() = Arc::new(config);
-    sync_config_mirrors();
     hide_all_popovers();
     reposition_bar();
     register_hotkeys();
     arm_clock();
     worker::refresh_apps(s);
-    s.sync_calendars(false);
     s.refresh_ai();
     s.rescan_network();
-    overlay_window::sync();
     sync_win_key();
     sync_dock();
     sync_hot_corners();
@@ -2105,180 +2044,35 @@ pub fn launch_lens(arg: &str) {
     });
 }
 
-/// Top-level window classes of the app roles that reload config on [`aether_ui::role_host::config_changed_msg`].
-pub const ROLE_HOST_CLASSES: [&str; 3] = ["AetherFilesHost", "AetherPhotosHost", "AetherVideoHost"];
+// ---- Hand-offs to external apps -----------------------------------------------------------
 
-/// Starts `aether-shell.exe <role flag> <extra_args...>` (paths stay separate OS arguments) and
-/// lets it take the foreground. Returns the child PID.
-pub fn launch_role(role: aether_types::AppRole, extra_args: &[std::ffi::OsString]) -> Result<u32, String> {
-    // SAFETY: plain call. A user action just reached us, so we may hand the foreground on.
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-    }
-    let pid = sys::process::spawn_self_role(role, extra_args)?;
-    // SAFETY: plain call naming the process we just started.
-    unsafe {
-        let _ = AllowSetForegroundWindow(pid);
-    }
-    Ok(pid)
-}
-
-// ---- v6.0-M2: Aether Files / Aether Photos routing (`apps.files_internal`) -----------------
-
-/// Image extensions AetherShell hands to Aether Photos, and the set "Register Aether Photos"
-/// offers Windows (System ▸ About & defaults).
-pub const PHOTOS_EXTENSIONS: [&str; 12] =
-    [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".ico", ".heic", ".avif", ".jxr"];
-
-/// Whether Aether Photos opens `path` (by extension, any case).
-pub fn is_photo_path(path: &std::path::Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        PHOTOS_EXTENSIONS.iter().any(|x| x[1..].eq_ignore_ascii_case(e))
-    })
-}
-
-/// Where one of AetherShell's own opens goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpenRoute {
-    /// `aether-shell.exe <role flag> <args...>`, each a separate OS argument.
-    Role(aether_types::AppRole, Vec<std::ffi::OsString>),
-    /// The Windows / preferred file manager opener (the pre-M2 behaviour).
-    External,
-}
-
-/// A folder (or a file, revealed in its folder): Aether Files when `internal`.
-pub fn folder_route(internal: bool, path: &std::path::Path) -> OpenRoute {
-    if internal && !path.as_os_str().is_empty() {
-        OpenRoute::Role(aether_types::AppRole::Files, vec![path.as_os_str().to_os_string()])
-    } else {
-        OpenRoute::External
-    }
-}
-
-/// The Recycle Bin: Aether Files' bin view when `internal`.
-pub fn recycle_bin_route(internal: bool) -> OpenRoute {
-    if internal {
-        OpenRoute::Role(aether_types::AppRole::Files, vec![std::ffi::OsString::from("--recycle-bin")])
-    } else {
-        OpenRoute::External
-    }
-}
-
-/// An image: Aether Photos (`--edit` opens the editor) when `internal` and Photos reads the
-/// extension; anything else keeps its Windows handler.
-pub fn image_route(internal: bool, path: &std::path::Path, edit: bool) -> OpenRoute {
-    if !internal || !is_photo_path(path) {
-        return OpenRoute::External;
-    }
-    let mut args = vec![path.as_os_str().to_os_string()];
-    if edit {
-        args.push(std::ffi::OsString::from("--edit"));
-    }
-    OpenRoute::Role(aether_types::AppRole::Photos, args)
-}
-
-// ---- v6.0-M3: Aether Video routing (`apps.files_internal`) ----------------------------------
-
-/// Video extensions AetherShell hands to Aether Video (same list Aether Video's playlist uses).
-#[cfg(test)]
-pub const VIDEO_EXTENSIONS: [&str; 10] = aether_video::playlist::VIDEO_EXTENSIONS;
-
-/// Whether Aether Video opens `path` (by extension, any case).
-pub fn is_video_path(path: &std::path::Path) -> bool {
-    aether_video::playlist::is_video_path(path)
-}
-
-/// A video: Aether Video when `internal` and it plays the extension; anything else keeps its
-/// Windows handler.
-pub fn video_route(path: &std::path::Path, internal: bool) -> OpenRoute {
-    if !internal || !is_video_path(path) {
-        return OpenRoute::External;
-    }
-    OpenRoute::Role(aether_types::AppRole::Video, vec![path.as_os_str().to_os_string()])
-}
-
-/// An arbitrary launcher / Hub path: folders go to Files, images to Photos, videos to Video, the
-/// rest stays external.
-pub fn path_route(internal: bool, path: &std::path::Path) -> OpenRoute {
-    if path.is_dir() {
-        folder_route(internal, path)
-    } else if is_video_path(path) {
-        video_route(path, internal)
-    } else {
-        image_route(internal, path, false)
-    }
-}
-
-/// Display name of what opens folders: "Aether Files" with `apps.files_internal`, else the
-/// preferred file manager's name (never a raw exe name).
+/// Display name of what opens folders: the preferred file manager ("auto" resolves to File
+/// Pilot when installed, else File Explorer), never a raw exe name.
 pub fn folder_opener_name(cfg: &Config) -> String {
-    if cfg.apps.files_internal {
-        "Aether Files".into()
-    } else {
-        aether_files::launchers::file_manager_display_name(&cfg.preferred_file_manager).into_owned()
-    }
+    aether_files::launchers::file_manager_display_name(&cfg.preferred_file_manager).into_owned()
 }
 
-/// Runs `route`; `External` (or a role that fails to start) falls back to `external`.
-fn open_via(route: OpenRoute, external: impl FnOnce() -> Result<(), String> + Send + 'static) {
+/// Opens folder `path` in the preferred file manager; a file opens its folder with it selected.
+/// A missing or failing manager falls back to File Explorer.
+pub fn open_folder(path: &std::path::Path) {
+    let manager = config().preferred_file_manager.clone();
+    let target = path.to_string_lossy().into_owned();
     shared().run_shell(move || {
-        // A role that fails to start (e.g. a missing exe) falls back silently.
-        if let OpenRoute::Role(role, args) = route {
-            if launch_role(role, &args).is_ok() {
-                return Ok("Opened".into());
-            }
-        }
-        external().map(|_| "Opened".into())
-    });
-}
-
-/// Opens folder `path` (a file opens its folder with it selected) in Aether Files when
-/// `apps.files_internal`, else in the preferred file manager.
-pub fn open_folder_or_files(path: &std::path::Path) {
-    let cfg = config();
-    let route = folder_route(cfg.apps.files_internal, path);
-    let manager = cfg.preferred_file_manager.clone();
-    let target = path.to_string_lossy().into_owned();
-    open_via(route, move || {
         let reveal = !std::path::Path::new(&target).is_dir();
-        aether_files::open_in_file_manager(&manager, &target, reveal)
+        aether_files::open_in_file_manager(&manager, &target, reveal).map(|_| "Opened".into())
     });
 }
 
-/// Opens the Recycle Bin in Aether Files when `apps.files_internal`, else `shell:RecycleBinFolder`.
+/// Opens the Recycle Bin (`shell:RecycleBinFolder`).
 pub fn open_recycle_bin() {
-    open_via(recycle_bin_route(config().apps.files_internal), || shell_open("shell:RecycleBinFolder", None));
+    shared().run_shell(|| shell_open("shell:RecycleBinFolder", None).map(|_| "Opened".into()));
 }
 
-/// Opens image `path` in Aether Photos (the editor when `edit`) when `apps.files_internal`,
-/// else with its Windows handler.
-pub fn open_image_or_photos(path: &std::path::Path, edit: bool) {
-    let route = image_route(config().apps.files_internal, path, edit);
+/// Opens `path` (image, video, audio, document...) with its Windows default handler
+/// (`ShellExecuteW "open"`, the path as its own argument).
+pub fn open_file(path: &std::path::Path) {
     let target = path.to_string_lossy().into_owned();
-    open_via(route, move || sys::open_file(&target));
-}
-
-/// Opens video `path` in Aether Video when `apps.files_internal`, else with its Windows handler
-/// (also the fallback when the role fails to start).
-pub fn open_video_or_player(path: &std::path::Path) {
-    let route = video_route(path, config().apps.files_internal);
-    let target = path.to_string_lossy().into_owned();
-    open_via(route, move || sys::open_file(&target));
-}
-
-/// A capture / stack / Hub media file: videos to [`open_video_or_player`], everything else to
-/// [`open_image_or_photos`] (which keeps non-images on their Windows handler).
-pub fn open_media(path: &std::path::Path) {
-    if is_video_path(path) {
-        open_video_or_player(path);
-    } else {
-        open_image_or_photos(path, false);
-    }
-}
-
-/// After a successful config flush: role windows re-load `ConfigStore` and tokens.
-pub fn broadcast_role_config_changed() {
-    aether_ui::role_host::broadcast_config_changed(&ROLE_HOST_CLASSES);
+    shared().run_shell(move || sys::open_file(&target).map(|_| "Opened".into()));
 }
 
 /// Flips `config.replace_win_key`, updates hook state, and surfaces a 3s Dynamic Island toast.
@@ -2305,11 +2099,20 @@ pub fn sync_win_key() {
 }
 
 pub fn open_tray_menu() {
+    if with_app(|a| {
+        if !a.tray_menu.is_open() { return false; }
+        a.tray_menu.dismiss();
+        true
+    }) == Some(true) { return; }
+    tray_page(false);
+}
+
+pub fn tray_page(more: bool) {
     let bar = windows().bar;
     let cfg = config();
     let tokens = aether_types::DesignTokens::from_config(&cfg);
     with_app(|a| {
-        tray::show_ulw_menu(&mut a.tray_menu, a.gfx.ui(), &tokens, bar, worker::WM_APP_TRAY_MENU);
+        tray::show_ulw_menu(&mut a.tray_menu, a.gfx.ui(), &tokens, bar, worker::WM_APP_TRAY_MENU, more);
     });
 }
 
@@ -2339,40 +2142,55 @@ pub fn pump_tray_menu() {
     }
 }
 
-pub fn sync_dock() {
+/// A direct Dock command always has a useful destination. Do not silently
+/// enable it or move it to an excluded display just because a shortcut fired.
+pub fn toggle_dock() {
     let cfg = config();
-    if !cfg.dock.enabled {
-        crate::dock::hide();
-    } else {
-        crate::dock::refresh_config();
+    if !cfg.dock.enabled || (!cfg.dock.lock_position && !cfg.dock.displays.is_empty()
+        && appbar::selection(&appbar::enumerate_info(), &cfg.dock.displays, taskbar_hidden(&cfg)).is_empty()) {
+        crate::settings_window::open_section("displays");
+        return;
     }
+    crate::dock::toggle();
+}
+
+pub fn sync_dock() {
+    crate::dock::refresh_config();
 }
 
 pub fn sync_hot_corners() {
+    if !sync_corner_routes() {
+        crate::schedule_display_recheck();
+    }
+}
+
+/// DisplayConfig can temporarily omit stable paths after a driver reset. The caller
+/// retries on the message queue, including when a nested window call owns App.
+pub fn sync_corner_routes() -> bool {
     let cfg = config();
     let bar = windows().bar;
-    let mons: Vec<crate::hot_corners::MonitorBounds> = appbar::enumerate()
-        .into_iter()
-        .map(|m| crate::hot_corners::MonitorBounds {
-            left: m.rect.left,
-            top: m.rect.top,
-            right: m.rect.right,
-            bottom: m.rect.bottom,
-        })
-        .collect();
-    let game_active = shared().game.lock().active_game.is_some();
+    let monitors = appbar::enumerate_info();
+    let mut dock = cfg.dock.clone();
+    if taskbar_hidden(&cfg) && !dock.displays.is_empty() {
+        // The edge that reveals an auto-hidden Dock moves with a borrowed display.
+        dock.displays = appbar::selection(&monitors, &dock.displays, true).into_iter().map(|i| monitors[i].id().to_owned()).collect();
+    }
     with_app(|a| {
-        let fullscreen_block = a.bar.any_fullscreen() || game_active;
-        // An auto-hiding Dock stays edge-revealable even with hot corners off.
-        a.hot_corners.sync_runtime_with_dock(
-            bar,
-            TIMER_HOT_CORNERS,
-            &cfg.hot_corners,
-            &cfg.dock,
-            &mons,
-            fullscreen_block,
-        );
-    });
+        a.hot_corners.sync_runtime(bar, TIMER_HOT_CORNERS, &cfg.hot_corners, &dock, &monitors, crate::frame::is_paused())
+    }) == Some(true) && display_ids_ready(&cfg, &monitors)
+}
+
+fn display_ids_ready(cfg: &Config, monitors: &[appbar::MonitorInfo]) -> bool {
+    if monitors.is_empty() {
+        return false;
+    }
+    let missing = |id: &str| !monitors.iter().any(|m| m.matches(id));
+    // A disconnected screen is normal. Retry only when Windows reports an
+    // unidentified screen that might still get one of the saved device paths.
+    !monitors.iter().any(|m| m.device_path.is_none())
+        || !(cfg.dock.enabled && (cfg.dock.displays.iter().any(|id| missing(id)) || cfg.dock.lock_position && missing(&cfg.dock.lock_display))
+            || cfg.hot_corners.enabled && cfg.hot_corners.overrides.iter().any(|o| missing(&o.display))
+            || matches!(&cfg.monitor, aether_types::MonitorTarget::Selected(ids) if ids.iter().any(|id| missing(id))))
 }
 
 pub fn sync_taskbar() {
@@ -2414,10 +2232,9 @@ pub fn dispatch_corner_action(action: aether_types::CornerAction) {
     match action {
         CornerAction::None => {}
         CornerAction::Launcher => launcher_window::toggle(),
-        CornerAction::Dock => crate::dock::toggle(),
-        CornerAction::Captures => open_hub_tab(HubTab::Captures),
-        CornerAction::Obs => open_hub_tab(HubTab::Obs),
-        CornerAction::Gaming => open_hub_tab(HubTab::Gaming),
+        CornerAction::Dock => crate::dock::toggle_at_cursor(false),
+        CornerAction::Captures => open_hub_tab_at(HubTab::Captures, &cursor_anchor()),
+        CornerAction::Gaming => open_hub_tab_at(HubTab::Gaming, &cursor_anchor()),
         CornerAction::Settings => crate::settings_window::open(),
         CornerAction::NotificationCenter => {
             if let Err(e) = crate::taskbar_ctl::trigger_notification_center() {
@@ -2425,94 +2242,19 @@ pub fn dispatch_corner_action(action: aether_types::CornerAction) {
             }
         }
         CornerAction::Lens => launch_lens("--lens"),
+        CornerAction::Today => crate::today::toggle_at(&cursor_anchor(), false),
+        CornerAction::ControlCenter => crate::control_center::toggle_at(&cursor_anchor(), aether_types::CcPage::Main),
+        CornerAction::Clipboard => launcher_window::show(launcher_window::CLIP_PREFIX),
+        CornerAction::Files => open_files_app(),
+        CornerAction::AppMenu => launcher_window::toggle_mode(aether_types::LauncherMode::Apps),
+        CornerAction::QuickNote => crate::today::toggle_at(&cursor_anchor(), true),
+        CornerAction::Sound => crate::sound_flyout::toggle_at(&cursor_anchor()),
+        CornerAction::BackgroundApps => crate::background_apps::toggle_at(&cursor_anchor()),
+        CornerAction::ColorPicker => launch_lens("--pick"),
+        CornerAction::PowerUserMenu => crate::power_user_menu::show_at(&cursor_anchor()),
+        CornerAction::WindowPicker => launcher_window::open_windows_picker(),
         CornerAction::ShowDesktop => crate::hot_corners::toggle_show_desktop(),
     }
-}
-
-fn arm_toast_timer(delay: Option<Duration>) {
-    let bar = windows().bar;
-    if let Some(d) = delay {
-        let ms = d.as_millis().clamp(50, 60_000) as u32;
-        // One-shot timer for active toasts only.
-        crate::frame::arm_timer(bar, TIMER_TOAST, ms, None);
-    } else {
-        stop_timer(bar, TIMER_TOAST);
-    }
-}
-
-pub fn on_replay_output_event() {
-    let cfg = config();
-    let Some(ev) = shared().last_replay.lock().take() else { return };
-    if !cfg.media.replay_toast_enabled {
-        return;
-    }
-    let path = match &ev {
-        aether_types::ObsOutputEvent::ReplaySaved { path }
-        | aether_types::ObsOutputEvent::RecordingStopped { path } => path.as_str(),
-        _ => return,
-    };
-    let thumb = shared()
-        .media
-        .lock()
-        .iter()
-        .find(|m| m.path.eq_ignore_ascii_case(path) && !m.thumb_bgra.is_empty())
-        .map(|m| aether_ui::scene::BitmapData {
-            key: m.modified_epoch ^ (m.size_bytes << 16) ^ (m.path.len() as u64),
-            width: m.thumb_width,
-            height: m.thumb_height,
-            bgra: m.thumb_bgra.clone(),
-        });
-    let tokens = aether_types::DesignTokens::from_config(&cfg);
-    let game_active = shared().game.lock().active_game.is_some();
-    let next = with_app(|a| {
-        a.replay_toast.push_output_event(
-            a.gfx.ui(),
-            &tokens,
-            &ev,
-            cfg.media.replay_toast_secs,
-            game_active,
-            thumb,
-        )
-    })
-    .flatten();
-    arm_toast_timer(next);
-}
-
-pub fn tick_replay_toast() {
-    let cfg = config();
-    let tokens = aether_types::DesignTokens::from_config(&cfg);
-    let next = with_app(|a| a.replay_toast.tick(a.gfx.ui(), &tokens)).flatten();
-    arm_toast_timer(next);
-}
-
-pub fn pump_replay_toast() {
-    let cfg = config();
-    let tokens = aether_types::DesignTokens::from_config(&cfg);
-    let pumped = with_app(|a| a.replay_toast.pump(a.gfx.ui(), &tokens));
-    let Some((actions, next)) = pumped else { return };
-    arm_toast_timer(next);
-    for act in actions {
-        match act {
-            crate::replay_toast::ReplayToastAction::CopyFile(path) => copy_file(path, "replay"),
-            crate::replay_toast::ReplayToastAction::Reveal(path) => {
-                open_in_manager(None, path, true);
-            }
-            crate::replay_toast::ReplayToastAction::LocalSend(path) => {
-                let exe = config().localsend_exe.clone();
-                shared().run_shell(move || {
-                    aether_connectivity::send_file_with_localsend(&exe, &path)
-                        .map(|_| "Handed replay to LocalSend".into())
-                });
-            }
-        }
-    }
-}
-
-pub fn retarget_replay_toasts() {
-    let cfg = config();
-    let tokens = aether_types::DesignTokens::from_config(&cfg);
-    let game_active = shared().game.lock().active_game.is_some();
-    with_app(|a| a.replay_toast.retarget_if_open(a.gfx.ui(), &tokens, game_active));
 }
 
 pub fn set_bar_toast(text: String, ok: bool) {
@@ -2580,10 +2322,8 @@ pub fn tray_command(cmd: TrayCommand) {
         TrayCommand::Launcher => launcher_window::show(""),
         TrayCommand::Lens => launch_lens("--lens"),
         TrayCommand::ColorPick => launch_lens("--pick"),
-        TrayCommand::Dock => crate::dock::toggle(),
+        TrayCommand::Dock => toggle_dock(),
         TrayCommand::Hub(tab) => open_hub_tab(tab),
-        TrayCommand::Overlay => overlay_window::toggle(),
-        TrayCommand::SaveReplay => obs_save_replay(true),
         TrayCommand::CycleTheme => cycle_theme(),
         TrayCommand::OpenConfig => open_config(),
         TrayCommand::ReloadConfig => reload_config(),
@@ -2655,16 +2395,11 @@ pub fn maybe_discovery_hint() {
     if with_app(|a| std::mem::replace(&mut a.bar.shared.discovery_hinted, true)) != Some(false) {
         return;
     }
-    set_bar_toast("Make AetherShell your desktop from the tray menu".into(), true);
+    set_bar_toast("Make Snow your desktop from the tray menu".into(), true);
 }
 
 pub fn bar_edge() -> BarEdge {
     shared().config.lock().edge
-}
-
-/// Applies an edit to the OBS section and persists it.
-pub fn edit_obs(f: impl FnOnce(&mut ObsConfig)) {
-    edit_config(|c| f(&mut c.obs));
 }
 
 /// Arms one-shot bar timer `id` after `delay` (re-arming replaces it).
@@ -2696,16 +2431,6 @@ pub fn record_timer_fire(id: usize) {
 #[cfg(debug_assertions)]
 pub fn timer_fires(id: usize) -> u32 {
     TIMER_FIRES[timer_slot(id)].load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// One breathing step of the recording square.
-pub fn rec_pulse_tick() {
-    with_app(|a| {
-        a.bar.shared.rec_pulse_armed = false;
-        a.bar.shared.rec_pulse.advance();
-    });
-    // The paint re-arms the next step while recording is still on screen.
-    invalidate_bars();
 }
 
 // ---- Game focus pacing -----------------------------------------------------------------------
@@ -2810,10 +2535,29 @@ pub fn refresh_game_focus(fg: HWND) {
     }
     refresh_live_slot(fg);
     update_suspension();
-    maybe_uipi_hint(fg);
     if focus == worker::GAME_FOCUS_NONE {
+        maybe_uipi_hint(fg);
         maybe_flush_quiet();
     }
+}
+
+/// Guard the target of an explicit panel request, even on a monitor without a bar.
+pub fn game_on_panel_monitor(anchor: aether_ui::Anchor) -> bool {
+    if shared().game_focus() == worker::GAME_FOCUS_NONE {
+        return false;
+    }
+    // SAFETY: monitor queries only, using the popover's physical anchor.
+    let target = unsafe {
+        match anchor {
+            aether_ui::Anchor::Above(r) | aether_ui::Anchor::Below(r) => MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST),
+            aether_ui::Anchor::Point(x, y) => windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+        }
+    };
+    covers_panel(GAME_MONITOR.get(), target.0 as isize)
+}
+
+fn covers_panel(game: isize, target: isize) -> bool {
+    game == 0 || target == 0 || game == target
 }
 
 fn monitor_of(hwnd: HWND) -> HMONITOR {
@@ -2856,15 +2600,11 @@ pub fn set_slot_suspended(hwnd: HWND, on: bool) {
             }
         });
         if all {
-            for id in [TIMER_CLOCK, TIMER_REC_PULSE, TIMER_COALESCE, TIMER_BAR_TIP] {
+            for id in [TIMER_CLOCK, TIMER_COALESCE, TIMER_BAR_TIP] {
                 stop_timer(bar, id);
             }
             stop_bar_frames();
-            with_app(|a| {
-                a.bar.shared.rec_pulse_armed = false;
-                a.bar.shared.rec_pulse.reset();
-                a.bar.shared.animating = false;
-            });
+            with_app(|a| a.bar.shared.animating = false);
         }
     } else {
         // Repaint once on exit and restart the clock.
@@ -2916,7 +2656,6 @@ fn card_kind(kind: aether_system::folder_watch::DropKind) -> CaptureKind {
     match kind {
         DropKind::Screenshot => CaptureKind::Screenshot,
         DropKind::Download => CaptureKind::Download,
-        DropKind::Recording => CaptureKind::Recording,
     }
 }
 
@@ -2929,7 +2668,7 @@ fn thumb_key(path: &str, epoch: u64) -> u64 {
     h.finish()
 }
 
-/// Single router for a landed screenshot, download or recording.
+/// Single router for a landed screenshot or download.
 pub fn on_capture(ev: worker::CaptureNotification) {
     use aether_system::folder_watch::DropKind;
     let kind = ev.event.kind;
@@ -3098,9 +2837,6 @@ fn open_captures_at(anchor: &BarAnchor) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarMenuCmd {
-    ToggleRecord,
-    SaveReplay,
-    Overlay,
     CopyLatest,
     RevealLatest,
     OpenShots,
@@ -3112,12 +2848,10 @@ pub enum BarMenuCmd {
     /// Quick Action preference: hide the pill.
     QuickNone,
     CustomizeBar,
+    Displays,
 }
 
-const BAR_MENU: [BarMenuCmd; 16] = [
-    BarMenuCmd::ToggleRecord,
-    BarMenuCmd::SaveReplay,
-    BarMenuCmd::Overlay,
+const BAR_MENU: [BarMenuCmd; 14] = [
     BarMenuCmd::CopyLatest,
     BarMenuCmd::RevealLatest,
     BarMenuCmd::OpenShots,
@@ -3131,6 +2865,7 @@ const BAR_MENU: [BarMenuCmd; 16] = [
     BarMenuCmd::QuickKind(QuickActionKind::Notes),
     BarMenuCmd::QuickNone,
     BarMenuCmd::CustomizeBar,
+    BarMenuCmd::Displays,
 ];
 
 /// Check mark glyph of the current Quick Action preference.
@@ -3142,20 +2877,6 @@ fn bar_menu_id(cmd: BarMenuCmd) -> ActionId {
 
 pub fn bar_menu_command(id: ActionId) -> Option<BarMenuCmd> {
     BAR_MENU.get(id.0.checked_sub(BAR_MENU_BASE)? as usize).copied()
-}
-
-/// OBS pill menu; rows that would do nothing are hidden.
-pub fn obs_menu_entries(obs: &ObsSnapshot, overlay_on: bool) -> Vec<MenuEntry> {
-    let item = |cmd, label: &str| MenuEntry::action(bar_menu_id(cmd), label);
-    let mut v = Vec::new();
-    if obs.running {
-        v.push(item(BarMenuCmd::ToggleRecord, if obs.recording { "Stop recording" } else { "Start recording" }));
-    }
-    if obs.replay_active {
-        v.push(item(BarMenuCmd::SaveReplay, "Save replay"));
-    }
-    v.push(item(BarMenuCmd::Overlay, if overlay_on { "Hide input overlay" } else { "Input overlay" }));
-    v
 }
 
 /// Shots pill menu.
@@ -3189,6 +2910,7 @@ pub fn quick_menu_entries(pref: &QuickActionPref) -> Vec<MenuEntry> {
     }
     v.push(item(BarMenuCmd::QuickNone, "None", pref.is_hidden()));
     v.push(MenuEntry::Separator);
+    v.push(item(BarMenuCmd::Displays, "Displays & corners\u{2026}", false));
     v.push(item(BarMenuCmd::CustomizeBar, "Customize bar\u{2026}", false));
     v
 }
@@ -3236,13 +2958,11 @@ fn set_quick_pref(pref: QuickActionPref) {
 
 pub fn run_bar_menu(cmd: BarMenuCmd) {
     match cmd {
-        BarMenuCmd::ToggleRecord => obs_toggle_record(true),
-        BarMenuCmd::SaveReplay => obs_save_replay(true),
-        BarMenuCmd::Overlay => overlay_window::toggle(),
         BarMenuCmd::OpenShots => open_captures(),
         BarMenuCmd::QuickAuto => set_quick_pref(QuickActionPref::Auto),
         BarMenuCmd::QuickKind(kind) => set_quick_pref(QuickActionPref::pinned(kind)),
         BarMenuCmd::QuickNone => set_quick_pref(QuickActionPref::None),
+        BarMenuCmd::Displays => crate::settings_window::open_section("displays"),
         BarMenuCmd::CustomizeBar => crate::settings_window::open_section(crate::settings_window::SettingsSection::TopBar),
         BarMenuCmd::CopyLatest | BarMenuCmd::RevealLatest | BarMenuCmd::SearchLatest => {
             let Some(path) = latest_shot() else {
@@ -3258,8 +2978,19 @@ pub fn run_bar_menu(cmd: BarMenuCmd) {
     }
 }
 
+/// Suppress passive hints only. Explicit clicks and key commands still work.
+pub fn hover_hints_allowed() -> bool {
+    !shared().aether_quiet() && shared().game_focus() == worker::GAME_FOCUS_NONE
+}
+
 /// Shows the bar tooltip for the hovered pill once its delay has passed.
 pub fn sync_bar_tip() {
+    if !hover_hints_allowed() || crate::today::is_open() || crate::control_center::is_open() || crate::background_apps::is_open()
+        || crate::sound_flyout::is_open() || crate::keyboard_flyout::is_open() || crate::quick_captures::is_open()
+        || crate::gaming_flyout::is_open() || crate::ai_flyout::is_open() {
+        with_app(|a| { a.hub_tooltip.state.clear(); a.hub_tooltip.hide(); });
+        return;
+    }
     let tokens = tokens();
     let side = if bar_edge() == BarEdge::Bottom { TipSide::Above } else { TipSide::Below };
     with_app(|a| {
@@ -3304,64 +3035,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_internal_off_keeps_every_open_external() {
-        use std::path::Path;
-        let dir = std::env::temp_dir();
-        assert_eq!(folder_route(false, &dir), OpenRoute::External);
-        assert_eq!(recycle_bin_route(false), OpenRoute::External);
-        assert_eq!(image_route(false, Path::new(r"C:\a.png"), false), OpenRoute::External);
-        assert_eq!(image_route(false, Path::new(r"C:\a.png"), true), OpenRoute::External);
-        assert_eq!(path_route(false, &dir), OpenRoute::External);
-        // The fresh-install default never routes anything to Aether Files / Photos.
-        assert!(!aether_types::Config::default().apps.files_internal);
-    }
-
-    #[test]
-    fn files_internal_on_routes_folders_bin_and_images() {
-        use aether_types::AppRole;
-        use std::ffi::OsString;
-        use std::path::Path;
-        let dir = std::env::temp_dir();
-        assert_eq!(folder_route(true, &dir), OpenRoute::Role(AppRole::Files, vec![dir.clone().into_os_string()]));
-        assert_eq!(folder_route(true, Path::new("")), OpenRoute::External);
-        assert_eq!(recycle_bin_route(true), OpenRoute::Role(AppRole::Files, vec![OsString::from("--recycle-bin")]));
-        let shot = Path::new(r"C:\My Shots\a & b.PNG");
-        assert_eq!(image_route(true, shot, false), OpenRoute::Role(AppRole::Photos, vec![shot.as_os_str().to_os_string()]));
-        assert_eq!(
-            image_route(true, shot, true),
-            OpenRoute::Role(AppRole::Photos, vec![shot.as_os_str().to_os_string(), OsString::from("--edit")])
-        );
-        // Videos are not images (they route through `video_route`); documents stay external.
-        for other in [r"C:\rec.mp4", r"C:\notes.txt", r"C:\noext"] {
-            assert_eq!(image_route(true, Path::new(other), false), OpenRoute::External, "{other}");
+    fn folder_opener_is_a_display_name() {
+        for fm in ["explorer.exe", "FPilot.exe", "auto"] {
+            let cfg = Config { preferred_file_manager: fm.into(), ..Default::default() };
+            let name = folder_opener_name(&cfg);
+            assert!(!name.is_empty() && !name.to_ascii_lowercase().ends_with(".exe"), "{fm}: {name}");
         }
-        assert_eq!(path_route(true, &dir), folder_route(true, &dir));
-        assert_eq!(path_route(true, shot), image_route(true, shot, false));
-        for ext in PHOTOS_EXTENSIONS {
-            assert!(ext.starts_with('.') && is_photo_path(Path::new(&format!("x{}", ext.to_uppercase()))), "{ext}");
-        }
-    }
-
-    #[test]
-    fn videos_route_to_aether_video_only_with_files_internal() {
-        use aether_types::AppRole;
-        use std::path::Path;
-        let rec = Path::new(r"C:\Captures\OBS 2026-12-04 & clip.MKV");
-        assert_eq!(video_route(rec, true), OpenRoute::Role(AppRole::Video, vec![rec.as_os_str().to_os_string()]));
-        assert_eq!(video_route(rec, false), OpenRoute::External, "off by default: Windows' player");
-        assert_eq!(path_route(true, rec), video_route(rec, true));
-        assert_eq!(path_route(false, rec), OpenRoute::External);
-        for other in [r"C:\a.png", r"C:\a.srt", r"C:\noext", r"C:\a.mp4.txt"] {
-            assert_eq!(video_route(Path::new(other), true), OpenRoute::External, "{other}");
-        }
-        let shot = Path::new(r"C:\shot.png");
-        assert_eq!(path_route(true, shot), image_route(true, shot, false), "images still go to Photos");
-        assert_eq!(VIDEO_EXTENSIONS, [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".asf", ".ts", ".m2ts"]);
-        for ext in VIDEO_EXTENSIONS {
-            assert!(is_video_path(Path::new(&format!("x{}", ext.to_uppercase()))), "{ext}");
-            assert!(!PHOTOS_EXTENSIONS.contains(&ext), "{ext} is not a photo type");
-        }
-        assert!(!aether_types::Config::default().apps.files_internal);
     }
 
     #[test]
@@ -3402,12 +3081,6 @@ mod tests {
                 })
                 .collect()
         };
-        let off = ObsSnapshot::default();
-        assert_eq!(labels(obs_menu_entries(&off, false)), ["Input overlay"]);
-        let rec = ObsSnapshot { running: true, recording: true, replay_active: true, ..Default::default() };
-        assert_eq!(labels(obs_menu_entries(&rec, true)), ["Stop recording", "Save replay", "Hide input overlay"]);
-        let idle = ObsSnapshot { running: true, ..Default::default() };
-        assert_eq!(labels(obs_menu_entries(&idle, false)), ["Start recording", "Input overlay"]);
         assert_eq!(labels(shots_menu_entries(true)), ["Copy latest", "Reveal latest", "Open Screenshots", "Search latest"]);
         assert_eq!(labels(shots_menu_entries(false)), ["Open Screenshots"]);
         for cmd in BAR_MENU {
@@ -3456,8 +3129,36 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            ["Auto (most used)", "Screenshots", "Screen Lens", "Clipboard", "Files", "Media", "Notes", "None", "Customize bar\u{2026}"]
+            ["Auto (most used)", "Screenshots", "Screen Lens", "Clipboard", "Files", "Media", "Notes", "None", "Displays & corners\u{2026}", "Customize bar\u{2026}"]
         );
+    }
+
+    #[test]
+    fn gestures_recover_on_slow_identity_lookup_without_polling_for_unplugged_displays() {
+        let mut cfg = Config::default();
+        cfg.dock.enabled = true;
+        cfg.dock.displays = vec!["right".into()];
+        let mut screen = appbar::MonitorInfo::default();
+        screen.monitor.name = "DISPLAY1".into();
+        assert!(!display_ids_ready(&cfg, &[]));
+        assert!(!display_ids_ready(&cfg, &[screen.clone()]));
+        screen.device_path = Some("left".into());
+        assert!(display_ids_ready(&cfg, &[screen.clone()]));
+        cfg.dock.displays.clear();
+        cfg.dock.lock_position = true;
+        screen.device_path = None;
+        assert!(!display_ids_ready(&cfg, &[screen.clone()]), "a lock waits for the stable id");
+        cfg.dock.enabled = false;
+        assert!(display_ids_ready(&cfg, &[screen.clone()]));
+        cfg.hot_corners.enabled = true;
+        cfg.hot_corners.overrides.push(aether_types::DisplayCorners {
+            display: "left".into(), actions: [aether_types::CornerAction::Today; 4],
+        });
+        assert!(!display_ids_ready(&cfg, &[screen.clone()]));
+        screen.device_path = Some("left".into());
+        assert!(display_ids_ready(&cfg, &[screen]));
+        assert!(covers_panel(2, 2) && covers_panel(0, 1));
+        assert!(!covers_panel(2, 1));
     }
 
     #[test]
@@ -3491,10 +3192,10 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn timer_fires_are_counted_per_id() {
-        let before = timer_fires(TIMER_REC_PULSE);
-        record_timer_fire(TIMER_REC_PULSE);
-        record_timer_fire(TIMER_REC_PULSE);
-        assert_eq!(timer_fires(TIMER_REC_PULSE), before + 2);
+        let before = timer_fires(TIMER_COALESCE);
+        record_timer_fire(TIMER_COALESCE);
+        record_timer_fire(TIMER_COALESCE);
+        assert_eq!(timer_fires(TIMER_COALESCE), before + 2);
     }
 
     #[test]

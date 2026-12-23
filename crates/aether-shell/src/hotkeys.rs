@@ -17,13 +17,10 @@ pub enum Hotkey {
     AiUsage,
     Audio,
     Gaming,
-    Obs,
-    Overlay,
     Files,
-    Schedule,
+    Today,
     Network,
     Captures,
-    SaveReplay,
     Lens,
     ColorPick,
     Dock,
@@ -79,13 +76,10 @@ pub fn bindings_with_hotkeys(launcher: &str, lens: &str, dock: &str) -> Vec<Bind
         (Hotkey::AiUsage, "Ctrl+Alt+A", ctrl_alt, b'A' as u16),
         (Hotkey::Audio, "Ctrl+Alt+V", ctrl_alt, b'V' as u16),
         (Hotkey::Gaming, "Ctrl+Alt+G", ctrl_alt, b'G' as u16),
-        (Hotkey::Obs, "Ctrl+Alt+O", ctrl_alt, b'O' as u16),
-        (Hotkey::Overlay, "Ctrl+Alt+K", ctrl_alt, b'K' as u16),
         (Hotkey::Files, "Ctrl+Alt+F", ctrl_alt, b'F' as u16),
-        (Hotkey::Schedule, "Ctrl+Alt+C", ctrl_alt, b'C' as u16),
+        (Hotkey::Today, "Ctrl+Alt+C", ctrl_alt, b'C' as u16),
         (Hotkey::Network, "Ctrl+Alt+N", ctrl_alt, b'N' as u16),
         (Hotkey::Captures, "Ctrl+Alt+S", ctrl_alt, b'S' as u16),
-        (Hotkey::SaveReplay, "Ctrl+Alt+R", ctrl_alt, b'R' as u16),
         (Hotkey::Lens, lens_label.as_str(), lens_m, lens_v),
         (Hotkey::ColorPick, "Win+Alt+C", win_alt, b'C' as u16),
         (Hotkey::Dock, dock_label.as_str(), dock_m, dock_v),
@@ -203,7 +197,7 @@ mod tests {
     #[test]
     fn ids_and_combos_are_unique_and_alt_tab_is_never_bound() {
         let b = bindings("garbage");
-        assert_eq!(b.len(), 21);
+        assert_eq!(b.len(), 18);
         assert_eq!(b[0].label, "Alt+Space");
         for (i, x) in b.iter().enumerate() {
             assert!(x.vk != VK_TAB.0);
@@ -224,13 +218,10 @@ mod tests {
                 Hotkey::AiUsage,
                 Hotkey::Audio,
                 Hotkey::Gaming,
-                Hotkey::Obs,
-                Hotkey::Overlay,
                 Hotkey::Files,
-                Hotkey::Schedule,
+                Hotkey::Today,
                 Hotkey::Network,
                 Hotkey::Captures,
-                Hotkey::SaveReplay,
             ]
         );
     }
@@ -240,9 +231,7 @@ mod tests {
         let b = bindings("Alt+Space");
         let label = |k| b.iter().find(|b| b.key == k).map(|b| b.label.as_str());
         assert_eq!(label(Hotkey::AiUsage), Some("Ctrl+Alt+A"));
-        assert_eq!(label(Hotkey::Overlay), Some("Ctrl+Alt+K"));
-        assert_eq!(label(Hotkey::Schedule), Some("Ctrl+Alt+C"));
-        assert_eq!(label(Hotkey::SaveReplay), Some("Ctrl+Alt+R"));
+        assert_eq!(label(Hotkey::Today), Some("Ctrl+Alt+C"));
         for x in b.iter().filter(|b| b.label != "Alt+Space") {
             let (mods, vk) = parse(&x.label).unwrap();
             assert_eq!((mods, vk), (x.mods, x.vk), "{}", x.label);

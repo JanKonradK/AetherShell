@@ -35,8 +35,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_InvokePatternId, UIA_NamePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+    FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible,
 };
 use windows_core::BOOL;
 
@@ -44,6 +43,8 @@ use windows_core::BOOL;
 pub const TIMEOUT: Duration = Duration::from_millis(500);
 /// Snapshot wait budget (allows cold COM/UIA start without wedging `busy`).
 pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long a user action (invoke, bounds) waits for an in-flight snapshot to release the worker.
+pub const ACTION_WAIT: Duration = SNAPSHOT_TIMEOUT;
 /// Largest `IconSnapshot` accepted (bytes).
 pub const MAX_ICON_BYTES: usize = 64 * 1024;
 /// Largest icon edge accepted (pixels).
@@ -362,6 +363,7 @@ pub fn append_running_overflow(
         if lower.is_empty()
             || !running_exes.contains(&lower)
             || seen_exes.contains(&lower)
+            || items.iter().any(|it| matches_app(&it.name, rec.tooltip.as_deref().unwrap_or(""), Some(base)))
             || TRAY_NOISE_EXES.iter().any(|n| *n == lower)
         {
             continue;
@@ -391,44 +393,60 @@ pub fn append_running_overflow(
     }
 }
 
-/// Brings a visible (or minimized) top-level window belonging to `exe_name` to the foreground.
+/// Restores a visible, minimized or tray-hidden top-level window belonging to `exe_name` to the foreground.
 /// Used as a safe direct-activation fallback for overflow tray apps whose UIA button isn't live.
 pub fn focus_tray_app(exe_name: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::*;
     let census = crate::census::Census::capture();
     let pids: HashSet<u32> = census.pids_named(exe_name).collect();
-    if pids.is_empty() {
+    if pids.is_empty() || matches!(exe_stem(exe_name).as_str(), "powershell" | "pwsh" | "cmd" | "conhost") {
         return false;
     }
     struct Search {
         pids: HashSet<u32>,
-        found: Option<HWND>,
+        found: Option<(u8,HWND,u32)>,
     }
-    unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+    unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> BOOL {
         let st = &mut *(lp.0 as *mut Search);
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if st.pids.contains(&pid) && IsWindowVisible(hwnd).as_bool() {
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_ok() && (r.right - r.left > 40 && r.bottom - r.top > 40) {
-                st.found = Some(hwnd);
-                return BOOL(0);
-            }
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if !st.pids.contains(&pid) || GetWindowTextLengthW(h)==0
+            || GetWindow(h,GW_OWNER).is_ok_and(|owner| !owner.is_invalid()) { return BOOL(1); }
+        let style = GetWindowLongW(h,GWL_STYLE) as u32;
+        let ex = GetWindowLongW(h,GWL_EXSTYLE) as u32;
+        let mut r = RECT::default();
+        if style & WS_CHILD.0 != 0 || ex & (WS_EX_TOOLWINDOW.0|WS_EX_NOACTIVATE.0)!=0
+            || GetWindowRect(h,&mut r).is_err() || r.right-r.left < 100 || r.bottom-r.top < 80
+            || crate::windows_ctl::is_cloaked(h) { return BOOL(1); }
+        let visible = IsWindowVisible(h).as_bool();
+        let app = ex & WS_EX_APPWINDOW.0 != 0;
+        if !visible && !app && (style & WS_CAPTION.0 != WS_CAPTION.0 || style & WS_SYSMENU.0 == 0) {
+            return BOOL(1);
         }
+        let score = 2*u8::from(visible)+u8::from(app);
+        if st.found.is_none_or(|(best,_,_)| score>best) { st.found=Some((score,h,pid)); }
         BOOL(1)
     }
     let mut st = Search { pids, found: None };
-    // SAFETY: standard EnumWindows with stack state pointer that outlives the call.
+    // SAFETY: EnumWindows runs synchronously. Check the owning PID again before showing.
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut st as *mut Search as isize));
-        if let Some(h) = st.found {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindowAsync(h, SW_RESTORE);
+        let Some((_,h,pid))=st.found else {return false};
+        let mut now=0;
+        GetWindowThreadProcessId(h,Some(&mut now));
+        if now!=pid {return false;}
+        if IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() {
+            let _ = ShowWindowAsync(h,if IsIconic(h).as_bool(){SW_RESTORE}else{SW_SHOW});
+            for _ in 0..15 {
+                if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool(){break;}
+                std::thread::sleep(Duration::from_millis(16));
             }
-            let _ = SetForegroundWindow(h);
-            return true;
         }
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool(){return false;}
+        let popup = GetLastActivePopup(h);
+        let target = if IsWindowVisible(popup).as_bool(){popup}else{h};
+        SetForegroundWindow(target).as_bool() || GetForegroundWindow()==target
     }
-    false
 }
 
 /// One Probe T row: no names or tooltips, only structure.
@@ -487,15 +505,26 @@ impl TrayWorker {
         snapshot_inner(find_tray, self, timeout)
     }
 
-    /// Clicks the item through UIA `InvokePattern`.
+    /// Like [`Self::request`], but a user action waits up to [`ACTION_WAIT`] for an in-flight
+    /// snapshot to finish instead of failing at once (a click right after the popover opens
+    /// otherwise races the first read). Call only off the UI thread.
+    fn request_patient<T>(&self, make: impl FnOnce(SyncSender<T>) -> Req, timeout: Duration) -> Option<T> {
+        let deadline = std::time::Instant::now() + ACTION_WAIT;
+        while self.busy.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.request(make, timeout)
+    }
+
+    /// Clicks the item through UIA `InvokePattern` (waits briefly for a busy worker).
     pub fn invoke(&self, key: u64) -> Result<(), String> {
-        self.request(|tx| Req::Invoke(key, tx), TIMEOUT)
+        self.request_patient(|tx| Req::Invoke(key, tx), TIMEOUT)
             .unwrap_or_else(|| Err("The tray didn't respond".into()))
     }
 
-    /// Current screen rect of the item (last known rect when the worker is busy).
+    /// Current screen rect of the item (last known rect when the worker stays busy).
     pub fn bounds(&self, key: u64) -> Option<RECT> {
-        self.request(|tx| Req::Bounds(key, tx), TIMEOUT)
+        self.request_patient(|tx| Req::Bounds(key, tx), TIMEOUT)
             .flatten()
             .or_else(|| self.rects.lock().get(&key).copied())
     }
@@ -624,6 +653,8 @@ impl Uia {
     /// Buttons under the taskbar and the overflow island, with their elements.
     fn buttons(&self, tray: HWND) -> Vec<(UiaButton, IUIAutomationElement)> {
         let mut out = Vec::new();
+        // A collapsed taskbar omits the XAML tree from its accessible descendants.
+        // Query the content bridge directly when that happens.
         let mut roots = vec![(tray, TrayRoot::Taskbar)];
         roots.extend(find_overflow().map(|h| (h, TrayRoot::Overflow)));
         for (hwnd, root) in roots {
@@ -633,7 +664,93 @@ impl Uia {
                 }
             });
         }
+        if !out.iter().any(|(b,_)| b.root==TrayRoot::Taskbar && b.class_name.starts_with("SystemTray.")) {
+            // SAFETY: direct child lookup on Explorer's taskbar.
+            if let Ok(bridge) = unsafe { FindWindowExW(Some(tray),None,w!("Windows.UI.Composition.DesktopWindowContentBridge"),None) } {
+                self.walk(bridge,TrayRoot::Taskbar,|ct,b,e| {
+                    if ct==UIA_ButtonControlTypeId.0 && !out.iter().any(|(old,_)|old==&b) { out.push((b,e)); }
+                });
+            }
+        }
         out
+    }
+}
+
+/// Resolve against live buttons, never an old screen position or list index.
+fn matches_app(label: &str, name: &str, exe: Option<&str>) -> bool {
+    let candidate = norm(label);
+    let name = norm(name);
+    if candidate.is_empty() {return false;}
+    if candidate == name {return true;}
+    let stem = exe.map(exe_stem).unwrap_or_default();
+    let alias = match stem.as_str() {
+        "taskmgr" => "taskmanager",
+        "localsendapp" => "localsend",
+        "lghubsystemtray" => "ghub",
+        _ => &stem,
+    };
+    (alias.len()>=3 && candidate.starts_with(alias)) ||
+        (name.len()>=4 && label.lines().next().is_some_and(|line| norm(line)==name))
+}
+
+/// Called on a COM-initialized worker. None on success, or a fresh point for a context click.
+pub fn live_action(name:&str, exe:Option<&str>, menu:bool) -> Result<Option<(i32,i32)>,String> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor,WindowFromPoint,GA_ROOT};
+    let missing = || "No live tray button found. Check the Windows tray.".to_string();
+    let uia = Uia::create().ok_or_else(missing)?;
+    let tray = find_tray().ok_or_else(missing)?;
+    let mut expanded=false;
+    for attempt in 0..8 {
+        if attempt>0 {std::thread::sleep(Duration::from_millis(85));}
+        let buttons = uia.buttons(tray);
+        let mut found = buttons.iter().filter(|(b,_)|is_tray_button(b) && matches_app(&b.name,name,exe));
+        if let Some((b,e)) = found.next() {
+            if found.next().is_some(){return Err("Several icons match. Choose one in the Windows tray.".into());}
+            if !menu {
+                // SAFETY: fresh element on the owning COM thread. Invoke only once.
+                unsafe { e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .and_then(|p|p.Invoke()) }.map_err(|_|missing())?;
+                return Ok(None);
+            }
+            // SAFETY: never redirect a menu click to a window covering Explorer.
+            let r = b.rect;
+            let pt=windows::Win32::Foundation::POINT{x:r.left+(r.right-r.left)/2,y:r.top+(r.bottom-r.top)/2};
+            let root=unsafe{GetAncestor(WindowFromPoint(pt),GA_ROOT)};
+            let expected=if b.root==TrayRoot::Overflow {find_overflow()}else{Some(tray)};
+            if !rect_empty(&r) && !root.is_invalid() && Some(root)==expected {return Ok(Some((pt.x,pt.y)));}
+            if b.root == TrayRoot::Taskbar {
+                // AppBar auto-hide may leave this button outside the desktop. Use
+                // the provider directly instead of clamping a click to a screen edge.
+                if let Ok(provider) = windows::core::Interface::cast::<windows::Win32::UI::Accessibility::IUIAutomationElement3>(e) {
+                    // SAFETY: the live target was resolved on this COM thread.
+                    if unsafe {provider.ShowContextMenu()}.is_ok() {return Ok(None);}
+                }
+            }
+        }
+        if !expanded && !find_overflow().is_some_and(|h|unsafe{IsWindowVisible(h).as_bool()}) {
+            if let Some((_,e))=buttons.iter().find(|(b,_)|b.root==TrayRoot::Taskbar &&
+                b.automation_id.as_ref()=="SystemTrayIcon" && b.class_name.as_ref()=="SystemTray.NormalButton"
+                && b.name.trim().eq_ignore_ascii_case("Show hidden icons")) {
+                expanded=true;
+                // SAFETY: the live Explorer overflow disclosure, not a notification icon.
+                unsafe{e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .and_then(|p|p.Invoke())}.map_err(|_|missing())?;
+            }
+        }
+    }
+    Err(missing())
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    #[test]
+    fn resolves_dynamic_tooltips_without_matching_an_unrelated_icon() {
+        assert!(matches_app("Task Manager\nCPU 3%", "Task Manager",Some("Taskmgr.exe")));
+        assert!(matches_app(" LocalSend","LocalSend",Some("localsend_app.exe")));
+        assert!(matches_app("G HUB Logitech G HUB","G HUB",Some("lghub_system_tray.exe")));
+        assert!(!matches_app("Other app","ShareX", Some("ShareX.exe")));
+        assert!(!matches_app("","", None));
     }
 }
 
@@ -682,18 +799,14 @@ fn run(rx: Receiver<Req>, busy: Arc<AtomicBool>, rects: Arc<Mutex<HashMap<u64, R
             Req::Probe(reply) => {
                 let mut rows = Vec::new();
                 if let (Some(uia), Some(tray)) = (&st.uia, find_tray()) {
-                    let mut roots = vec![(tray, TrayRoot::Taskbar)];
-                    roots.extend(find_overflow().map(|h| (h, TrayRoot::Overflow)));
-                    for (hwnd, root) in roots {
-                        uia.walk(hwnd, root, |ct, b, _| {
-                            rows.push(ProbeRow {
-                                root,
-                                control_type: ct,
-                                matched: is_tray_button(&b),
-                                class_name: b.class_name,
-                                automation_id: b.automation_id,
-                                rect: b.rect,
-                            });
+                    for (b, _) in uia.buttons(tray) {
+                        rows.push(ProbeRow {
+                            root: b.root,
+                            control_type: UIA_ButtonControlTypeId.0,
+                            matched: is_tray_button(&b),
+                            class_name: b.class_name,
+                            automation_id: b.automation_id,
+                            rect: b.rect,
                         });
                     }
                 }
@@ -712,16 +825,22 @@ fn take_snapshot(st: &mut WorkerState, rects: &Mutex<HashMap<u64, RECT>>) -> Tra
     let region = notify_region(tray);
     let buttons: Vec<UiaButton> = live.iter().map(|(b, _)| b.clone()).collect();
     let selected = select_buttons(&buttons, region.as_ref());
-    let chosen: Vec<UiaButton> = selected.into_iter().cloned().collect();
+    let chosen: Vec<UiaButton> = selected.into_iter()
+        .filter(|b| !b.name.trim().eq_ignore_ascii_case("Snow"))
+        .cloned().collect();
     let records = parse_notify_icon_settings(&read_notify_icon_settings(&mut st.icon_bytes));
     let mut items = join(&chosen, &records);
     let uia_count = items.len();
 
     // Supplement with live-running overflow apps from `NotifyIconSettings` (visible even while
     // Windows' overflow chevron flyout is closed).
-    let census = crate::census::Census::capture();
-    let running: HashSet<String> = census.procs().iter().map(|p| p.name.to_lowercase()).collect();
-    append_running_overflow(&mut items, &records, &running);
+    // When the overflow island is populated, its live list supersedes cached
+    // notification records. Mixing the two creates duplicate and retired icons.
+    if !chosen.iter().any(|b| b.root == TrayRoot::Overflow) {
+        let census = crate::census::Census::capture();
+        let running: HashSet<String> = census.procs().iter().map(|p| p.name.to_lowercase()).collect();
+        append_running_overflow(&mut items, &records, &running);
+    }
 
     if items.is_empty() {
         st.elements.clear();
@@ -1090,8 +1209,11 @@ mod tests {
         let running: HashSet<String> = ["discord.exe", "steam.exe", "explorer.exe"].into_iter().map(str::to_string).collect();
         append_running_overflow(&mut items, &records, &running);
         assert_eq!(items.len(), 2);
-        assert_eq!(&*items[1].name, "Steam");
         assert_eq!(items[1].exe.as_deref(), Some("Steam.exe"));
+        items[1].exe = None;
+        append_running_overflow(&mut items,&records,&running);
+        assert_eq!(items.len(),2,"a live tooltip without a registry match must not be duplicated");
+        assert_eq!(&*items[1].name, "Steam");
         assert!(!items[1].invokable);
     }
 

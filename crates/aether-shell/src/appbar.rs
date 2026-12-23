@@ -97,7 +97,7 @@ pub fn select(monitors: &[Monitor], target: &MonitorTarget) -> Option<usize> {
         MonitorTarget::Index(i) => (*i < monitors.len()).then_some(*i),
         MonitorTarget::Device(dev) => monitors.iter().position(|m| m.name.eq_ignore_ascii_case(dev)),
         // One bar per monitor comes from `plan_slots`; a single-slot caller uses the primary.
-        MonitorTarget::All => primary,
+        MonitorTarget::All | MonitorTarget::Selected(_) => primary,
     };
     wanted.or(primary).or((!monitors.is_empty()).then_some(0))
 }
@@ -110,6 +110,42 @@ pub struct MonitorInfo {
     pub monitor: Monitor,
     /// `DISPLAYCONFIG_TARGET_DEVICE_NAME::monitorDevicePath` (`\\?\DISPLAY#...`), when known.
     pub device_path: Option<String>,
+    pub friendly: String,
+    /// The only connected display of its model, so a saved id of that model means this one.
+    pub sole_model: bool,
+}
+
+/// EDID model (`DELA1B2`) of a `\\?\DISPLAY#DELA1B2#5&aa&0&UID1#{...}` device path. The
+/// instance part after it changes when a cable moves to another port or the GPU driver is reset.
+fn edid_model(path: &str) -> Option<&str> {
+    let mut parts = path.split('#');
+    let display = parts.next()?.to_ascii_uppercase().ends_with("DISPLAY");
+    parts.next().filter(|m| display && !m.is_empty())
+}
+
+impl MonitorInfo {
+    pub fn id(&self) -> &str {
+        self.device_path.as_deref().unwrap_or(&self.name)
+    }
+
+    /// `id` names this display: its device path, its GDI name, or its model when no other
+    /// connected display could be meant.
+    pub fn matches(&self, id: &str) -> bool {
+        self.id().eq_ignore_ascii_case(id)
+            || self.name.eq_ignore_ascii_case(id)
+            || self.sole_model
+                && edid_model(self.id()).zip(edid_model(id)).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
+    pub fn listed(&self, ids: &[String]) -> bool {
+        ids.iter().any(|id| self.matches(id))
+    }
+
+    pub fn actions(&self, cfg: &aether_types::HotCornersConfig) -> [aether_types::CornerAction; 4] {
+        cfg.overrides.iter().find(|o| self.matches(&o.display)).map_or(
+            [cfg.top_left, cfg.top_right, cfg.bottom_left, cfg.bottom_right], |o| o.actions,
+        )
+    }
 }
 
 impl std::ops::Deref for MonitorInfo {
@@ -123,12 +159,23 @@ impl std::ops::Deref for MonitorInfo {
 /// All displays with their device paths (ordered like [`enumerate`]).
 pub fn enumerate_info() -> Vec<MonitorInfo> {
     let paths = display_device_paths();
-    enumerate().into_iter().map(|monitor| with_device_path(monitor, &paths)).collect()
+    let mut list: Vec<MonitorInfo> = enumerate().into_iter().map(|monitor| with_device_path(monitor, &paths)).collect();
+    mark_sole_models(&mut list);
+    list
 }
 
-fn with_device_path(monitor: Monitor, paths: &[(String, String)]) -> MonitorInfo {
-    let device_path = paths.iter().find(|(gdi, _)| gdi.eq_ignore_ascii_case(&monitor.name)).map(|(_, p)| p.clone());
-    MonitorInfo { monitor, device_path }
+fn mark_sole_models(list: &mut [MonitorInfo]) {
+    let models: Vec<Option<String>> = list.iter().map(|m| edid_model(m.id()).map(str::to_ascii_uppercase)).collect();
+    for (m, model) in list.iter_mut().zip(&models) {
+        m.sole_model = model.is_some() && models.iter().filter(|o| *o == model).count() == 1;
+    }
+}
+
+fn with_device_path(monitor: Monitor, paths: &[(String, String, String)]) -> MonitorInfo {
+    let entry = paths.iter().find(|(gdi, ..)| gdi.eq_ignore_ascii_case(&monitor.name));
+    let device_path = entry.map(|(_, p, _)| p.clone());
+    let friendly = entry.map(|(_, _, f)| f.clone()).unwrap_or_default();
+    MonitorInfo { monitor, device_path, friendly, sole_model: false }
 }
 
 fn utf16_z(buf: &[u16]) -> String {
@@ -138,7 +185,7 @@ fn utf16_z(buf: &[u16]) -> String {
 
 /// `(GDI device name, monitorDevicePath)` of every active path. Empty when the display config
 /// can't be read (remote sessions, driver resets): callers then match by name and rect.
-fn display_device_paths() -> Vec<(String, String)> {
+fn display_device_paths() -> Vec<(String, String, String)> {
     let mut paths: Vec<DISPLAYCONFIG_PATH_INFO> = Vec::new();
     let mut modes: Vec<DISPLAYCONFIG_MODE_INFO> = Vec::new();
     // SAFETY: buffers are sized from `GetDisplayConfigBufferSizes` and re-sized on
@@ -165,7 +212,7 @@ fn display_device_paths() -> Vec<(String, String)> {
         if !ok {
             return Vec::new();
         }
-        let mut out: Vec<(String, String)> = Vec::with_capacity(paths.len());
+        let mut out: Vec<(String, String, String)> = Vec::with_capacity(paths.len());
         for p in &paths {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
             source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
@@ -182,8 +229,8 @@ fn display_device_paths() -> Vec<(String, String)> {
             }
             let (gdi, path) = (utf16_z(&source.viewGdiDeviceName), utf16_z(&target.monitorDevicePath));
             // Clone mode: one GDI source drives several targets; the first one names it.
-            if !gdi.is_empty() && !path.is_empty() && !out.iter().any(|(g, _)| g.eq_ignore_ascii_case(&gdi)) {
-                out.push((gdi, path));
+            if !gdi.is_empty() && !path.is_empty() && !out.iter().any(|(g, ..)| g.eq_ignore_ascii_case(&gdi)) {
+                out.push((gdi, path, utf16_z(&target.monitorFriendlyDeviceName)));
             }
         }
         out
@@ -192,7 +239,7 @@ fn display_device_paths() -> Vec<(String, String)> {
 
 /// Indices of the monitors that get a bar with `MonitorTarget::All`: every display with an area,
 /// duplicates (same rect) once, primary first, then left-to-right, top-to-bottom.
-fn all_indices(monitors: &[MonitorInfo]) -> Vec<usize> {
+pub fn all_indices(monitors: &[MonitorInfo]) -> Vec<usize> {
     let mut idx: Vec<usize> = Vec::with_capacity(monitors.len());
     for (i, m) in monitors.iter().enumerate() {
         let r = m.rect;
@@ -265,15 +312,42 @@ impl SlotPlan {
     }
 }
 
-/// Pure slot reconciler. Wanted monitors: every display for `All`, else the one [`select_info`]
-/// picks. Slots match in three passes: EDID device path, then GDI name, then identical rect; a
+/// Explicit selections never spill onto an unselected screen when a display disconnects.
+pub fn bar_indices(monitors: &[MonitorInfo], target: &MonitorTarget) -> Vec<usize> {
+    match target {
+        MonitorTarget::All => all_indices(monitors),
+        MonitorTarget::Selected(ids) => selection(monitors, ids, false),
+        other => select_info(monitors, other).into_iter().collect(),
+    }
+}
+
+/// Displays listed in `ids`. With `borrow` (the Windows taskbar is hidden) the primary display
+/// stands in while none of them is connected, so a screen is never left without any taskbar. The
+/// saved choice stays as it is and applies again once its display is back.
+pub fn selection(monitors: &[MonitorInfo], ids: &[String], borrow: bool) -> Vec<usize> {
+    let all = all_indices(monitors);
+    let listed: Vec<usize> = all.iter().copied().filter(|&i| monitors[i].listed(ids)).collect();
+    if listed.is_empty() && borrow && !ids.is_empty() {
+        return all.first().copied().into_iter().collect();
+    }
+    listed
+}
+
+/// The bar target to use now (see [`selection`]).
+pub fn effective_target(monitors: &[MonitorInfo], target: &MonitorTarget, borrow: bool) -> MonitorTarget {
+    match target {
+        MonitorTarget::Selected(ids) if borrow => {
+            MonitorTarget::Selected(selection(monitors, ids, true).into_iter().map(|i| monitors[i].id().to_owned()).collect())
+        }
+        t => t.clone(),
+    }
+}
+
+/// Pure slot reconciler. Slots match in three passes: EDID device path, then GDI name, then identical rect; a
 /// name/rect match is refused when both sides know different device paths (another panel on the
 /// same port).
 pub fn plan_slots(current: &[SlotKey], monitors: &[MonitorInfo], target: &MonitorTarget) -> SlotPlan {
-    let wanted: Vec<usize> = match target {
-        MonitorTarget::All => all_indices(monitors),
-        other => select_info(monitors, other).into_iter().collect(),
-    };
+    let wanted = bar_indices(monitors, target);
     let conflict = |s: &SlotKey, m: &MonitorInfo| match (&s.device_path, &m.device_path) {
         (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
         _ => false,
@@ -359,7 +433,7 @@ pub fn register(hwnd: HWND, callback: u32) -> bool {
 }
 
 /// Negotiates and reserves the edge (`ABM_QUERYPOS` + `ABM_SETPOS`); returns the granted rect.
-pub fn reserve(hwnd: HWND, mon: &Monitor, edge: BarEdge, height: i32) -> RECT {
+pub fn reserve(hwnd: HWND, mon: &Monitor, edge: BarEdge, height: i32, previous: Option<RECT>) -> RECT {
     let mut d = data(hwnd);
     d.uEdge = if edge == BarEdge::Top { ABE_TOP } else { ABE_BOTTOM };
     d.rc = edge_rect(mon.rect, edge, height);
@@ -367,7 +441,9 @@ pub fn reserve(hwnd: HWND, mon: &Monitor, edge: BarEdge, height: i32) -> RECT {
     unsafe {
         SHAppBarMessage(ABM_QUERYPOS, &mut d);
         d.rc = adjust_proposed(d.rc, mon.rect, edge, height);
-        SHAppBarMessage(ABM_SETPOS, &mut d);
+        if previous != Some(d.rc) {
+            SHAppBarMessage(ABM_SETPOS, &mut d);
+        }
     }
     d.rc
 }
@@ -435,7 +511,7 @@ mod tests {
     }
 
     fn info(name: &str, l: i32, w: i32, primary: bool, path: Option<&str>) -> MonitorInfo {
-        MonitorInfo { monitor: mon(name, l, w, primary), device_path: path.map(Into::into) }
+        MonitorInfo { monitor: mon(name, l, w, primary), device_path: path.map(Into::into), ..Default::default() }
     }
 
     const P1: &str = r"\\?\DISPLAY#DELA1B2#5&aa&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
@@ -449,7 +525,7 @@ mod tests {
             info(r"\\.\DISPLAY1", 2560, 1920, false, Some(P2)),
             info(r"\\.\DISPLAY2", 0, 2560, true, Some(P1)),
             mirror,
-            MonitorInfo { monitor: Monitor { rect: RECT::default(), ..mon("Z", 0, 0, false) }, device_path: None },
+            MonitorInfo { monitor: Monitor { rect: RECT::default(), ..mon("Z", 0, 0, false) }, ..Default::default() },
             info(r"\\.\DISPLAY4", -1920, 1920, false, None),
         ];
         let names: Vec<String> = select_all(&m).into_iter().map(|x| x.name.clone()).collect();
@@ -465,9 +541,59 @@ mod tests {
         assert_eq!(select_info(&m, &MonitorTarget::Device("gone".into())), Some(0), "falls back to primary");
         assert_eq!(select_info(&m, &MonitorTarget::Secondary), Some(1));
         assert_eq!(select_info(&m, &MonitorTarget::All), Some(0));
-        let paths = vec![(r"\\.\DISPLAY2".to_string(), P2.to_string())];
+        let paths = vec![(r"\\.\DISPLAY2".to_string(), P2.to_string(), "Panel".into())];
         assert_eq!(with_device_path(mon(r"\\.\display2", 0, 10, false), &paths).device_path.as_deref(), Some(P2));
         assert_eq!(with_device_path(mon(r"\\.\DISPLAY9", 0, 10, false), &paths).device_path, None);
+    }
+
+    #[test]
+    fn explicit_bars_can_park_and_reconnect_without_falling_back_to_primary() {
+        let a = info(r"\\.\DISPLAY1", 0, 2560, true, Some(P1));
+        let b = info(r"\\.\DISPLAY2", -1920, 1920, false, Some(P2));
+        let both = [a.clone(), b.clone()];
+        let slots = [SlotKey::of(&a), SlotKey::of(&b)];
+        let target = MonitorTarget::Selected(vec![P2.to_lowercase()]);
+        let plan = plan_slots(&slots, &both, &target);
+        assert_eq!(crate::app::home_controller(&plan), (vec![(0, 1)], vec![], vec![1]));
+        let plan = plan_slots(&slots, &both[..1], &target);
+        assert!(plan.keep.is_empty() && plan.create.is_empty());
+        assert_eq!(plan.remove, [0, 1]);
+        assert!(bar_indices(&both, &MonitorTarget::Selected(vec![])).is_empty());
+        let plan = plan_slots(&[], &both, &target);
+        assert_eq!(crate::app::home_controller(&plan), (vec![(0, 1)], vec![], vec![]));
+    }
+
+    #[test]
+    fn a_display_keeps_its_place_on_another_port_and_the_taskbar_never_vanishes() {
+        // The saved id carries UID2; the same panel came back as UID9.
+        let moved = P2.replace("UID2", "UID9");
+        let mut list = vec![info(r"\\.\DISPLAY1", 0, 2560, true, Some(P1)), info(r"\\.\DISPLAY2", -2560, 2560, false, Some(&moved))];
+        let saved = vec![P2.to_string()];
+        mark_sole_models(&mut list);
+        assert_eq!(selection(&list, &saved, false), [1]);
+        assert_eq!(bar_indices(&list, &MonitorTarget::Selected(saved.clone())), [1]);
+        assert!(!list[0].matches(P2));
+
+        // Two panels of one model are only told apart by the exact path.
+        let twin = info(r"\\.\DISPLAY3", 2560, 2560, false, Some(&P2.replace("UID2", "UID3")));
+        list.push(twin);
+        mark_sole_models(&mut list);
+        assert!(selection(&list, &saved, false).is_empty());
+        assert_eq!(selection(&list, &[moved], false), [1]);
+
+        // Unplugged: nothing next to the Windows taskbar, the primary display when it is hidden.
+        let one = &list[..1];
+        assert!(selection(one, &saved, false).is_empty());
+        assert_eq!(selection(one, &saved, true), [0]);
+        assert!(selection(one, &[], true).is_empty(), "choosing no display is a choice");
+        let target = MonitorTarget::Selected(saved);
+        assert_eq!(effective_target(one, &target, false), target);
+        assert_eq!(bar_indices(one, &effective_target(one, &target, true)), [0]);
+        assert_eq!(effective_target(one, &MonitorTarget::All, true), MonitorTarget::All);
+
+        for id in ["", "gone", r"\\.\DISPLAY1", "a#b", r"\\?\DISPLAY##x"] {
+            assert_eq!(edid_model(id), None, "{id}");
+        }
     }
 
     #[test]

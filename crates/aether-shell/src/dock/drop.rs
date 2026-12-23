@@ -1,7 +1,7 @@
 //! External OLE drops onto the Dock (`WM_APP_DOCK_DROP`).
 //!
-//! Zones published to `ole_drop` after every layout: gaps between pinned tiles (drop an
-//! `.exe` / `.lnk` / `.url` there to keep it in the Dock at that index), app tiles (files open
+//! Zones published to `ole_drop` after every layout: gaps between the pinned apps that are not open
+//! (drop an `.exe` / `.lnk` / `.url` there to keep it in the Dock at that place), app tiles (files open
 //! with that app; hovering a running app for 600 ms brings it forward — "spring-loading"), and
 //! Trash (files move to the Recycle Bin on a worker). Gap zones are listed first, so their edges
 //! win over the tiles they overlap.
@@ -21,7 +21,7 @@ pub const SPRING_LOAD: Duration = Duration::from_millis(600);
 /// What a published zone stands for (`DropZone::slot` indexes the target list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoneTarget {
-    /// Pinned insertion index (0 = right after the Apps tile).
+    /// Index in `dock.pin_apps` (`usize::MAX` = last).
     Gap(usize),
     Tile(TileKey),
 }
@@ -46,16 +46,15 @@ pub fn zones(g: &DockGeom, origin: (i32, i32), takes_files: impl Fn(TileKey) -> 
     let mut zones = Vec::new();
     let mut targets = Vec::new();
     let slot = g.slot();
-    let pinned: Vec<f32> = g.tiles.iter().filter(|(t, _)| t.section == Section::Pinned && t.key.is_app()).map(|(_, m)| *m).collect();
-    let after_apps = g.tiles.first().map(|(_, m)| m + slot);
-    let mut bounds: Vec<f32> = pinned.clone();
-    match (pinned.last(), after_apps) {
-        (Some(last), _) => bounds.push(last + slot),
-        (None, Some(a)) => bounds.push(a),
-        (None, None) => {}
-    }
-    for (i, b) in bounds.iter().enumerate() {
-        let r = g.place(MARGIN, b - GAP_REACH, g.thick, 2.0 * GAP_REACH);
+    let mut bounds: Vec<(usize, f32)> =
+        g.tiles.iter().filter(|(t, _)| t.section == Section::Pinned && t.key.is_app()).filter_map(|(t, m)| Some((t.group?, *m))).collect();
+    // Behind the last pin, or behind the open apps while there is none.
+    let end = bounds.last().map(|(i, m)| (i + 1, m + slot));
+    let open = g.tiles.iter().rfind(|(t, _)| t.section != Section::Utility).map(|(_, m)| (usize::MAX, m + slot));
+    bounds.extend(end.or(open));
+    for (i, b) in bounds {
+        let reach = GAP_REACH.min(slot * 0.2);
+        let r = g.place(MARGIN, b - reach, g.thick, 2.0 * reach);
         push(&mut zones, &mut targets, g, origin, r, ZoneTarget::Gap(i), false);
     }
     for (t, m) in &g.tiles {
@@ -147,13 +146,15 @@ mod tests {
     use windows::Win32::Foundation::RECT;
 
     fn geom(pos: DockPosition) -> DockGeom {
+        let app = |i: u64, section, pinned| Tile { key: TileKey::App(i), section, group: Some(i as usize - 1), pinned };
+        let other = |key, section| Tile { key, section, group: None, pinned: false };
         let tiles = vec![
-            Tile { key: TileKey::Apps, section: Section::Pinned, group: None, running: false },
-            Tile { key: TileKey::App(1), section: Section::Pinned, group: Some(0), running: false },
-            Tile { key: TileKey::App(2), section: Section::Pinned, group: Some(1), running: false },
-            Tile { key: TileKey::App(3), section: Section::Running, group: Some(2), running: true },
-            Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, running: false },
-            Tile { key: TileKey::Trash, section: Section::Utility, group: None, running: false },
+            other(TileKey::Apps, Section::Running),
+            app(3, Section::Running, false),
+            app(1, Section::Pinned, true),
+            app(2, Section::Pinned, true),
+            other(TileKey::Stack(StackKind::Downloads), Section::Utility),
+            other(TileKey::Trash, Section::Utility),
         ];
         compute(&tiles, Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 120, seam: false }, pos, 48.0, 0)
     }

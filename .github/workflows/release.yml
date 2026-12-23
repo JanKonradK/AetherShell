@@ -36,6 +36,11 @@ jobs:
           Copy-Item -LiteralPath "README.md" -Destination $stage
           Copy-Item -LiteralPath "SECURITY.md" -Destination $stage
 
+          # Install-AetherShell.ps1 copies the shortcut icon from `assets`.
+          $assetsDir = Join-Path $stage "assets"
+          New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
+          Copy-Item -LiteralPath "assets\Snow.ico" -Destination $assetsDir
+
           foreach ($s in @(
             "Install-AetherShell.ps1",
             "Uninstall-AetherShell.ps1",

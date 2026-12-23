@@ -2,14 +2,15 @@
 //! behind them. Destructive rows (Force quit, Empty Bin) never act at once: they re-open the menu
 //! as an inline confirmation. Force quit is offered only when Shift is held while opening the menu.
 
-use aether_types::{ActionId, DockAppItem, DockConfig, DockPosition};
+use aether_types::{ActionId, DockAppItem, DockConfig, DockPosition, LauncherAction};
 use aether_ui::overlay::menu::MenuEntry;
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::PWSTR;
 
-use super::state::{DockGroup, StackKind};
+use super::activity::Sound;
+use super::state::{DockGroup, StackKind, TileKey};
 
 /// Context menu action ids start here; `id - base` indexes `DockMenu::actions`.
 pub const MENU_BASE: u32 = 0x4D00;
@@ -24,6 +25,10 @@ pub enum DockMenuAction {
     Unpin(String),
     Reveal(String),
     CloseWindows(Vec<isize>),
+    /// Minimizes these windows (the app's shown ones), like macOS "Hide".
+    MinimizeWindows(Vec<isize>),
+    /// Restores these minimized windows, most recent last so it ends on top.
+    RestoreWindows(Vec<isize>),
     /// Opens the inline Force quit confirmation.
     ForceQuitAsk(DockAppItem, String),
     ForceQuit(DockAppItem),
@@ -31,6 +36,8 @@ pub enum DockMenuAction {
     SetShowLabels(bool),
     SetPureMacOs(bool),
     SetMultiMonitor(bool),
+    LockPosition(bool),
+    Displays,
     Position(DockPosition),
     Settings,
     Group(usize),
@@ -44,6 +51,20 @@ pub enum DockMenuAction {
     /// Opens the inline Empty Bin confirmation.
     EmptyTrashAsk(u64),
     EmptyTrash,
+    /// Turns `dock.trash` off.
+    HideTrash,
+    TaskManager,
+    /// Mutes or unmutes every sound session of this app tile.
+    ToggleMute(TileKey),
+    /// Starts this program elevated (one UAC prompt).
+    RunAsAdmin(String),
+    /// Opens this terminal elevated (one UAC prompt).
+    TerminalAdmin(String),
+    /// Opens the launch layout editor menu.
+    Layouts,
+    StartScreen(String),
+    /// Opens a game the other way, or makes that way its default (`aether:game-*`).
+    Game(String),
     Cancel,
 }
 
@@ -59,6 +80,13 @@ impl DockMenu {
         let id = ActionId(MENU_BASE + self.actions.len() as u32);
         self.actions.push(action);
         self.entries.push(MenuEntry::Action { id, label: label.into(), shortcut: None, icon, danger, disabled });
+    }
+
+    /// Names the pointer shortcut of the row just added.
+    fn hint(&mut self, keys: &str) {
+        if let Some(MenuEntry::Action { shortcut, .. }) = self.entries.last_mut() {
+            *shortcut = Some(keys.into());
+        }
     }
 
     pub fn sep(&mut self) {
@@ -108,8 +136,14 @@ fn short(title: &str, max: usize) -> String {
     s
 }
 
-/// App tile menu. `shift` (held while opening) adds Force quit; `fm` = preferred file manager.
+#[cfg(test)]
 pub fn group_menu(g: &DockGroup, own_pid: u32, shift: bool, fm: &str) -> DockMenu {
+    app_menu(g, own_pid, shift, fm, None, Vec::new())
+}
+
+/// App tile menu. `shift` (held while opening) adds Open as administrator and Force quit;
+/// `fm` = preferred file manager; `sound` adds Mute / Unmute; `game` = other ways to open a game.
+pub fn app_menu(g: &DockGroup, own_pid: u32, shift: bool, fm: &str, sound: Option<Sound>, game: Vec<(String, LauncherAction)>) -> DockMenu {
     let mut m = DockMenu::default();
     if g.windows.len() > 1 {
         for w in &g.windows {
@@ -120,6 +154,23 @@ pub fn group_menu(g: &DockGroup, own_pid: u32, shift: bool, fm: &str) -> DockMen
     if let Some(t) = g.launch_target() {
         let label = if g.is_running() { "New window" } else { "Open" };
         m.push(label, Some(if g.is_running() { '\u{E710}' } else { '\u{E8A7}' }), DockMenuAction::Launch(t), false, false);
+        if g.is_running() {
+            m.hint("Shift+Click");
+        }
+    }
+    for (label, action) in game {
+        let icon = crate::start_deck::action_glyph(&action).chars().next();
+        if let LauncherAction::RunCommand(cmd) = action {
+            m.push(label, icon, DockMenuAction::Game(cmd), false, false);
+        }
+    }
+    if let Some(spec) = &g.spec {
+        m.push("Open on screen\u{2026}", Some('\u{E7F4}'), DockMenuAction::StartScreen(spec.clone()), false, false);
+    }
+    let admin = g.terminal_target().map(DockMenuAction::TerminalAdmin).or_else(|| g.admin_target().filter(|_| shift).map(DockMenuAction::RunAsAdmin));
+    if let Some(action) = admin {
+        m.push("Open as administrator", Some('\u{EA18}'), action, false, false);
+        m.hint("Ctrl+Shift+Click");
     }
     m.sep();
     if let Some(p) = g.reveal_path() {
@@ -132,8 +183,19 @@ pub fn group_menu(g: &DockGroup, own_pid: u32, shift: bool, fm: &str) -> DockMen
     }
     if g.is_running() {
         m.sep();
+        if let Some(sound) = sound {
+            let (label, icon) = if sound == Sound::Muted { ("Unmute", '\u{E767}') } else { ("Mute", '\u{E74F}') };
+            m.push(label, Some(icon), DockMenuAction::ToggleMute(g.key()), false, false);
+        }
         let hwnds: Vec<isize> = g.windows.iter().map(|w| w.hwnd).collect();
-        let close = if hwnds.len() > 1 { format!("Close {} windows", hwnds.len()) } else { "Close window".into() };
+        let many = hwnds.len() > 1;
+        let shown: Vec<isize> = g.windows.iter().filter(|w| !w.is_minimized).map(|w| w.hwnd).collect();
+        if !shown.is_empty() {
+            m.push(if many { "Minimize all" } else { "Minimize" }, Some('\u{E921}'), DockMenuAction::MinimizeWindows(shown), false, false);
+        } else {
+            m.push(if many { "Restore all" } else { "Restore" }, Some('\u{E923}'), DockMenuAction::RestoreWindows(hwnds.clone()), false, false);
+        }
+        let close = if many { format!("Close {} windows", hwnds.len()) } else { "Close window".into() };
         m.push(close, Some('\u{E711}'), DockMenuAction::CloseWindows(hwnds), false, false);
         if shift {
             let w = &g.windows[0];
@@ -141,6 +203,18 @@ pub fn group_menu(g: &DockGroup, own_pid: u32, shift: bool, fm: &str) -> DockMen
             m.push("Force quit\u{2026}", Some('\u{E7BA}'), DockMenuAction::ForceQuitAsk(w.clone(), g.display_name.clone()), true, blocked);
         }
     }
+    m
+}
+
+/// One window in the hover card.
+pub fn window_menu(hwnd: isize, minimized: bool) -> DockMenu {
+    let mut m = DockMenu::default();
+    m.push("Show", Some('\u{E8A7}'), DockMenuAction::Activate(hwnd), false, false);
+    if !minimized {
+        m.push("Minimize", Some('\u{E921}'), DockMenuAction::MinimizeWindows(vec![hwnd]), false, false);
+    }
+    m.sep();
+    m.push("Close window", Some('\u{E711}'), DockMenuAction::CloseWindows(vec![hwnd]), false, false);
     m
 }
 
@@ -158,15 +232,24 @@ pub fn surface_menu(cfg: &DockConfig) -> DockMenu {
     let on = |b: bool| b.then_some(CHECK);
     m.push("Always show", on(!cfg.auto_hide), DockMenuAction::SetAutoHide(false), false, false);
     m.push("Auto-hide", on(cfg.auto_hide), DockMenuAction::SetAutoHide(true), false, false);
+    m.push("Lock position", on(cfg.lock_position), DockMenuAction::LockPosition(!cfg.lock_position), false, false);
     m.sep();
     m.push("Show app labels", on(cfg.show_labels && !cfg.pure_macos), DockMenuAction::SetShowLabels(!cfg.show_labels), false, cfg.pure_macos);
     m.push("Pure macOS style", on(cfg.pure_macos), DockMenuAction::SetPureMacOs(!cfg.pure_macos), false, false);
-    m.push("Follow active monitor", on(cfg.multi_monitor), DockMenuAction::SetMultiMonitor(!cfg.multi_monitor), false, false);
+    if cfg.displays.is_empty() && !cfg.auto_hide && !cfg.lock_position {
+        m.push("Follow active monitor", on(cfg.multi_monitor), DockMenuAction::SetMultiMonitor(!cfg.multi_monitor), false, false);
+    }
+    m.push("Displays & corners\u{2026}", None, DockMenuAction::Displays, false, false);
     m.sep();
-    for (name, p) in [("Bottom", DockPosition::Bottom), ("Left", DockPosition::Left), ("Right", DockPosition::Right)] {
-        m.push(name, on(cfg.position == p), DockMenuAction::Position(p), false, false);
+    // The edge belongs to the lock: unlock first to move the Dock.
+    if !cfg.lock_position {
+        for (name, p) in [("Bottom", DockPosition::Bottom), ("Left", DockPosition::Left), ("Right", DockPosition::Right)] {
+            m.push(name, on(cfg.position == p), DockMenuAction::Position(p), false, false);
+        }
     }
     m.sep();
+    m.push("Task Manager", Some('\u{E9D9}'), DockMenuAction::TaskManager, false, false);
+    m.push("Edit layouts\u{2026}", Some('\u{E70F}'), DockMenuAction::Layouts, false, false);
     m.push("Dock settings\u{2026}", Some('\u{E713}'), DockMenuAction::Settings, false, false);
     m
 }
@@ -179,6 +262,8 @@ pub fn trash_menu(items: u64) -> DockMenu {
         m.sep();
         m.push("Empty Bin\u{2026}", Some('\u{E74D}'), DockMenuAction::EmptyTrashAsk(items), true, false);
     }
+    m.sep();
+    m.push("Remove from Dock", Some('\u{E77A}'), DockMenuAction::HideTrash, false, false);
     m
 }
 
@@ -301,6 +386,18 @@ mod tests {
     }
 
     #[test]
+    fn a_game_tile_offers_its_launcher() {
+        let game = aether_types::DiscoveredGame {
+            id: "kuro:wuwa".into(), exe_path: r"C:\W\w.exe".into(), launcher_exe: r"C:\W\launcher.exe".into(), prefer_direct_exe: true, ..Default::default()
+        };
+        let rows = aether_launcher::game_choices(&game, &aether_types::GamingConfig::default());
+        let g = &build_groups(&[r"C:\W\w.exe".into()], vec![])[0];
+        let m = app_menu(g, 1, false, "explorer.exe", None, rows);
+        assert_eq!(m.labels()[..3], ["Open", "Open launcher", "Always open launcher"]);
+        assert!(matches!(&m.actions[1], DockMenuAction::Game(cmd) if aether_launcher::GameCommand::parse(cmd).is_some()));
+    }
+
+    #[test]
     fn app_menu_rows_and_dynamic_file_manager() {
         let g = &build_groups(&[], vec![win(1, 900, r"C:\x\app.exe", "a", None), win(2, 900, r"C:\x\app.exe", "b", None)])[0];
         let m = group_menu(g, 1, false, r"C:\Tools\FPilot.exe");
@@ -313,9 +410,57 @@ mod tests {
         assert_eq!(show_in_label("explorer.exe"), format!("Show in {}", aether_files::launchers::file_manager_display_name("explorer.exe")));
         let pinned = &build_groups(&["wt.exe".into()], vec![])[0];
         let p = group_menu(pinned, 1, true, "explorer.exe");
-        assert_eq!(p.labels(), ["Open", "Remove from Dock"]);
+        assert_eq!(p.labels(), ["Open", "Open on screen…", "Open as administrator", "Remove from Dock"]);
         assert_eq!(m.action(ActionId(MENU_BASE)), Some(DockMenuAction::Activate(1)));
         assert_eq!(m.action(ActionId(1)), None);
+    }
+
+    #[test]
+    fn only_terminals_offer_an_elevated_launch() {
+        let admin = |g: &DockGroup| group_menu(g, 1, false, "explorer.exe").row("Open as administrator").and_then(|(_, a)| a.cloned());
+        let pin = |s: &str| build_groups(&[s.to_string()], vec![]).remove(0);
+        let run = |exe: &str| build_groups(&[], vec![win(1, 900, exe, "t", None)]).remove(0);
+        let wt = Some(DockMenuAction::TerminalAdmin("wt.exe".into()));
+        assert_eq!(admin(&pin("wt.exe")), wt);
+        assert_eq!(admin(&pin("aumid:Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")), wt);
+        // The packaged exe cannot be started by path: always through the alias.
+        assert_eq!(admin(&run(r"C:\Program Files\WindowsApps\T\WindowsTerminal.exe")), wt);
+        let pwsh = r"C:\Program Files\PowerShell\7\pwsh.exe";
+        assert_eq!(admin(&run(pwsh)), Some(DockMenuAction::TerminalAdmin(pwsh.into())));
+        assert_eq!(admin(&run(r"C:\x\app.exe")), None);
+        // Holding Shift offers it for any program, never for packaged apps.
+        let forced = |g: &DockGroup| group_menu(g, 1, true, "explorer.exe").row("Open as administrator").and_then(|(_, a)| a.cloned());
+        assert_eq!(forced(&run(r"C:\x\app.exe")), Some(DockMenuAction::RunAsAdmin(r"C:\x\app.exe".into())));
+        assert_eq!(forced(&pin("aumid:Contoso.App_1!App")), None);
+        // The plain rows stay unelevated.
+        assert_eq!(group_menu(&pin("wt.exe"), 1, false, "explorer.exe").actions[0], DockMenuAction::Launch("wt.exe".into()));
+    }
+
+    #[test]
+    fn mute_appears_only_while_the_app_has_sound() {
+        let g = &build_groups(&[], vec![win(1, 900, r"C:\x\app.exe", "a", None)])[0];
+        let row = |s, label: &str| app_menu(g, 1, false, "explorer.exe", s, Vec::new()).row(label).and_then(|(_, a)| a.cloned());
+        assert_eq!(row(Some(Sound::Playing), "Mute"), Some(DockMenuAction::ToggleMute(g.key())));
+        assert_eq!(row(Some(Sound::Muted), "Unmute"), Some(DockMenuAction::ToggleMute(g.key())));
+        assert!(row(None, "Mute").is_none() && row(None, "Unmute").is_none());
+    }
+
+    #[test]
+    fn running_app_menu_offers_minimize_or_restore() {
+        let mut ws = vec![win(1, 900, r"C:\x\app.exe", "a", None), win(2, 900, r"C:\x\app.exe", "b", None)];
+        ws[1].is_minimized = true;
+        let g = &build_groups(&[], ws.clone())[0];
+        let m = group_menu(g, 1, false, "explorer.exe");
+        assert_eq!(m.row("Minimize all").unwrap().1, Some(&DockMenuAction::MinimizeWindows(vec![1])), "only shown windows");
+        assert!(m.row("Restore all").is_none(), "one row, never both");
+        ws[0].is_minimized = true;
+        let g = &build_groups(&[], ws)[0];
+        let m = group_menu(g, 1, false, "explorer.exe");
+        assert_eq!(m.row("Restore all").unwrap().1, Some(&DockMenuAction::RestoreWindows(vec![1, 2])));
+        let one = &build_groups(&[], vec![win(3, 901, r"C:\x\b.exe", "c", None)])[0];
+        assert!(group_menu(one, 1, false, "explorer.exe").row("Minimize").is_some());
+        let pinned = &build_groups(&["wt.exe".into()], vec![])[0];
+        assert!(group_menu(pinned, 1, false, "explorer.exe").labels().iter().all(|l| !l.starts_with("Minimize") && !l.starts_with("Restore")));
     }
 
     #[test]
@@ -327,12 +472,15 @@ mod tests {
             [
                 "Always show",
                 "Auto-hide",
+                "Lock position",
                 "Show app labels",
                 "Pure macOS style",
-                "Follow active monitor",
+                "Displays & corners\u{2026}",
                 "Bottom",
                 "Left",
                 "Right",
+                "Task Manager",
+                "Edit layouts\u{2026}",
                 "Dock settings\u{2026}",
             ]
         );
@@ -341,11 +489,21 @@ mod tests {
         assert!(matches!(m.row("Bottom").unwrap().0, MenuEntry::Action { icon: None, .. }));
         cfg.auto_hide = false;
         assert!(matches!(surface_menu(&cfg).row("Always show").unwrap().0, MenuEntry::Action { icon: Some(CHECK), .. }));
-        assert!(!m.labels().iter().any(|l| l.contains("Lock") || l.contains("desktop")), "no Lock / Show desktop");
+        assert!(surface_menu(&cfg).row("Follow active monitor").is_some(), "only an always-shown Dock follows focus");
+        assert!(!m.labels().iter().any(|l| l.contains("desktop")), "no Show desktop");
+        assert_eq!(m.row("Lock position").unwrap().1, Some(&DockMenuAction::LockPosition(true)));
+        cfg.set_locked(true);
+        let locked = surface_menu(&cfg);
+        assert_eq!(locked.row("Lock position").unwrap().1, Some(&DockMenuAction::LockPosition(false)));
+        assert!(["Bottom", "Left", "Right", "Follow active monitor"].iter().all(|l| locked.row(l).is_none()));
 
-        assert_eq!(trash_menu(0).labels(), ["Open"]);
+        assert_eq!(m.row("Task Manager").unwrap().1, Some(&DockMenuAction::TaskManager));
+        assert_eq!(m.row("Edit layouts\u{2026}").unwrap().1, Some(&DockMenuAction::Layouts));
+
+        assert_eq!(trash_menu(0).labels(), ["Open", "Remove from Dock"]);
         let t = trash_menu(3);
-        assert_eq!(t.labels(), ["Open", "Empty Bin\u{2026}"]);
+        assert_eq!(t.labels(), ["Open", "Empty Bin\u{2026}", "Remove from Dock"]);
+        assert_eq!(t.row("Remove from Dock").unwrap().1, Some(&DockMenuAction::HideTrash));
         assert_eq!(t.row("Empty Bin\u{2026}").unwrap().1, Some(&DockMenuAction::EmptyTrashAsk(3)));
         let c = empty_trash_confirm(3);
         assert_eq!(c.actions, vec![DockMenuAction::EmptyTrash, DockMenuAction::Cancel]);

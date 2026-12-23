@@ -236,7 +236,7 @@ impl ControlCenterSnapshot {
 /// A user action from the Control Center, executed off the UI thread.
 ///
 /// `Debug` never prints a Wi-Fi key (see [`SecretString`]).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
     SetRadio(RadioKind, bool),
     /// [`VpnSummary::id`].
@@ -263,36 +263,6 @@ pub enum ControlCommand {
     InputMute(bool),
     SetPowerPlan(Guid128),
     SetPowerMode(PowerMode),
-}
-
-impl std::fmt::Debug for ControlCommand {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::SetRadio(kind, on) => f.debug_tuple("SetRadio").field(kind).field(on).finish(),
-            Self::ToggleVpn(id) => f.debug_tuple("ToggleVpn").field(id).finish(),
-            Self::SetBrightness { monitor_key, pct } => {
-                f.debug_struct("SetBrightness").field("monitor_key", monitor_key).field("pct", pct).finish()
-            }
-            Self::Media(cmd) => f.debug_tuple("Media").field(cmd).finish(),
-            Self::SetAetherQuiet(on) => f.debug_tuple("SetAetherQuiet").field(on).finish(),
-            Self::OpenUri(uri) => f.debug_tuple("OpenUri").field(uri).finish(),
-            Self::WifiScan => f.write_str("WifiScan"),
-            Self::WifiConnect { ssid, key } => f
-                .debug_struct("WifiConnect")
-                .field("ssid", ssid)
-                .field("key", &key.as_ref().map(|_| "<redacted>"))
-                .finish(),
-            Self::WifiDisconnect => f.write_str("WifiDisconnect"),
-            Self::WifiForget(ssid) => f.debug_tuple("WifiForget").field(ssid).finish(),
-            Self::BtConnect(id) => f.debug_tuple("BtConnect").field(id).finish(),
-            Self::BtDisconnect(id) => f.debug_tuple("BtDisconnect").field(id).finish(),
-            Self::SetDefaultInput(id) => f.debug_tuple("SetDefaultInput").field(id).finish(),
-            Self::InputVolume(v) => f.debug_tuple("InputVolume").field(v).finish(),
-            Self::InputMute(on) => f.debug_tuple("InputMute").field(on).finish(),
-            Self::SetPowerPlan(g) => f.debug_tuple("SetPowerPlan").field(g).finish(),
-            Self::SetPowerMode(m) => f.debug_tuple("SetPowerMode").field(m).finish(),
-        }
-    }
 }
 
 /// Which page the launcher opens on.
@@ -415,10 +385,6 @@ pub struct OsSurfaceState {
     pub freeze_widgets: bool,
     /// v6.0: `apps.settings_win_i`.
     pub settings_win_i: bool,
-    /// v6.0: `apps.files_win_e`.
-    pub files_win_e: bool,
-    /// v6.0: `apps.files_internal`.
-    pub files_internal: bool,
     /// v6.0: `wm.enabled`.
     pub wm_enabled: bool,
     /// v6.0: `wm.tiling_chords`.
@@ -444,8 +410,6 @@ impl OsSurfaceState {
             freeze_search: cfg.shell.freeze_search,
             freeze_widgets: cfg.shell.freeze_widgets,
             settings_win_i: cfg.apps.settings_win_i,
-            files_win_e: cfg.apps.files_win_e,
-            files_internal: cfg.apps.files_internal,
             wm_enabled: cfg.wm.enabled,
             wm_tiling_chords: cfg.wm.tiling_chords,
         }
@@ -469,8 +433,6 @@ impl OsSurfaceState {
         cfg.shell.freeze_search = self.freeze_search;
         cfg.shell.freeze_widgets = self.freeze_widgets;
         cfg.apps.settings_win_i = self.settings_win_i;
-        cfg.apps.files_win_e = self.files_win_e;
-        cfg.apps.files_internal = self.files_internal;
         cfg.wm.enabled = self.wm_enabled;
         cfg.wm.tiling_chords = self.wm_tiling_chords;
         let (was_all, now_all) = (cfg.monitor == MonitorTarget::All, self.bar_monitor == MonitorTarget::All);
@@ -502,8 +464,6 @@ impl OsSurfaceState {
             freeze_search,
             freeze_widgets,
             settings_win_i,
-            files_win_e,
-            files_internal,
             wm_enabled,
             wm_tiling_chords,
         } = self;
@@ -522,8 +482,6 @@ impl OsSurfaceState {
             *freeze_search,
             *freeze_widgets,
             *settings_win_i,
-            *files_win_e,
-            *files_internal,
             *wm_enabled,
             *wm_tiling_chords,
         ]
@@ -558,7 +516,6 @@ impl OsSurfaceState {
         push(self.shell_chords != to.shell_chords, OsChange::ShellChords(to.shell_chords));
         push(self.replace_osd != to.replace_osd, OsChange::ReplaceOsd(to.replace_osd));
         push(self.settings_win_i != to.settings_win_i, OsChange::SettingsWinI(to.settings_win_i));
-        push(self.files_win_e != to.files_win_e, OsChange::FilesWinE(to.files_win_e));
         push(self.wm_tiling_chords != to.wm_tiling_chords, OsChange::WmTilingChords(to.wm_tiling_chords));
         push(self.win_n_button != to.win_n_button, OsChange::WinNButton(to.win_n_button));
         push(self.hot_corners_enabled != to.hot_corners_enabled, OsChange::HotCorners(to.hot_corners_enabled));
@@ -570,7 +527,6 @@ impl OsSurfaceState {
         for (differs, change) in guards {
             push(differs && change.enables() == Some(true), change);
         }
-        push(self.files_internal != to.files_internal, OsChange::FilesInternal(to.files_internal));
         push(self.wm_enabled != to.wm_enabled, OsChange::WmEnabled(to.wm_enabled));
         push(self.clipboard_disk_cache != to.clipboard_disk_cache, OsChange::ClipboardDiskCache(to.clipboard_disk_cache));
         out
@@ -607,10 +563,6 @@ pub enum OsChange {
     FreezeWidgets(bool),
     /// v6.0: `apps.settings_win_i`.
     SettingsWinI(bool),
-    /// v6.0: `apps.files_win_e`.
-    FilesWinE(bool),
-    /// v6.0: `apps.files_internal`.
-    FilesInternal(bool),
     /// v6.0: `wm.enabled`.
     WmEnabled(bool),
     /// v6.0: `wm.tiling_chords`.
@@ -637,8 +589,6 @@ impl OsChange {
             | Self::FreezeSearch(on)
             | Self::FreezeWidgets(on)
             | Self::SettingsWinI(on)
-            | Self::FilesWinE(on)
-            | Self::FilesInternal(on)
             | Self::WmEnabled(on)
             | Self::WmTilingChords(on) => Some(on),
         }
@@ -754,8 +704,6 @@ mod tests {
             freeze_search: false,
             freeze_widgets: false,
             settings_win_i: false,
-            files_win_e: false,
-            files_internal: false,
             wm_enabled: false,
             wm_tiling_chords: false,
         };
@@ -795,14 +743,12 @@ mod tests {
         let mut cfg = Config::default();
         let off = OsSurfaceState::from_config(&cfg);
         assert!(off.all_off());
-        let flips: [fn(&mut OsSurfaceState); 9] = [
+        let flips: [fn(&mut OsSurfaceState); 7] = [
             |s| s.hard_lock = true,
             |s| s.freeze_start = true,
             |s| s.freeze_search = true,
             |s| s.freeze_widgets = true,
             |s| s.settings_win_i = true,
-            |s| s.files_win_e = true,
-            |s| s.files_internal = true,
             |s| s.wm_enabled = true,
             |s| s.wm_tiling_chords = true,
         ];
@@ -815,7 +761,7 @@ mod tests {
             flip(&mut all);
         }
         all.apply_to(&mut cfg);
-        assert!(cfg.shell.hard_lock && cfg.shell.freeze_widgets && cfg.apps.files_internal && cfg.wm.enabled && cfg.wm.tiling_chords);
+        assert!(cfg.shell.hard_lock && cfg.shell.freeze_widgets && cfg.wm.enabled && cfg.wm.tiling_chords);
         assert_eq!(OsSurfaceState::from_config(&cfg), all);
         // Old pending files without the v6.0 fields still parse, all off.
         let old: OsSurfaceState = toml::from_str("replace_win_key = true").unwrap();

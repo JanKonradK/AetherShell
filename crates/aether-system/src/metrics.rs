@@ -1,9 +1,4 @@
-//! CPU / memory / disk / network telemetry via `sysinfo`; processes from the shared [`Census`].
-//!
-//! `sysinfo`'s process table is deliberately unused: it keeps a handle open per process. Top
-//! processes and their CPU % come from census deltas keyed by `(pid, create_time)`, so no process
-//! is ever opened on the telemetry path. [`snapshot_processes`] (Toolhelp + short-lived opens)
-//! remains only for user actions (kill, trim).
+//! Native Win32 CPU / memory / disk / network telemetry (zero `sysinfo` overhead); processes from [`Census`].
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -12,19 +7,30 @@ use aether_types::{
     AudioSnapshot, CpuSnapshot, DiskSnapshot, MemorySnapshot, NetworkSnapshot, ProcInfo,
     ProcessEntry, SystemSnapshot,
 };
-use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2};
+use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+use windows::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_SAM_FLAGS};
+use windows::Win32::System::SystemInformation::{
+    GetLogicalProcessorInformation, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx,
+    RelationProcessorCore, MEMORYSTATUSEX, SYSTEM_INFO, SYSTEM_LOGICAL_PROCESSOR_INFORMATION,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 use crate::census::Census;
 use crate::gpu::GpuCollector;
+use crate::reg::Key;
 use crate::rtss_shm::FeedUpdate;
 
 /// Number of samples kept for the CPU / RAM sparkline histories.
@@ -38,27 +44,146 @@ const DISK_REFRESH_EVERY: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CollectOpts<'a> {
     pub active_game: Option<&'a str>,
-    /// Refresh network counters (Network bar module visible or Metrics/Network hub open).
     pub network: bool,
-    /// Refresh disks (Metrics hub open); still capped to once per 30 s.
     pub disks: bool,
-    /// Fill `top_processes` (skipped while a game is in focus).
     pub top_processes: bool,
-    /// `cfg.gaming.presentmon_fallback`.
     pub presentmon_fallback: bool,
 }
 
+fn ft_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+fn read_system_times() -> (u64, u64, u64) {
+    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok() {
+        (ft_u64(idle), ft_u64(kernel), ft_u64(user))
+    } else {
+        (0, 0, 0)
+    }
+}
+
+pub(crate) fn cpu_static_info() -> (String, u64, usize, usize) {
+    let mut si = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut si) };
+    let logical = si.dwNumberOfProcessors.max(1) as usize;
+    let physical = physical_core_count().unwrap_or(logical);
+    let (brand, mhz) = Key::open(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", REG_SAM_FLAGS(0))
+        .map(|k| {
+            let b = k.string("ProcessorNameString").unwrap_or_default().trim().to_string();
+            let m = u64::from(k.dword("~MHz").unwrap_or(0));
+            (b, m)
+        })
+        .unwrap_or_default();
+    (brand, mhz, physical, logical)
+}
+
+fn physical_core_count() -> Option<usize> {
+    let mut len = 0u32;
+    let _ = unsafe { GetLogicalProcessorInformation(None, &mut len) };
+    let count = (len as usize) / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    if count == 0 {
+        return None;
+    }
+    let mut buf = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); count];
+    unsafe { GetLogicalProcessorInformation(Some(buf.as_mut_ptr()), &mut len) }.ok()?;
+    let n = (len as usize) / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+    let cores = buf[..n].iter().filter(|i| i.Relationship == RelationProcessorCore).count();
+    (cores > 0).then_some(cores)
+}
+
+pub(crate) fn read_memory_status() -> MemorySnapshot {
+    let mut ms = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_err() {
+        return MemorySnapshot::default();
+    }
+    let total = ms.ullTotalPhys;
+    let used = total.saturating_sub(ms.ullAvailPhys);
+    let swap_total = ms.ullTotalPageFile.saturating_sub(total);
+    let commit_used = ms.ullTotalPageFile.saturating_sub(ms.ullAvailPageFile);
+    let swap_used = commit_used.saturating_sub(used).min(swap_total);
+    MemorySnapshot {
+        used_bytes: used,
+        total_bytes: total,
+        usage_pct: pct(used, total),
+        swap_used_bytes: swap_used,
+        swap_total_bytes: swap_total,
+    }
+}
+
+fn read_disks() -> Vec<DiskSnapshot> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let mount = format!("{}:\\", (b'A' + i as u8) as char);
+        let w: Vec<u16> = mount.encode_utf16().chain(std::iter::once(0)).collect();
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) };
+        if dtype != 3 && dtype != 2 {
+            continue;
+        }
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut avail), Some(&mut total), Some(&mut free)) }
+            .is_err()
+        {
+            continue;
+        }
+        let mut fs_buf = [0u16; 32];
+        let fs = if unsafe {
+            GetVolumeInformationW(PCWSTR(w.as_ptr()), None, None, None, None, Some(&mut fs_buf))
+        }
+        .is_ok()
+        {
+            let end = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+            String::from_utf16_lossy(&fs_buf[..end])
+        } else {
+            String::new()
+        };
+        out.push(DiskSnapshot { mount, available_bytes: avail, total_bytes: total, fs });
+    }
+    out
+}
+
+fn sample_net_counters() -> HashMap<u64, (String, u64, u64)> {
+    let mut map = HashMap::new();
+    let mut ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    if unsafe { GetIfTable2(&mut ptr) }.is_err() || ptr.is_null() {
+        return map;
+    }
+    unsafe {
+        let count = (*ptr).NumEntries as usize;
+        let rows = std::slice::from_raw_parts((*ptr).Table.as_ptr(), count);
+        for r in rows {
+            if r.OperStatus != IfOperStatusUp || r.Type == 24 {
+                continue; // skip down & loopback (IF_TYPE_SOFTWARE_LOOPBACK = 24)
+            }
+            let len = r.Alias.iter().position(|&c| c == 0).unwrap_or(r.Alias.len());
+            let name = String::from_utf16_lossy(&r.Alias[..len]);
+            let luid = r.InterfaceLuid.Value;
+            let _: &MIB_IF_ROW2 = r;
+            map.insert(luid, (name, r.InOctets, r.OutOctets));
+        }
+        FreeMibTable(ptr.cast());
+    }
+    map
+}
+
 pub struct MetricsCollector {
-    system: System,
-    disks: Disks,
-    networks: Networks,
+    prev_times: (u64, u64, u64),
+    prev_net: HashMap<u64, (u64, u64)>,
+    cached_disks: Vec<DiskSnapshot>,
     gpu: GpuCollector,
     cpu_history: VecDeque<f32>,
     ram_history: VecDeque<f32>,
     gpu_history: VecDeque<f32>,
-    last_net: Instant,
+    last_net: Option<Instant>,
     last_disk: Option<Instant>,
+    cpu_brand: String,
+    cpu_mhz: u64,
     cores_physical: usize,
+    cores_logical: usize,
     proc_cpu: ProcCpuTracker,
 }
 
@@ -70,22 +195,21 @@ impl Default for MetricsCollector {
 
 impl MetricsCollector {
     pub fn new() -> Self {
-        let system = System::new_with_specifics(
-            RefreshKind::nothing()
-                .with_cpu(CpuRefreshKind::everything())
-                .with_memory(MemoryRefreshKind::everything()),
-        );
+        let (cpu_brand, cpu_mhz, cores_physical, cores_logical) = cpu_static_info();
         Self {
-            system,
-            disks: Disks::new_with_refreshed_list(),
-            networks: Networks::new_with_refreshed_list(),
+            prev_times: read_system_times(),
+            prev_net: HashMap::new(),
+            cached_disks: Vec::new(),
             gpu: GpuCollector::new(),
             cpu_history: VecDeque::with_capacity(HISTORY_LEN),
             ram_history: VecDeque::with_capacity(HISTORY_LEN),
             gpu_history: VecDeque::with_capacity(HISTORY_LEN),
-            last_net: Instant::now(),
-            last_disk: Some(Instant::now()),
-            cores_physical: System::physical_core_count().unwrap_or(0),
+            last_net: None,
+            last_disk: None,
+            cpu_brand,
+            cpu_mhz,
+            cores_physical,
+            cores_logical,
             proc_cpu: ProcCpuTracker::default(),
         }
     }
@@ -106,12 +230,10 @@ impl MetricsCollector {
         self.collect_census(audio, keyboard_layout, &census, opts)
     }
 
-    /// The GPU collector (e.g. to drain the RTSS frame feed).
     pub fn gpu_mut(&mut self) -> &mut GpuCollector {
         &mut self.gpu
     }
 
-    /// Last RTSS feed poll with its new frames (see [`GpuCollector::take_feed`]).
     pub fn take_rtss_feed(&mut self) -> Option<FeedUpdate> {
         self.gpu.take_feed()
     }
@@ -124,86 +246,85 @@ impl MetricsCollector {
         census: &Census,
         opts: CollectOpts<'_>,
     ) -> SystemSnapshot {
-        self.system.refresh_cpu_all();
-        self.system.refresh_memory();
-        if opts.disks && self.last_disk.is_none_or(|t| t.elapsed() >= DISK_REFRESH_EVERY) {
-            self.disks.refresh(true);
-            self.last_disk = Some(Instant::now());
-        }
-        let mut elapsed = 0.0;
-        if opts.network {
-            self.networks.refresh(true);
-            elapsed = self.last_net.elapsed().as_secs_f64().max(0.001);
-            self.last_net = Instant::now();
-        }
+        // CPU via GetSystemTimes delta (zero heap allocation).
+        let now_t = read_system_times();
+        let d_idle = now_t.0.saturating_sub(self.prev_times.0);
+        let d_kern = now_t.1.saturating_sub(self.prev_times.1);
+        let d_user = now_t.2.saturating_sub(self.prev_times.2);
+        self.prev_times = now_t;
+        let total_sys = d_kern.saturating_add(d_user);
+        let usage_pct = if total_sys == 0 {
+            0.0
+        } else {
+            ((total_sys.saturating_sub(d_idle) as f64 / total_sys as f64) * 100.0).clamp(0.0, 100.0) as f32
+        };
 
-        // CPU
-        let cpus = self.system.cpus();
         let cpu = CpuSnapshot {
-            usage_pct: self.system.global_cpu_usage().clamp(0.0, 100.0),
-            per_core: cpus.iter().map(|c| c.cpu_usage()).collect(),
-            freq_mhz: cpus.first().map(|c| c.frequency()).unwrap_or(0),
+            usage_pct,
+            per_core: Vec::new(),
+            freq_mhz: self.cpu_mhz,
             cores_physical: self.cores_physical,
-            cores_logical: cpus.len(),
-            brand: cpus.first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
+            cores_logical: self.cores_logical,
+            brand: self.cpu_brand.clone(),
         };
 
-        // Memory
-        let total = self.system.total_memory();
-        let used = self.system.used_memory();
-        let memory = MemorySnapshot {
-            used_bytes: used,
-            total_bytes: total,
-            usage_pct: pct(used, total),
-            swap_used_bytes: self.system.used_swap(),
-            swap_total_bytes: self.system.total_swap(),
-        };
-
+        let memory = read_memory_status();
         push_history(&mut self.cpu_history, cpu.usage_pct);
         push_history(&mut self.ram_history, memory.usage_pct);
 
-        // Disks
-        let disks = self
-            .disks
-            .list()
-            .iter()
-            .map(|d| DiskSnapshot {
-                mount: d.mount_point().to_string_lossy().into_owned(),
-                available_bytes: d.available_space(),
-                total_bytes: d.total_space(),
-                fs: d.file_system().to_string_lossy().into_owned(),
-            })
-            .collect();
-
-        // Network: report the busiest interface, rates since last collect.
-        let mut network = NetworkSnapshot::default();
-        let mut best = 0u64;
-        for (name, data) in self.networks.list().iter().filter(|_| opts.network) {
-            let rx = data.received();
-            let tx = data.transmitted();
-            if network.interface_name.is_empty() || rx + tx > best {
-                best = rx + tx;
-                network = NetworkSnapshot {
-                    rx_bytes_per_sec: (rx as f64 / elapsed) as u64,
-                    tx_bytes_per_sec: (tx as f64 / elapsed) as u64,
-                    interface_name: name.clone(),
-                };
+        // Disks: ONLY sampled & returned when `opts.disks` is requested.
+        let disks = if opts.disks {
+            if self.last_disk.is_none_or(|t| t.elapsed() >= DISK_REFRESH_EVERY) {
+                self.cached_disks = read_disks();
+                self.last_disk = Some(Instant::now());
             }
+            self.cached_disks.clone()
+        } else {
+            Vec::new()
+        };
+
+        // Network: ONLY sampled when `opts.network` is requested.
+        let mut network = NetworkSnapshot::default();
+        if opts.network {
+            let cur = sample_net_counters();
+            let now = Instant::now();
+            if let Some(prev_at) = self.last_net {
+                let elapsed = now.duration_since(prev_at).as_secs_f64().max(0.001);
+                let mut best = 0u64;
+                for (&luid, (name, rx, tx)) in &cur {
+                    if let Some(&(prx, ptx)) = self.prev_net.get(&luid) {
+                        let drx = rx.saturating_sub(prx);
+                        let dtx = tx.saturating_sub(ptx);
+                        if network.interface_name.is_empty() || drx + dtx > best {
+                            best = drx + dtx;
+                            network = NetworkSnapshot {
+                                rx_bytes_per_sec: (drx as f64 / elapsed) as u64,
+                                tx_bytes_per_sec: (dtx as f64 / elapsed) as u64,
+                                interface_name: name.clone(),
+                            };
+                        }
+                    }
+                }
+            }
+            self.prev_net.clear();
+            for (luid, (_, rx, tx)) in cur {
+                self.prev_net.insert(luid, (rx, tx));
+            }
+            self.last_net = Some(now);
         }
 
-        // Processes (census only; no handles). The top N are picked by reference first, so only
-        // those N names are copied; with the gate closed nothing per-process is built at all.
         let top_processes = if opts.top_processes {
             let mut top: Vec<ProcessEntry> = top_census_by_memory(census.procs(), TOP_PROCESSES)
                 .into_iter()
                 .map(|p| ProcessEntry { pid: p.pid, name: p.name.to_string(), memory_bytes: p.working_set, cpu_pct: 0.0 })
                 .collect();
-            self.proc_cpu.fill(&mut top, census, cpus.len());
+            self.proc_cpu.fill(&mut top, census, self.cores_logical);
             top
         } else {
             self.proc_cpu.reset();
             Vec::new()
         };
+
         let gpu = self.gpu.collect_with(census, opts.active_game, opts.presentmon_fallback);
         push_history(&mut self.gpu_history, gpu.load_pct);
 
@@ -213,7 +334,7 @@ impl MetricsCollector {
             disks,
             network,
             top_processes,
-            uptime_secs: System::uptime(),
+            uptime_secs: unsafe { GetTickCount64() } / 1000,
             audio,
             keyboard_layout,
             cpu_history: self.cpu_history.iter().copied().collect(),

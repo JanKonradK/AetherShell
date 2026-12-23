@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    BringWindowToTop, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, IsWindow,
     KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     SetTimer, SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
@@ -693,16 +693,17 @@ fn cancel(hwnd: HWND) {
     close(hwnd, true);
 }
 
-/// Starts `aether-shell.exe --photos <saved> --edit` (separate OS arguments) and hands it the
-/// foreground.
-fn open_in_photos_editor(saved: &std::path::Path) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let child = std::process::Command::new(exe).args(capture::photos_edit_args(saved)).spawn().map_err(|e| e.to_string())?;
-    // SAFETY: plain call naming the process we just started.
-    unsafe {
-        let _ = AllowSetForegroundWindow(child.id());
+/// Opens `saved` in the Windows image editor (`ShellExecuteW` "edit", e.g. Paint), falling back
+/// to the default "open" handler. The path is the file argument, never a command line.
+fn open_in_editor(saved: &std::path::Path) -> Result<(), String> {
+    let file = HSTRING::from(saved.as_os_str());
+    // SAFETY: NUL-terminated wide strings outlive the calls; results > 32 mean success.
+    let ok = |verb: PCWSTR| unsafe { ShellExecuteW(None, verb, &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32 };
+    if ok(w!("edit")) || ok(w!("open")) {
+        Ok(())
+    } else {
+        Err(format!("no app opens {}", saved.display()))
     }
-    Ok(())
 }
 
 fn open_url(url: &str) {
@@ -788,7 +789,7 @@ fn run_dock_action(hwnd: HWND, action: DockAction) {
         }
         DockAction::Edit => {
             let cfg = aether_config::load_readonly().config;
-            match capture::save_crop_png(&crop, cw, ch, &capture::resolve_capture_dir(&cfg.screenshots_dir)).and_then(|p| open_in_photos_editor(&p)) {
+            match capture::save_crop_png(&crop, cw, ch, &capture::resolve_capture_dir(&cfg.screenshots_dir)).and_then(|p| open_in_editor(&p)) {
                 Ok(()) => After::Close { restore: false },
                 Err(_) => {
                     toast = Some("Couldn't open the editor".to_string());

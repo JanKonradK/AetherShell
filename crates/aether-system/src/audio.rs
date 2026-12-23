@@ -14,9 +14,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, SendInput, HKL,
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KLF_SETFORPROCESS, VIRTUAL_KEY,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    ActivateKeyboardLayout, GetKeyboardLayout, GetKeyboardLayoutList, HKL, KLF_SETFORPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, IsWindow, PostMessageW, WM_INPUTLANGCHANGEREQUEST,
@@ -175,43 +173,6 @@ pub fn set_volume(pct: u8) -> Result<(), String> {
         v.SetMasterVolumeLevelScalar(level, &AETHER_AUDIO_CONTEXT)
             .map_err(|e| format!("SetMasterVolumeLevelScalar: {e}"))
     })
-}
-
-/// Toggles mute; returns the new muted state.
-pub fn toggle_mute() -> Result<bool, String> {
-    with_endpoint(|v| unsafe {
-        let now = v.GetMute().map_err(|e| format!("GetMute: {e}"))?.as_bool();
-        v.SetMute(!now, &AETHER_AUDIO_CONTEXT)
-            .map_err(|e| format!("SetMute: {e}"))?;
-        Ok(!now)
-    })
-}
-
-fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
-        },
-    }
-}
-
-fn tap(vk: VIRTUAL_KEY) {
-    let inputs = [key_input(vk, KEYBD_EVENT_FLAGS(0)), key_input(vk, KEYEVENTF_KEYUP)];
-    // SAFETY: valid INPUT array and size.
-    unsafe {
-        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
-pub fn media_play_pause() {
-    tap(VK_MEDIA_PLAY_PAUSE);
-}
-pub fn media_next() {
-    tap(VK_MEDIA_NEXT_TRACK);
-}
-pub fn media_prev() {
-    tap(VK_MEDIA_PREV_TRACK);
 }
 
 /// Maps a LANGID to a short layout label.

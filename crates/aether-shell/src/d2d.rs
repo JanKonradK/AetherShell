@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use aether_types::{DesignTokens, ScreenshotItem};
 use aether_ui::gfx::Gfx as UiGfx;
-use aether_ui::present::{Frame, LayeredSurface, OpaqueSurface, Presented, RectPx, RetainedSurface};
+use aether_ui::present::{OpaqueSurface, Presented, RectPx, RetainedSurface};
 use aether_ui::scene::{Align as UiAlign, BitmapData, Cmd as UiCmd, FontRole, Rect as UiRect};
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -28,12 +28,6 @@ impl Gfx {
 
     pub fn ui(&self) -> &UiGfx {
         &self.inner
-    }
-
-    /// Width of `text` in DIPs with the live (cached) tokens.
-    #[allow(dead_code)]
-    pub fn measure(&self, text: &str, font: Font) -> f32 {
-        self.measure_with(&crate::app::tokens(), text, font)
     }
 
     /// [`Self::measure`] with borrowed tokens: a `LayoutCache` hit allocates nothing.
@@ -113,65 +107,9 @@ impl Retained {
         self.inner.render(&gfx.inner, size_px, dpi, tokens, bg, cmds, dirty)
     }
 
-    /// Converts shell `cmds` and renders them (see [`Self::render_ui`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn render(
-        &mut self,
-        gfx: &Gfx,
-        size_px: (i32, i32),
-        dpi: u32,
-        tokens: &DesignTokens,
-        bg: u32,
-        cmds: &[Cmd],
-        dirty: Option<RectPx>,
-    ) -> Result<Presented> {
-        let ui_cmds = to_ui_cmds(cmds, &[]);
-        self.render_ui(gfx, size_px, dpi, tokens, bg, &ui_cmds, dirty)
-    }
-
     /// `BitBlt`s `rc_paint` of the retained frame; `false` before the first frame.
     pub fn blit(&self, hdc: HDC, rc_paint: RECT) -> bool {
         self.inner.blit(hdc, rc_paint)
-    }
-}
-
-/// Software `LayeredSurface` adapter for shell popups: dirty-rect commits and zero-copy moves.
-#[derive(Default)]
-#[allow(dead_code)]
-pub struct Layered {
-    inner: LayeredSurface,
-}
-
-#[allow(dead_code)]
-impl Layered {
-    pub fn release(&mut self) {
-        self.inner.reset();
-    }
-
-    /// Renders shell `cmds` into a `size` (physical px) surface and commits it; `dirty` limits the
-    /// redraw when safe (see [`LayeredSurface::present`]).
-    #[allow(clippy::too_many_arguments)]
-    pub fn present(
-        &mut self,
-        gfx: &Gfx,
-        hwnd: HWND,
-        size: (i32, i32),
-        dpi: u32,
-        cmds: &[Cmd],
-        shots: &[ScreenshotItem],
-        pos: Option<(i32, i32)>,
-        alpha: u8,
-        dirty: Option<RectPx>,
-    ) -> Result<Presented> {
-        let tokens = crate::app::tokens();
-        let ui_cmds = to_ui_cmds(cmds, shots);
-        let frame = Frame { pos, alpha, dirty, ..Frame::new(size.0, size.1, dpi, &tokens, &ui_cmds) };
-        self.inner.present(&gfx.inner, hwnd, &frame)
-    }
-
-    /// Moves / re-fades the last frame without redrawing; `false` before the first frame.
-    pub fn transform(&self, hwnd: HWND, pos: Option<(i32, i32)>, alpha: u8) -> bool {
-        self.inner.transform(hwnd, pos, alpha)
     }
 }
 
@@ -314,4 +252,49 @@ pub fn to_ui_cmds_live(cmds: &[Cmd], shots: &[ScreenshotItem], live: &[usize]) -
         }
     }
     out
+}
+
+/// Opt-in review images from the real software renderer, using test fixtures.
+#[cfg(test)]
+pub(crate) fn review_scene(
+    gfx: &aether_ui::gfx::Gfx, tokens: &aether_types::DesignTokens, cmds: &[UiCmd], size: (f32, f32), dpi: u32, name: &str,
+) {
+    let k = dpi as f32 / 96.;
+    let px = ((size.0 * k).ceil() as i32, (size.1 * k).ceil() as i32);
+    let mut surface = RetainedSurface::default();
+    surface.render(gfx, px, dpi, tokens, tokens.palette.panel_bg, cmds, None).unwrap();
+    if let Some(dir) = std::env::var_os("AETHER_DISPLAY_PROOFS") {
+        save_review_image(&surface, px, std::path::Path::new(&dir).join(format!("{name}.png")));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn save_review_image(surf: &RetainedSurface, (w, h): (i32, i32), path: std::path::PathBuf) {
+    use windows::Win32::Graphics::Gdi::*;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h,
+            biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: the top-down DIB owns w*h BGRA pixels until the balanced deletion below.
+    let mut pixels = unsafe {
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let old = SelectObject(dc, bmp.into());
+        assert!(surf.blit(dc, RECT { right: w, bottom: h, ..Default::default() }));
+        let _ = GdiFlush();
+        let data = std::slice::from_raw_parts(bits.cast::<u8>(), (w * h * 4) as usize).to_vec();
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        data
+    };
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    image::save_buffer(path, &pixels, w as _, h as _, image::ColorType::Rgba8).unwrap();
 }

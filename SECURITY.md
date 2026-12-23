@@ -105,6 +105,36 @@ do not install the helper. AetherShell works fully without it; RTSS caps then re
 The helper binary is never placed in a user-writable folder; any stray copy under
 `%LOCALAPPDATA%` is deleted on every install.
 
+## Optional prompt-free game launches
+
+Some games (kernel anti-cheat: ACE, mhyprot, EAC, ...) must run as administrator. By default
+AetherShell starts the game executable itself and Windows shows its standard UAC prompt.
+Games whose manifest asks for admin rights but ship no kernel anti-cheat are instead started
+unelevated with `__COMPAT_LAYER=RunAsInvoker` set only in the child's environment
+(`gaming.run_as_invoker`, default on); no prompt, no elevation.
+
+Opting in to **Launch without admin prompt (one-time setup)** on a game row:
+
+- Shows **one** UAC prompt for `schtasks.exe /create /xml` registering
+  `\AetherShell\Games\<game>`: no triggers (on demand only), `HighestAvailable` for your user
+  SID only, normal priority, and a task security descriptor
+  `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;<your SID>)`: you can read and run it but not change it.
+- Is **refused** unless the exact game executable exists and neither it nor its folder can be
+  modified by your unelevated account (checked by opening write / delete / ACL handles; nothing is
+  written). Games under `Program Files` pass; games in user-writable folders don't, since any
+  program running as you could otherwise swap the file and gain admin rights silently.
+- Runs the task only after reading its action back through the Task Scheduler API and checking it
+  still names exactly the executable and arguments the game resolves to; if validation fails, Snow stops
+  and reports the error without requesting elevation or opening a fallback launcher.
+- Is listed in **Settings → Gaming → Games that start without an admin prompt**; removing one
+  deletes the task (another UAC prompt, since only admins may delete it).
+
+Known limitation: between AetherShell writing the task XML to `%LOCALAPPDATA%\AetherShell\tasks`
+and the elevated `schtasks.exe` reading it, a process already running as you could swap it; the
+UAC prompt names `schtasks.exe`. As with the RTSS helper, this is not a boundary against code
+already running as your user. AetherShell never uses UAC bypasses (auto-elevating COM objects,
+`fodhelper` / `eventvwr` / `sdclt` hijacks, token theft, or disabling UAC).
+
 ## Unsigned binaries
 
 Release binaries are not code-signed. Windows SmartScreen may warn on first run. Verify the

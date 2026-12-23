@@ -20,23 +20,23 @@ mod dock;
 mod frame;
 mod gaming_flyout;
 mod guard_role;
+mod hearth;
 mod hot_corners;
 mod hotkeys;
 mod input;
 mod island;
 mod keyboard_flyout;
+mod launch_layouts;
 pub mod launcher_widgets;
 mod launcher_window;
 mod msg;
 mod ole_drag;
 mod ole_drop;
 mod osd;
-mod overlay_window;
 mod power_ui;
 mod power_user_menu;
 mod quick_action;
 mod quick_captures;
-mod replay_toast;
 mod roles;
 mod scene;
 mod settings_ui;
@@ -84,8 +84,6 @@ fn is_auxiliary_role(args: &[String]) -> bool {
                 | "--pick"
                 | "--ocr"
                 | "--pin-host"
-                | "--convert"
-                | "--thumb-worker"
                 | "--guard"
                 | "--restore-taskbar"
                 | "--restore-windows"
@@ -108,10 +106,6 @@ fn main() {
             deelevate::DeElevateStatus::Continue { running_elevated } => running_elevated,
         }
     };
-    // App roles: medium IL (OLE drag and drop), never the single-instance shell mutex (T9).
-    if let Some(code) = roles::try_run_app_role(&args) {
-        std::process::exit(code);
-    }
 
     // SAFETY: process-wide setup before any window exists. The mutex handle intentionally lives
     // until process exit; retry briefly so a de-elevated child waits for its parent to exit.
@@ -151,8 +145,8 @@ fn main() {
             }
         };
         if let Err(e) = run(running_elevated) {
-            let text = windows::core::HSTRING::from(format!("AetherShell could not start: {e}"));
-            MessageBoxW(None, &text, w!("AetherShell"), MB_ICONERROR);
+            let text = windows::core::HSTRING::from(format!("Snow could not start: {e}"));
+            MessageBoxW(None, &text, w!("Snow"), MB_ICONERROR);
         }
         app::uninstall();
         if ole {
@@ -177,15 +171,12 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     let windows = Windows {
         bar,
         launcher: launcher_window::create()?,
-        overlay: overlay_window::create()?,
     };
     let (init_win_key, init_win_s) = {
         let cfg = shared.config.lock();
         let no_game = shared.game.lock().active_game.is_none();
         (cfg.replace_win_key && no_game, cfg.desktop.replace_win_s && no_game)
     };
-    let replay_toast = replay_toast::ReplayToastManager::default();
-    replay_toast.set_notify(bar, WM_APP_TOAST);
     let capture_card = aether_ui::overlay::capture_card::CaptureCardHost::default();
     capture_card.set_notify(bar, app::WM_APP_CARD);
     app::install(
@@ -198,12 +189,10 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
             win_key: win_key::WinKeyGuard::start(bar, WM_APP_WIN_START, init_win_key, init_win_s),
             hot_corners: hot_corners::HotCornerTracker::new(),
             taskbar: taskbar_ctl::TaskbarController::new(),
-            replay_toast,
             capture_card,
             quiet_captures: Vec::new(),
             bar: Bar::new(bar),
             launcher: Default::default(),
-            overlay: Default::default(),
             notes: sys::NotesStore::load(),
         },
         windows,
@@ -228,7 +217,11 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     SHELL_HOOK.set(sys::shell_hook::register(bar.0 as isize).unwrap_or(0));
     // Launcher power commands use the native backend.
     power_ui::install_backend();
-    app::sync_config_mirrors();
+    // Drops the HKCU "Open with" registration of the retired Aether Photos / Video roles, so
+    // images and videos fall back to their Windows handlers. Never touches `UserChoice`.
+    std::thread::spawn(|| {
+        let _ = sys::assoc::remove_legacy_registration();
+    });
     // Before any OS surface syncs: roll back a preset apply that was cut short.
     desktop_preset::startup_recover();
     app::reposition_bar();
@@ -246,7 +239,6 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     if let Some(ref bad) = unparseable {
         app::warn_config_unparseable(bad);
     }
-    overlay_window::sync();
     // Game focus pacing and power-plan changes, both delivered to this thread.
     let focus_hook = app::install_focus_hook();
     // SAFETY: own window handle; the notification is unregistered after the loop.
@@ -280,6 +272,7 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
 }
 
 thread_local! {
+    static DISPLAY_RETRY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TASKBAR_CREATED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Registered `SHELLHOOK` message id (0 when unavailable).
     static SHELL_HOOK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -293,6 +286,7 @@ fn on_shell_hook(wp: WPARAM, lp: LPARAM) {
             dock::notify_windows_changed();
         }
         Some(sys::shell_hook::ShellEvent::Activated(h)) => dock::notify_foreground(h),
+        Some(sys::shell_hook::ShellEvent::Redraw(_)) => dock::notify_titles_changed(),
         None => {}
     }
 }
@@ -319,16 +313,13 @@ fn on_hotkey(hwnd: HWND, id: i32) {
         Hotkey::AiUsage => app::open_hub_tab(HubTab::AiUsage),
         Hotkey::Audio => sound_flyout::toggle(),
         Hotkey::Gaming => app::open_hub_tab(HubTab::Gaming),
-        Hotkey::Obs => app::open_hub_tab(HubTab::Obs),
-        Hotkey::Overlay => overlay_window::toggle(),
         Hotkey::Files => app::open_hub_tab(HubTab::Files),
-        Hotkey::Schedule => app::open_hub_tab(HubTab::Schedule),
+        Hotkey::Today => app::open_hub_tab(HubTab::Schedule),
         Hotkey::Network => app::open_hub_tab(HubTab::Network),
         Hotkey::Captures => app::open_hub_tab(HubTab::Captures),
-        Hotkey::SaveReplay => app::obs_save_replay(true),
         Hotkey::Lens => app::launch_lens("--lens"),
         Hotkey::ColorPick => app::launch_lens("--pick"),
-        Hotkey::Dock => dock::toggle(),
+        Hotkey::Dock => app::toggle_dock(),
     }
 }
 
@@ -339,16 +330,31 @@ fn report_window_op(ok: bool, verb: &str) {
     }
 }
 
+const DISPLAY_DELAYS_MS: [u32; 3] = [400, 1200, 3200];
+
+fn schedule_display_recheck() {
+    arm_display_sync(0);
+}
+
+fn arm_display_sync(attempt: usize) {
+    let Some(&delay) = DISPLAY_DELAYS_MS.get(attempt) else { return };
+    let hwnd = app::windows().bar;
+    if !hwnd.is_invalid() {
+        DISPLAY_RETRY.set(attempt);
+        frame::arm_timer(hwnd, app::TIMER_DISPLAY_SYNC, delay, None);
+    }
+}
+
 fn on_timer(hwnd: HWND, id: usize) {
     app::record_timer_fire(id);
     if id == app::TIMER_HOT_CORNERS {
+        // KillTimer cannot retract a WM_TIMER already on the queue.
+        if frame::is_paused() {
+            with_app(|a| a.hot_corners.pause(hwnd, id));
+            return;
+        }
         let cfg = app::config();
-        let dock_visible = dock::is_visible();
-        let (action, reveal) = with_app(|a| {
-            let fs = a.bar.any_fullscreen() || app::shared().game.lock().active_game.is_some();
-            let action = a.hot_corners.poll_trigger(&cfg.hot_corners, fs);
-            (action, a.hot_corners.poll_dock_edge(&cfg.dock, dock_visible, fs))
-        })
+        let (action, reveal) = with_app(|a| a.hot_corners.poll(&cfg.hot_corners, &cfg.dock))
         .unwrap_or((None, false));
         if reveal {
             app::post(hwnd, WM_APP_DOCK_REVEAL);
@@ -364,8 +370,21 @@ fn on_timer(hwnd: HWND, id: usize) {
         app::TIMER_CLOCK => app::clock_tick(),
         app::TIMER_LAYOUT => app::refresh_layout(),
         app::TIMER_REPOSITION => app::reposition_bar(),
-        app::TIMER_TOAST => app::tick_replay_toast(),
-        app::TIMER_REC_PULSE => app::rec_pulse_tick(),
+        app::TIMER_DISPLAY_SYNC if !frame::is_paused() => {
+            let next = DISPLAY_RETRY.get() + 1;
+            app::reposition_bar();
+            let ready = app::sync_corner_routes();
+            dock::refresh_config();
+            // The foreground may have changed without a WinEvent while the display slept.
+            // SAFETY: foreground query only.
+            let fg = unsafe { GetForegroundWindow() };
+            app::refresh_game_focus(fg);
+            dock::notify_foreground(fg.0 as isize);
+            settings_window::displays_changed();
+            if !ready {
+                arm_display_sync(next);
+            }
+        }
         app::TIMER_BAR_TIP => app::sync_bar_tip(),
         app::TIMER_CARD => app::tick_capture_card(),
         app::TIMER_COALESCE => app::invalidate_bars(),
@@ -392,7 +411,9 @@ fn on_appbar(hwnd: HWND, event: u32, lp: LPARAM) {
                 return;
             }
             // SAFETY: plain query.
-            app::refresh_game_focus(unsafe { GetForegroundWindow() });
+            let fg = unsafe { GetForegroundWindow() };
+            app::refresh_game_focus(fg);
+            dock::notify_foreground(fg.0 as isize);
             let after = if on { HWND_BOTTOM } else { HWND_TOPMOST };
             // SAFETY: own window, nothing borrowed.
             unsafe {
@@ -501,7 +522,7 @@ unsafe fn slot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
             Some(LRESULT(0))
         }
         WM_DPICHANGED => {
-            app::schedule_reposition();
+            schedule_display_recheck();
             Some(LRESULT(0))
         }
         WM_WINDOWPOSCHANGED => {
@@ -559,6 +580,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return LRESULT(0);
             }
             WM_APP_CHORD => app::on_chord(wp.0),
+            WM_APP_DOCK_HINTS => dock::show_numbers(wp.0 != 0),
             WM_APP_OSD => osd::on_message(wp.0),
             osd::WM_APP_OSD_PUMP => osd::pump(),
             WM_APP_VOLUME_EXT => {
@@ -584,16 +606,6 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 ai_flyout::refresh();
                 launcher_window::widget_data_changed();
             }
-            WM_APP_SCHEDULE => {
-                app::invalidate_bars();
-                today::refresh();
-                launcher_window::widget_data_changed();
-            }
-            WM_APP_OBS => {
-                app::invalidate_bars();
-                gaming_flyout::refresh();
-                overlay_window::sync();
-            }
             WM_APP_NET => {
                 app::invalidate_bars();
                 control_center::refresh();
@@ -612,19 +624,13 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 quick_captures::refresh();
                 app::drain_quick_signals();
             }
-            WM_APP_MEDIA | WM_APP_CLIPBOARD => quick_captures::refresh(),
+            WM_APP_CLIPBOARD => quick_captures::refresh(),
             WM_APP_GAMES => {
                 app::invalidate_bars();
                 gaming_flyout::refresh();
             }
-            WM_APP_REPLAY_SAVED => {
-                gaming_flyout::refresh();
-                quick_captures::refresh();
-                app::on_replay_output_event();
-            }
             WM_APP_SETTINGS => crate::settings_window::refresh_config(),
             WM_APP_TRAY_MENU => app::pump_tray_menu(),
-            WM_APP_TOAST => app::pump_replay_toast(),
             WM_APP_CAPTURE => {
                 if lp.0 != 0 {
                     // SAFETY: the watcher posts `Box::into_raw(Box<CaptureNotification>)` and gives up
@@ -651,7 +657,10 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 match wp.0 as u32 {
                     PBT_POWERSETTINGCHANGE => sys::gaming::invalidate_power_plan_cache(),
                     // Sleep resume: Explorer re-evaluates its taskbar on wake.
-                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => taskbar_ctl::reassert(),
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                        schedule_display_recheck();
+                        taskbar_ctl::reassert();
+                    }
                     _ => {}
                 }
                 return LRESULT(1);
@@ -661,12 +670,8 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     shell_guard::request_sync();
                 }
             }
-            WM_APP_DOCK => dock::toggle(),
-            WM_APP_DOCK_REVEAL => {
-                if !dock::is_visible() {
-                    dock::show();
-                }
-            }
+            WM_APP_DOCK => app::toggle_dock(),
+            WM_APP_DOCK_REVEAL if !frame::is_paused() && !settings_window::editing_corners() => dock::show(),
             WM_APP_HUB_MENU => {}
             WM_APP_DOCK_MENU => dock::pump_menu(),
             WM_APP_DOCK_ICONS => dock::drain_icons(),
@@ -683,7 +688,6 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 }
                 app::sync_win_key();
                 app::sync_hot_corners();
-                app::retarget_replay_toasts();
                 app::invalidate_bars();
                 gaming_flyout::refresh();
             }
@@ -716,16 +720,15 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 app::stop_timer(hwnd, app::TIMER_CARD);
                 // One slot per display (`MonitorTarget::All`), re-homed / created / destroyed.
                 app::reposition_bar();
-                // Displays keep settling after the first notification: re-check once debounced.
-                app::schedule_reposition();
+                schedule_display_recheck();
                 app::refresh_game_focus(GetForegroundWindow());
                 app::sync_hot_corners();
-                app::retarget_replay_toasts();
                 taskbar_ctl::reassert();
                 if let Some(m) = sys::shell_hook::register(hwnd.0 as isize) {
                     SHELL_HOOK.set(m);
                 }
                 dock::on_display_change();
+                settings_window::displays_changed();
             }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
@@ -777,26 +780,18 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 with_app(|a| {
                     a.taskbar.restore_on_exit();
                     a.tray_menu.dismiss();
-                    a.replay_toast.clear();
                     a.capture_card.hide_now();
                     a.hub_tooltip.hide();
-                    a.hot_corners.sync_runtime(
-                        hwnd,
-                        app::TIMER_HOT_CORNERS,
-                        &aether_types::HotCornersConfig::default(),
-                        &[],
-                        true,
-                    );
+                    a.hot_corners.pause(hwnd, app::TIMER_HOT_CORNERS);
                     hotkeys::unregister_all(hwnd, &a.bindings);
                     a.tray.remove(hwnd);
                 });
                 dock::hide();
                 #[cfg(debug_assertions)]
                 eprintln!(
-                    "AetherShell bar: frames {} · clock {} · rec pulse {} · coalesced {}",
+                    "AetherShell bar: frames {} · clock {} · coalesced {}",
                     frame::stats().frames,
                     app::timer_fires(app::TIMER_CLOCK),
-                    app::timer_fires(app::TIMER_REC_PULSE),
                     app::timer_fires(app::TIMER_COALESCE),
                 );
                 PostQuitMessage(0);
@@ -812,7 +807,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     a.bar.slots.iter_mut().for_each(|s| s.registered = false);
                     a.tray.show(hwnd);
                 });
-                app::schedule_reposition();
+                schedule_display_recheck();
                 // A mode that never applied (logon race: no tray yet) is applied now, not only
                 // re-asserted (which does nothing while the controller is still untouched).
                 let drifted = with_app(|a| a.taskbar.current_mode()).is_some_and(|m| m != app::config().desktop.taskbar_mode);

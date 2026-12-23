@@ -413,13 +413,9 @@ pub fn scan_recent_installs() -> Vec<InstalledAppEntry> {
 
 /// Build the full Files hub snapshot.
 pub fn scan_files_hub(cfg: &Config) -> FilesHubSnapshot {
-    let everything_running = crate::everything::is_everything_running();
-    let everything_installed = everything_running
-        || crate::everything::resolve_everything_exe(&cfg.everything_exe).is_some()
-        || crate::everything::resolve_everything_exe("").is_some();
     FilesHubSnapshot {
-        everything_running,
-        everything_installed,
+        everything_running: false,
+        everything_installed: false,
         favorites: if cfg.favorite_folders.is_empty() { default_favorites() } else { cfg.favorite_folders.clone() },
         recent_downloads: scan_downloads(),
         recent_files: scan_recent_files(),

@@ -211,6 +211,8 @@ impl PopoverHost {
         self.closing = false;
         self.content_frames = false;
         self.window.hide();
+        self.surface.reset();
+        self.shadow = None;
     }
 
     pub fn is_visible(&self) -> bool {

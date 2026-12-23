@@ -44,7 +44,7 @@ pub fn group_of(category: LauncherCategory) -> Group {
     use LauncherCategory as C;
     match category {
         C::App | C::Game => Group::Applications,
-        C::File | C::Folder | C::Media => Group::Files,
+        C::File | C::Folder => Group::Files,
         C::Clipboard => Group::Clipboard,
         C::Settings => Group::Settings,
         _ => Group::Commands,
@@ -127,6 +127,8 @@ pub(super) fn draw_list(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>, list: R
     c.begin_clip(list);
     if let Some(pill) = v.pill {
         c.fill(pill, row_radius(v.tokens).min(0.4 * pill.h), pal.pill_hover);
+        // Follows the gliding selection, distinct from the pointer hover wash.
+        c.fill(Rect::new(pill.x, pill.y + 12.0, 3.0, pill.h - 24.0), 1.0, pal.accent);
     }
     for (y, slot) in &layout.slots {
         let top = list.y + y - v.scroll;
@@ -161,7 +163,16 @@ fn draw_row(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>, r: Rect, item: &Lau
     icon_slot(c, icon_r, v.icons, icon_path(&item.action), action_glyph(&item.action));
 
     let x = r.x + ROW_TEXT_X;
-    let space = r.right() - 12.0 - x;
+    let mut space = r.right() - 12.0 - x;
+    if selected && v.fresh {
+        let verb = super::primary_verb(&item.action);
+        let width = (v.measure)(verb, Font::Small).ceil() + 2.0;
+        let key = Rect::new(r.right() - 38.0, r.y + (r.h - 20.0) * 0.5, 28.0, 20.0);
+        c.fill(key, 5.0, pal.panel_bg);
+        c.text(key, "\u{E751}", Font::Icon, pal.text, Align::Center);
+        c.text(Rect::new(key.x - 8.0 - width, r.y, width, r.h), verb, Font::Small, pal.muted, Align::Right);
+        space -= width + 50.0;
+    }
     let sub = display_subtitle(item);
     let title_max = if sub.is_empty() { space } else { space * 0.6 };
     let title_w = ((v.measure)(&item.title, Font::Ui).ceil() + 2.0).min(title_max);

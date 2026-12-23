@@ -62,7 +62,6 @@ pub enum CaptureKind {
     #[default]
     Screenshot,
     Download,
-    Recording,
 }
 
 impl CaptureKind {
@@ -70,7 +69,6 @@ impl CaptureKind {
         match self {
             Self::Screenshot => "\u{E722}",
             Self::Download => "\u{E896}",
-            Self::Recording => "\u{E714}",
         }
     }
 
@@ -78,7 +76,6 @@ impl CaptureKind {
         match self {
             Self::Screenshot => "screenshots",
             Self::Download => "downloads",
-            Self::Recording => "recordings",
         }
     }
 }
@@ -436,6 +433,7 @@ impl CaptureCardHost {
     pub fn hide_now(&mut self) {
         self.window.hide();
         self.shadow.hide();
+        self.surface.reset();
         self.item = None;
         self.closing = false;
         self.deadline = None;

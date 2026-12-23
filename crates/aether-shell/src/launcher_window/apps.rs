@@ -426,12 +426,11 @@ mod tests {
             ],
             generation: 1,
         };
-        let p = pins(&cfg_with(&["wt.exe", "obs64.exe", "localsend_app.exe", "FPilot", "nothing.exe"]), Some(&catalog));
+        let p = pins(&cfg_with(&["wt.exe", "localsend_app.exe", "FPilot", "nothing.exe"]), Some(&catalog));
         let icons: Vec<Option<&str>> = p.iter().map(|t| t.icon.as_deref()).collect();
-        assert_eq!(icons, [Some(terminal), Some(obs), Some(localsend), Some(fpilot), None]);
+        assert_eq!(icons, [Some(terminal), Some(localsend), Some(fpilot), None]);
         // Built-in names stay; only exact targets rename a pin.
         assert_eq!(p[0].title, "Terminal");
-        assert_eq!(p[1].title, "OBS Studio");
         // Matching rules: exact target, exe/shortcut leaf, then display name.
         assert_eq!(catalog_match(&catalog, &localsend.to_uppercase(), "").map(|a| a.name.as_str()), Some("LocalSend"));
         assert_eq!(catalog_match(&catalog, r"D:\Portable\LOCALSEND_APP.EXE", "").map(|a| a.name.as_str()), Some("LocalSend"));

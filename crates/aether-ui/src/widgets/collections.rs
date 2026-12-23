@@ -162,7 +162,10 @@ impl Tabs<'_> {
         let gap = scaled(tokens, 2.0);
         match self.mode {
             TabStripMode::LeftRail => {
-                let h = scaled(tokens, 34.0);
+                // A tall navigation rail may allocate more breathing room.
+                // Keep the compact target as the minimum on short screens.
+                let available = (rect.h + gap) / self.items.len().max(1) as f32 - gap;
+                let h = available.clamp(scaled(tokens, 34.0), scaled(tokens, 42.0));
                 Rect::new(rect.x, rect.y + i as f32 * (h + gap), rect.w, h)
             }
             TabStripMode::Horizontal => {
@@ -202,9 +205,12 @@ impl Tabs<'_> {
         let gliding = highlight.filter(|r| r.w > 0.0 && r.h > 0.0 && self.selected < self.items.len());
         with_clip(c, rect, |c| {
             let p = c.pal;
+            let selected_fill = if c.tokens.theme == aether_types::ThemeName::Hearth {
+                c.tokens.selected_bg
+            } else { alpha(p.accent, 0x1E) };
             if let Some(g) = gliding {
                 let radius = c.tokens.pill_radius;
-                c.fill(g, radius, alpha(p.accent, 0x1E));
+                c.fill(g, radius, selected_fill);
                 let bar = self.indicator_rect(&c.tokens, g);
                 c.fill(bar, 2.0, p.accent);
             }
@@ -217,7 +223,7 @@ impl Tabs<'_> {
                 }
                 let radius = c.tokens.pill_radius;
                 if active && gliding.is_none() {
-                    c.fill(tab, radius, alpha(p.accent, 0x1E));
+                    c.fill(tab, radius, selected_fill);
                 } else if hit.hovered && !active {
                     c.fill(tab, radius, p.pill_hover);
                 }

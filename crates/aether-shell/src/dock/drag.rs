@@ -2,12 +2,12 @@
 //!
 //! A press on an app tile becomes a drag after `SM_CXDRAG`. The dragged tile follows the cursor
 //! 1:1 along the main axis, lifted 4 DIP at 0.92 opacity, while its neighbours glide (slot
-//! springs) to open a gap at the insertion point. Dropping an unpinned app among the pinned ones
-//! keeps it in the Dock at that index; pulling a pinned tile more than `0.75 × icon` inwards fades
+//! springs) to open a gap at the insertion point. Pinned apps move within their own group, open or
+//! not. Dropping an open app into the pinned group keeps it in the Dock at that place; pulling a pinned tile more than `0.75 × icon` inwards fades
 //! it to 0.5 with a "Remove" label and removes it on release. Esc, `WM_CAPTURECHANGED` and
 //! `WM_CANCELMODE` cancel: everything glides back.
 
-use super::layout::{beyond_unpin, DockGeom, SEP_ZONE};
+use super::layout::{beyond_unpin, DockGeom, Insertion, SEP_ZONE};
 use super::state::{pins_with, pins_without, Section, TileKey};
 
 /// A tile being dragged.
@@ -23,8 +23,8 @@ pub struct DragState {
     pub main: f32,
     /// Inward pull (DIP) from the resting cross position.
     pub pull: f32,
-    /// Pinned insertion index while over the pinned span.
-    pub insert: Option<usize>,
+    /// Place it would take while over its group.
+    pub insert: Option<Insertion>,
     pub removing: bool,
 }
 
@@ -52,9 +52,8 @@ impl DragState {
         self.main = m - self.grab;
         self.pull = (g.cross_of(pt) - rest_cross).max(0.0);
         self.removing = self.was_pinned && beyond_unpin(self.pull, g.icon);
-        let (a, b) = g.pinned_span();
         let center = self.main + g.slot() * 0.5;
-        self.insert = (!self.removing && self.spec.is_some() && center >= a && center <= b).then(|| g.insert_index(center, self.key));
+        self.insert = if self.removing || self.spec.is_none() { None } else { g.insertion(self.key, center) };
     }
 
     /// Lift (DIP) and opacity of the dragged tile.
@@ -67,45 +66,45 @@ impl DragState {
     }
 
     /// Target slot starts of every other tile while dragging: the dragged tile leaves its slot
-    /// and, over the pinned span, opens a gap at [`Self::insert`].
+    /// and, over its group, opens a gap at [`Self::insert`].
     pub fn preview(&self, g: &DockGeom) -> Vec<(TileKey, f32)> {
         let slot = g.slot();
-        let mut lead: Vec<TileKey> = Vec::new();
-        let mut pinned: Vec<Option<TileKey>> = Vec::new();
-        let mut rest: Vec<(Section, TileKey)> = Vec::new();
-        for (t, _) in &g.tiles {
-            if t.key == self.key {
-                continue;
+        let mut order: Vec<(Section, Option<TileKey>)> = Vec::with_capacity(g.tiles.len() + 1);
+        // Where the gap goes when no tile follows it in its group.
+        let (mut end, mut open_end) = (None, 0);
+        let mut pins = 0;
+        let mut gap = self.insert;
+        for (t, _) in g.tiles.iter().filter(|(t, _)| t.key != self.key) {
+            if let Some(i) = gap.filter(|i| t.section == i.section && t.pinned) {
+                if pins == i.at {
+                    order.push((i.section, None));
+                    gap = None;
+                }
+                pins += 1;
+                end = Some(order.len() + 1);
             }
-            match (t.section, t.key) {
-                (Section::Pinned, TileKey::Apps) => lead.push(t.key),
-                (Section::Pinned, k) => pinned.push(Some(k)),
-                (s, k) => rest.push((s, k)),
+            order.push((t.section, Some(t.key)));
+            if t.section == Section::Running {
+                open_end = order.len();
             }
         }
-        if let Some(i) = self.insert {
-            pinned.insert(i.min(pinned.len()), None);
+        if let Some(i) = gap {
+            let at = end.unwrap_or(if i.section == Section::Running { 1 } else { open_end });
+            order.insert(at.min(order.len()), (i.section, None));
         }
         let mut out = Vec::with_capacity(g.tiles.len());
-        let Some(&(_, start)) = g.tiles.first() else { return out };
-        let mut m = start;
-        for k in lead {
-            out.push((k, m));
-            m += slot;
-        }
-        for k in pinned {
-            if let Some(k) = k {
-                out.push((k, m));
+        let Some(&(first, mut m)) = g.tiles.first() else { return out };
+        let mut prev = first.section;
+        for (section, key) in order {
+            if g.anchored && section == Section::Utility {
+                out.extend(key.and_then(|k| g.tile(k)).map(|(t, rest)| (t.key, rest)));
+                continue;
             }
-            m += slot;
-        }
-        let mut prev = Section::Pinned;
-        for (s, k) in rest {
-            if s != prev {
+            if section != prev {
                 m += SEP_ZONE;
-                prev = s;
+                prev = section;
             }
-            out.push((k, m));
+            out.extend(key.map(|k| (k, m)));
             m += slot;
         }
         out
@@ -119,7 +118,7 @@ impl DragState {
         }
         match self.insert {
             Some(i) => {
-                let next = pins_with(pins, spec, i);
+                let next = pins_with(pins, spec, i.pin);
                 if next.iter().map(|p| p.to_ascii_lowercase()).eq(pins.iter().map(|p| p.to_ascii_lowercase())) {
                     DragOutcome::None
                 } else {
@@ -140,14 +139,16 @@ mod tests {
     use windows::Win32::Foundation::RECT;
 
     fn geom(pos: DockPosition) -> DockGeom {
+        let app = |i: u64, section, pinned| Tile { key: TileKey::App(i), section, group: Some(i as usize - 1), pinned };
+        let other = |key, section| Tile { key, section, group: None, pinned: false };
         let tiles = vec![
-            Tile { key: TileKey::Apps, section: Section::Pinned, group: None, running: false },
-            Tile { key: TileKey::App(1), section: Section::Pinned, group: Some(0), running: false },
-            Tile { key: TileKey::App(2), section: Section::Pinned, group: Some(1), running: false },
-            Tile { key: TileKey::App(3), section: Section::Pinned, group: Some(2), running: false },
-            Tile { key: TileKey::App(4), section: Section::Running, group: Some(3), running: true },
-            Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, running: false },
-            Tile { key: TileKey::Trash, section: Section::Utility, group: None, running: false },
+            other(TileKey::Apps, Section::Running),
+            app(4, Section::Running, false),
+            app(1, Section::Pinned, true),
+            app(2, Section::Pinned, true),
+            app(3, Section::Pinned, true),
+            other(TileKey::Stack(StackKind::Downloads), Section::Utility),
+            other(TileKey::Trash, Section::Utility),
         ];
         compute(&tiles, Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 96, seam: false }, pos, 48.0, 0)
     }
@@ -170,7 +171,7 @@ mod tests {
             // Drag pinned "c" (App 3) before "a" (App 1).
             let mut d = DragState::new(TileKey::App(3), Some("c.exe".into()), true, start(TileKey::App(3)), start(TileKey::App(3)) + slot * 0.5);
             d.update(&g, point(&g, start(TileKey::App(1)) + 4.0, 2.0), rest_c);
-            assert_eq!(d.insert, Some(0), "{pos:?}");
+            assert_eq!(d.insert.map(|i| i.pin), Some(0), "{pos:?}");
             assert!(!d.removing);
             assert_eq!(d.outcome(&pins), DragOutcome::Pins(["c.exe", "a.exe", "b.exe"].map(String::from).to_vec()));
             let pv = d.preview(&g);
@@ -189,16 +190,20 @@ mod tests {
             assert!(!d.removing);
             assert_eq!(d.look().1, crate::dock::render::DRAG_ALPHA);
             assert_eq!(d.outcome(&pins), DragOutcome::None, "{pos:?}: dropped in place changes nothing");
-            // A running app dragged into the pinned span is kept in the Dock at that index.
+            // The preview of a tile held over its own slot is the layout itself.
+            for (k, m) in d.preview(&g) {
+                assert!((m - start(k)).abs() < 0.01, "{pos:?}: {k:?} stays");
+            }
+            // A running app dragged into the pinned group is kept in the Dock at that index.
             let mut r = DragState::new(TileKey::App(4), Some(r"C:\x\run.exe".into()), false, start(TileKey::App(4)), start(TileKey::App(4)) + slot * 0.5);
             r.update(&g, point(&g, start(TileKey::App(2)) + slot * 0.5 + 1.0, 0.0), rest_c);
-            assert_eq!(r.insert, Some(2));
+            assert_eq!(r.insert.map(|i| i.pin), Some(2));
             assert_eq!(r.outcome(&pins), DragOutcome::Pins(vec!["a.exe".into(), "b.exe".into(), r"C:\x\run.exe".into(), "c.exe".into()]));
             // Running apps are never "removed" by pulling.
             r.update(&g, point(&g, start(TileKey::App(4)) + slot * 0.5, g.icon), rest_c);
             assert!(!r.removing);
-            // Dropped back in the running section: nothing changes.
-            r.update(&g, point(&g, start(TileKey::Trash), 0.0), rest_c);
+            // Dropped back among the open apps: nothing changes.
+            r.update(&g, point(&g, start(TileKey::App(4)) + slot * 0.5, 0.0), rest_c);
             assert_eq!((r.insert, r.outcome(&pins)), (None, DragOutcome::None));
         }
         assert!(!exceeds_drag((0, 0), (4, 4), (4, 4)));

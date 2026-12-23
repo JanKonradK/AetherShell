@@ -135,6 +135,69 @@ pub fn battery() -> Option<BatteryState> {
 // ---------------------------------------------------------------------------------------------
 // Power plans (schemes) and the Windows 11 power mode overlay
 
+/// Per-plan inactivity timeouts, in seconds. Zero means never.
+#[derive(Clone, Copy, Debug)]
+pub struct IdleTimer {
+    pub sleep: bool,
+    pub battery: bool,
+}
+
+impl IdleTimer {
+    fn keys(self) -> (GUID, GUID) {
+        use windows::Win32::System::SystemServices::*;
+        if self.sleep {
+            (GUID_SLEEP_SUBGROUP, GUID_STANDBY_TIMEOUT)
+        } else {
+            (GUID_VIDEO_SUBGROUP, GUID_VIDEO_POWERDOWN_TIMEOUT)
+        }
+    }
+
+    pub fn seconds(self, plan: Guid128) -> Option<u32> {
+        use windows::Win32::System::Power::{PowerReadACValueIndex, PowerReadDCValueIndex};
+        let scheme = GUID::from_u128(plan.0);
+        let (group, key) = self.keys();
+        let mut seconds = 0;
+        // SAFETY: all GUIDs and the output live through the synchronous query.
+        let rc = unsafe {
+            if self.battery {
+                PowerReadDCValueIndex(None, Some(&scheme), Some(&group), Some(&key), &mut seconds)
+            } else {
+                PowerReadACValueIndex(None, Some(&scheme), Some(&group), Some(&key), &mut seconds).0
+            }
+        };
+        (rc == ERROR_SUCCESS.0).then_some(seconds)
+    }
+
+    fn write(self, plan: Guid128, seconds: u32) -> bool {
+        use windows::Win32::System::Power::{PowerWriteACValueIndex, PowerWriteDCValueIndex};
+        let scheme = GUID::from_u128(plan.0);
+        let (group, key) = self.keys();
+        // SAFETY: typed power setting GUIDs and the caller's plan stay live through the call.
+        unsafe {
+            if self.battery {
+                PowerWriteDCValueIndex(None, &scheme, Some(&group), Some(&key), seconds) == ERROR_SUCCESS.0
+            } else {
+                PowerWriteACValueIndex(None, &scheme, Some(&group), Some(&key), seconds) == ERROR_SUCCESS
+            }
+        }
+    }
+
+    pub fn set(self, plan: Guid128, minutes: u32) -> Result<(), String> {
+        let old = self.seconds(plan).ok_or("Power timer unavailable")?;
+        if minutes > 1440 || active_scheme() != Some(plan) {
+            return Err("Power plan changed. Reopen Power & sleep.".into());
+        }
+        let seconds = minutes * 60;
+        if old == seconds { return Ok(()); }
+        if !self.write(plan, seconds) { return Err("Windows refused the timer change".into()); }
+        if active_scheme() != Some(plan) || set_plan(plan).is_err() || self.seconds(plan) != Some(seconds) {
+            if self.write(plan, old) && active_scheme() == Some(plan) { let _ = set_plan(plan); }
+            return Err("Could not apply the timer. Check your power plan.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Every power scheme (`PowerEnumerate(ACCESS_SCHEME)`) with its friendly name; the active one is
 /// flagged. Empty when powrprof refuses.
 pub fn plans() -> Vec<PowerPlan> {
@@ -183,7 +246,7 @@ pub fn set_plan(guid: Guid128) -> Result<(), String> {
     }
 }
 
-fn active_scheme() -> Option<Guid128> {
+pub fn active_scheme() -> Option<Guid128> {
     // SAFETY: the GUID is LocalAlloc'd by the API and freed here.
     unsafe {
         let mut p: *mut GUID = std::ptr::null_mut();

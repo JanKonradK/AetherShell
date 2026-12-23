@@ -4,9 +4,8 @@
 //! and the Settings preview own the windows, the clock and the commands; both use these rectangles.
 
 use aether_types::{
-    media_caps, AiAccountUsage, AiUsageSnapshot, CalendarEvent, ControlCenterSnapshot, DesignTokens, HubTab,
-    LauncherWidgetItem, LauncherWidgetsConfig, MediaCmd, NowPlaying, PlaybackStatus, PomodoroPhase, PomodoroSnapshot,
-    ScheduleSnapshot, ThemePalette,
+    media_caps, AiAccountUsage, AiUsageSnapshot, ControlCenterSnapshot, DesignTokens, HubTab, LauncherWidgetItem,
+    LauncherWidgetsConfig, MediaCmd, NowPlaying, PlaybackStatus, PomodoroPhase, PomodoroSnapshot, ThemePalette,
 };
 use chrono::{Local, TimeZone};
 
@@ -33,7 +32,7 @@ pub const SHIFTED_SUGGESTED_ALONE_Y: f32 = 190.0;
 pub const BODY_BOTTOM: f32 = 508.0;
 /// Actionable entries of the whole deck, widgets and the page button included.
 pub const MAX_DECK_ENTRIES: usize = 12;
-pub const MAX_WIDGETS: usize = 4;
+pub const MAX_WIDGETS: usize = 3;
 /// Narrowest readable card at the default 13 DIP body size.
 pub const MIN_CARD_W: f32 = 150.0;
 /// Card widths that unlock the supporting detail and the context.
@@ -59,19 +58,17 @@ const GLYPH_RESET: &str = "\u{E72C}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WidgetId {
-    Schedule,
     NowPlaying,
     Focus,
     AiUsage,
 }
 
 impl WidgetId {
-    pub const ALL: [WidgetId; MAX_WIDGETS] = [Self::Schedule, Self::NowPlaying, Self::Focus, Self::AiUsage];
+    pub const ALL: [WidgetId; MAX_WIDGETS] = [Self::NowPlaying, Self::Focus, Self::AiUsage];
 
     /// Stable key in `[launcher_widgets] items`.
     pub fn id(&self) -> &'static str {
         match self {
-            Self::Schedule => "schedule",
             Self::NowPlaying => "now_playing",
             Self::Focus => "focus",
             Self::AiUsage => "ai_usage",
@@ -84,7 +81,6 @@ impl WidgetId {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Schedule => "Schedule",
             Self::NowPlaying => "Now playing",
             Self::Focus => "Focus",
             Self::AiUsage => "AI usage",
@@ -93,7 +89,6 @@ impl WidgetId {
 
     pub fn glyph(&self) -> &'static str {
         match self {
-            Self::Schedule => "\u{E787}",
             Self::NowPlaying => "\u{E8D6}",
             Self::Focus => "\u{E916}",
             Self::AiUsage => "\u{E99A}",
@@ -157,7 +152,6 @@ pub fn legal_ratios(count: usize) -> &'static [&'static [u8]] {
         1 => &[&[1]],
         2 => &[&[1, 1], &[1, 2], &[2, 1], &[1, 3], &[3, 1]],
         3 => &[&[1, 1, 1], &[2, 1, 1], &[1, 2, 1], &[1, 1, 2]],
-        4 => &[&[1, 1, 1, 1]],
         _ => &[],
     }
 }
@@ -450,7 +444,6 @@ pub fn trim_to_body(mut entries: Vec<IdleEntry>, width: f32, row_height_extra: f
 /// Live data of one frame, copied out of the worker's shared state.
 #[derive(Debug, Clone, Copy)]
 pub struct WidgetSnapshots<'a> {
-    pub schedule: &'a ScheduleSnapshot,
     pub cc: &'a ControlCenterSnapshot,
     pub pomo: &'a PomodoroSnapshot,
     pub ai: &'a AiUsageSnapshot,
@@ -458,7 +451,6 @@ pub struct WidgetSnapshots<'a> {
     pub now: i64,
     /// Length of the next focus session.
     pub focus_mins: u32,
-    pub has_calendars: bool,
     pub has_ai_accounts: bool,
 }
 
@@ -523,7 +515,6 @@ fn non_empty(s: &str) -> Option<String> {
 /// Content and primary action of `id` for a card `width` DIPs wide.
 pub fn build_card(id: WidgetId, snap: &WidgetSnapshots<'_>, width: f32) -> WidgetCard {
     let (action, mut content) = match id {
-        WidgetId::Schedule => schedule_content(snap),
         WidgetId::NowPlaying => media_content(snap.cc.now_playing.as_ref()),
         WidgetId::Focus => focus_content(snap),
         WidgetId::AiUsage => ai_content(snap),
@@ -544,54 +535,6 @@ pub fn build_card(id: WidgetId, snap: &WidgetSnapshots<'_>, width: f32) -> Widge
         accessible_name: format!("{}, {}", id.label(), content.spoken),
         menu: content.menu,
     }
-}
-
-/// `"Now"`, `"14:30"`, `"Thu 09:00"`, `"All day"` or `"Thu all day"`.
-fn when(ev: &CalendarEvent, current: bool, now: i64) -> String {
-    let start = Local.timestamp_opt(ev.start_epoch, 0).earliest();
-    let today = Local.timestamp_opt(now, 0).earliest().map(|d| d.date_naive());
-    let is_today = current || start.map(|d| d.date_naive()) == today;
-    let format = |f: &str| start.map_or_else(String::new, |d| d.format(f).to_string());
-    match (ev.all_day, is_today) {
-        (true, true) => "All day".into(),
-        (true, false) => format("%a all day"),
-        (false, _) if current => "Now".into(),
-        (false, true) => format("%H:%M"),
-        (false, false) => format("%a %H:%M"),
-    }
-}
-
-fn schedule_content(snap: &WidgetSnapshots<'_>) -> (WidgetAction, Content) {
-    let open = WidgetAction::OpenHub(HubTab::Schedule);
-    let menu = vec![command("Open Schedule", WidgetId::Schedule.glyph(), open)];
-    let s = snap.schedule;
-    let failed = !s.feed_errors.is_empty();
-    let event = s.current_event.as_ref().map(|e| (e, true)).or_else(|| s.next_event.as_ref().map(|e| (e, false)));
-    let Some((ev, current)) = event else {
-        let value = match (snap.has_calendars, failed) {
-            (false, _) => "Connect calendar",
-            (true, true) => "Calendar sync failed",
-            (true, false) => "No upcoming events",
-        };
-        return (open, Content { alert: snap.has_calendars && failed, ..Content::plain(value, menu) });
-    };
-    let time = when(ev, current, snap.now);
-    let title = non_empty(&ev.title).unwrap_or_else(|| "Untitled event".into());
-    let place = non_empty(&ev.location);
-    let mut spoken = format!("{time}, {title}");
-    for extra in place.iter().map(String::as_str).chain(failed.then_some("calendar sync failed")) {
-        spoken.push_str(", ");
-        spoken.push_str(extra);
-    }
-    let content = Content {
-        // The time comes first, so an ellipsis can only shorten the title.
-        compact: format!("{time} · {title}"),
-        detail: Some(title),
-        context: if failed { Some("Sync failed".into()) } else { place },
-        spoken,
-        ..Content::plain(&time, menu)
-    };
-    (open, content)
 }
 
 fn media_content(np: Option<&NowPlaying>) -> (WidgetAction, Content) {
@@ -711,16 +654,6 @@ fn ai_content(snap: &WidgetSnapshots<'_>) -> (WidgetAction, Content) {
 /// Card with made-up data and no menu, for the Settings preview. The preview never runs `action`.
 pub fn build_sample_card(id: WidgetId, width: f32) -> WidgetCard {
     let at = |h, m| Local.with_ymd_and_hms(2026, 1, 5, h, m, 0).earliest().map_or(0, |d| d.timestamp());
-    let schedule = ScheduleSnapshot {
-        next_event: Some(CalendarEvent {
-            title: "Design review".into(),
-            start_epoch: at(14, 30),
-            end_epoch: at(15, 0),
-            location: "Room 4".into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
     let cc = ControlCenterSnapshot {
         now_playing: Some(NowPlaying {
             app: "Sample".into(),
@@ -745,13 +678,11 @@ pub fn build_sample_card(id: WidgetId, width: f32) -> WidgetCard {
     };
     let ai = AiUsageSnapshot { accounts: vec![account(None), account(None), account(Some("sample"))], ..Default::default() };
     let snap = WidgetSnapshots {
-        schedule: &schedule,
         cc: &cc,
         pomo: &pomo,
         ai: &ai,
         now: at(14, 0),
         focus_mins: 25,
-        has_calendars: true,
         has_ai_accounts: true,
     };
     let mut card = build_card(id, &snap, width);
@@ -795,11 +726,7 @@ pub fn widget_menu(card: &WidgetCard, cfg: &LauncherWidgetsConfig, page_count: u
 
 /// Footer glance without a subject that a visible widget already shows.
 pub fn filter_glance(glance: Option<Glance>, visible_widgets: &[WidgetId]) -> Option<Glance> {
-    glance.filter(|g| match g.tab {
-        HubTab::Schedule => !visible_widgets.contains(&WidgetId::Schedule),
-        HubTab::AiUsage => !visible_widgets.contains(&WidgetId::AiUsage),
-        _ => true,
-    })
+    glance.filter(|g| g.tab != HubTab::AiUsage || !visible_widgets.contains(&WidgetId::AiUsage))
 }
 
 // ---------- Contrast ----------
@@ -1033,7 +960,7 @@ pub fn step_deck_selection(nav: DeckNav, entries: &[IdleEntry], widgets: &[Widge
 mod tests {
     use super::*;
     use aether_types::{Config, LauncherAction, SurfaceStyle, ThemeName};
-    use WidgetId::{AiUsage, Focus, NowPlaying as Media, Schedule};
+    use WidgetId::{AiUsage, Focus, NowPlaying as Media};
 
     const WIDTH: f32 = 720.0;
     const EPS: f32 = 0.01;
@@ -1078,7 +1005,6 @@ mod tests {
 
     /// Owned data behind a [`WidgetSnapshots`].
     struct Data {
-        schedule: ScheduleSnapshot,
         cc: ControlCenterSnapshot,
         pomo: PomodoroSnapshot,
         ai: AiUsageSnapshot,
@@ -1088,7 +1014,6 @@ mod tests {
     impl Default for Data {
         fn default() -> Self {
             Self {
-                schedule: Default::default(),
                 cc: Default::default(),
                 pomo: Default::default(),
                 ai: Default::default(),
@@ -1100,13 +1025,11 @@ mod tests {
     impl Data {
         fn card(&self, id: WidgetId, width: f32) -> WidgetCard {
             let snap = WidgetSnapshots {
-                schedule: &self.schedule,
                 cc: &self.cc,
                 pomo: &self.pomo,
                 ai: &self.ai,
                 now: at(5, 14, 0),
                 focus_mins: 25,
-                has_calendars: self.connected,
                 has_ai_accounts: self.connected,
             };
             build_card(id, &snap, width)
@@ -1115,16 +1038,6 @@ mod tests {
 
     fn at(day: u32, h: u32, m: u32) -> i64 {
         Local.with_ymd_and_hms(2026, 1, day, h, m, 0).earliest().unwrap().timestamp()
-    }
-
-    fn event(title: &str, start: i64) -> CalendarEvent {
-        CalendarEvent {
-            title: title.into(),
-            start_epoch: start,
-            end_epoch: start + 1800,
-            location: "Room 4".into(),
-            ..Default::default()
-        }
     }
 
     fn playing(status: PlaybackStatus, caps: u8) -> ControlCenterSnapshot {
@@ -1170,99 +1083,97 @@ mod tests {
         for a in [A::Media(MediaCmd::Next), A::FocusStart, A::FocusPauseResume, A::FocusReset] {
             assert!(a.keeps_launcher_open());
         }
-        for a in [A::OpenHub(HubTab::Schedule), A::OpenControlCenter, A::ManageWidgets] {
+        for a in [A::OpenHub(HubTab::Audio), A::OpenControlCenter, A::ManageWidgets] {
             assert!(!a.keeps_launcher_open());
         }
     }
 
     #[test]
     fn visible_items_ignore_unknown_and_duplicate_entries_and_illegal_ratios() {
-        let c = cfg(&[("weather", 9), ("focus", 1), ("focus", 3), ("schedule", 2)]);
-        assert_eq!(visible_items(&c), [(Focus, 1), (Schedule, 2)]);
+        let c = cfg(&[("weather", 9), ("schedule", 1), ("focus", 1), ("focus", 3), ("now_playing", 2)]);
+        assert_eq!(visible_items(&c), [(Focus, 1), (Media, 2)], "retired ids are ignored");
         for bad in [[0, 1], [2, 2], [1, 4]] {
             assert_eq!(visible_items(&cfg_of(&weighted(&bad))), weighted(&[1, 1]));
         }
-        assert_eq!(visible_items(&cfg_of(&weighted(&[2, 1, 1, 1]))), weighted(&[1, 1, 1, 1]));
+        assert_eq!(visible_items(&cfg_of(&weighted(&[3, 1, 1]))), weighted(&[1, 1, 1]));
         assert_eq!(
             visible_items(&LauncherWidgetsConfig::default()),
-            [(Media, 1), (Focus, 1), (Schedule, 1), (AiUsage, 1)]
+            [(Media, 1), (Focus, 1), (AiUsage, 1)]
         );
         assert!(visible_items(&LauncherWidgetsConfig { enabled: true, items: Vec::new() }).is_empty());
-        for ratio in (1..=4).flat_map(legal_ratios) {
+        for ratio in (1..=MAX_WIDGETS).flat_map(legal_ratios) {
             assert_eq!(visible_items(&cfg_of(&weighted(ratio))), weighted(ratio));
         }
     }
 
     #[test]
     fn toggling_resets_known_weights_and_keeps_unknown_entries() {
-        let mut c = cfg(&[("schedule", 3), ("weather", 7), ("focus", 1)]);
+        let mut c = cfg(&[("now_playing", 3), ("weather", 7), ("focus", 1)]);
         assert!(toggle_widget(&mut c, AiUsage));
-        assert_eq!(raw(&c), [("schedule", 1), ("weather", 7), ("focus", 1), ("ai_usage", 1)]);
+        assert_eq!(raw(&c), [("now_playing", 1), ("weather", 7), ("focus", 1), ("ai_usage", 1)]);
         assert!(resize_widget(&mut c, Focus, true));
-        assert!(toggle_widget(&mut c, Schedule));
+        assert!(toggle_widget(&mut c, Media));
         assert_eq!(raw(&c), [("weather", 7), ("focus", 1), ("ai_usage", 1)]);
         // Removing a duplicated widget never reveals its second copy.
-        let mut dup = cfg(&[("focus", 1), ("focus", 1), ("schedule", 1)]);
+        let mut dup = cfg(&[("focus", 1), ("focus", 1), ("now_playing", 1)]);
         assert!(toggle_widget(&mut dup, Focus));
-        assert_eq!(raw(&dup), [("schedule", 1)]);
+        assert_eq!(raw(&dup), [("now_playing", 1)]);
     }
 
     #[test]
     fn moving_carries_the_width_and_skips_unknown_entries() {
-        let mut c = cfg(&[("schedule", 3), ("weather", 7), ("focus", 1)]);
-        assert!(!can_move(&c, Schedule, -1) && !can_move(&c, Focus, 1));
+        let mut c = cfg(&[("now_playing", 3), ("weather", 7), ("focus", 1)]);
+        assert!(!can_move(&c, Media, -1) && !can_move(&c, Focus, 1));
         assert!(!can_move(&c, AiUsage, 1) && !can_move(&c, Focus, 0));
         let before = c.clone();
-        assert!(!move_widget(&mut c, Schedule, -1));
+        assert!(!move_widget(&mut c, Media, -1));
         assert_eq!(c, before);
-        assert!(move_widget(&mut c, Schedule, 1));
-        assert_eq!(raw(&c), [("focus", 1), ("weather", 7), ("schedule", 3)]);
-        assert!(move_widget(&mut c, Schedule, -1));
+        assert!(move_widget(&mut c, Media, 1));
+        assert_eq!(raw(&c), [("focus", 1), ("weather", 7), ("now_playing", 3)]);
+        assert!(move_widget(&mut c, Media, -1));
         assert_eq!(c, before);
 
-        let mut three = cfg(&[("schedule", 2), ("focus", 1), ("ai_usage", 1)]);
-        assert!(move_widget(&mut three, Schedule, 2));
-        assert_eq!(raw(&three), [("focus", 1), ("ai_usage", 1), ("schedule", 2)]);
+        let mut three = cfg(&[("now_playing", 2), ("focus", 1), ("ai_usage", 1)]);
+        assert!(move_widget(&mut three, Media, 2));
+        assert_eq!(raw(&three), [("focus", 1), ("ai_usage", 1), ("now_playing", 2)]);
 
         // A move saves exactly the order and widths on screen.
-        let mut messy = cfg(&[("schedule", 9), ("schedule", 1), ("focus", 9)]);
-        assert!(move_widget(&mut messy, Schedule, 1));
-        assert_eq!(raw(&messy), [("focus", 1), ("schedule", 1)]);
+        let mut messy = cfg(&[("now_playing", 9), ("now_playing", 1), ("focus", 9)]);
+        assert!(move_widget(&mut messy, Media, 1));
+        assert_eq!(raw(&messy), [("focus", 1), ("now_playing", 1)]);
     }
 
     #[test]
     fn resizing_walks_the_legal_ratios() {
-        let mut c = cfg(&[("schedule", 1), ("weather", 7), ("focus", 3)]);
+        let mut c = cfg(&[("now_playing", 1), ("weather", 7), ("focus", 3)]);
         let mut seen = vec![[1, 3]];
-        while resize_widget(&mut c, Schedule, true) {
+        while resize_widget(&mut c, Media, true) {
             seen.push([c.items[0].weight, c.items[2].weight]);
         }
         assert_eq!(seen, [[1, 3], [1, 2], [1, 1], [2, 1], [3, 1]]);
-        assert!(!can_resize(&c, Schedule, true) && can_resize(&c, Schedule, false) && can_resize(&c, Focus, true));
+        assert!(!can_resize(&c, Media, true) && can_resize(&c, Media, false) && can_resize(&c, Focus, true));
         assert_eq!(c.items[1].weight, 7);
 
-        let mut t = cfg(&[("schedule", 1), ("focus", 1), ("ai_usage", 1)]);
+        let mut t = cfg(&[("now_playing", 1), ("focus", 1), ("ai_usage", 1)]);
         assert!(resize_widget(&mut t, Focus, false));
-        assert_eq!(raw(&t), [("schedule", 1), ("focus", 1), ("ai_usage", 2)]);
+        assert_eq!(raw(&t), [("now_playing", 1), ("focus", 1), ("ai_usage", 2)]);
         assert!(!can_resize(&t, Focus, false));
         assert!(resize_widget(&mut t, Focus, true) && resize_widget(&mut t, Focus, true));
-        assert_eq!(raw(&t), [("schedule", 1), ("focus", 2), ("ai_usage", 1)]);
+        assert_eq!(raw(&t), [("now_playing", 1), ("focus", 2), ("ai_usage", 1)]);
         assert!(!can_resize(&t, Focus, true));
 
-        for fixed in [&[1][..], &[1, 1, 1, 1]] {
-            let c = cfg_of(&weighted(fixed));
-            assert!(!can_resize(&c, Schedule, true) && !can_resize(&c, Schedule, false));
-        }
+        let one = cfg_of(&weighted(&[1]));
+        assert!(!can_resize(&one, Media, true) && !can_resize(&one, Media, false));
     }
 
     #[test]
     fn undo_restores_the_exact_layout() {
-        let mut c = cfg(&[("schedule", 2), ("weather", 7), ("focus", 1), ("ai_usage", 1)]);
+        let mut c = cfg(&[("now_playing", 2), ("weather", 7), ("focus", 1)]);
         let before = c.clone();
-        assert_eq!(remove_widget(&mut c, Media), None);
+        assert_eq!(remove_widget(&mut c, AiUsage), None);
         assert_eq!(c, before);
         let undo = remove_widget(&mut c, Focus).unwrap();
-        assert_eq!(raw(&c), [("schedule", 1), ("weather", 7), ("ai_usage", 1)]);
+        assert_eq!(raw(&c), [("now_playing", 1), ("weather", 7)]);
         c.items = undo;
         assert_eq!(c, before);
     }
@@ -1271,8 +1182,8 @@ mod tests {
 
     #[test]
     fn every_ratio_pin_count_and_scale_fits_without_overlap() {
-        let ratios: Vec<&[u8]> = (1..=4).flat_map(|n| legal_ratios(n).iter().copied()).collect();
-        assert_eq!(ratios.len(), 11);
+        let ratios: Vec<&[u8]> = (1..=MAX_WIDGETS).flat_map(|n| legal_ratios(n).iter().copied()).collect();
+        assert_eq!(ratios.len(), 10);
         for ratio in ratios {
             for pins in 0..=MAX_PINS {
                 for scale in [1.0, 1.5, 2.0] {
@@ -1307,7 +1218,7 @@ mod tests {
         }
         assert_eq!(layout(&[], 0, MIN_CARD_W), WidgetRowLayout::default());
         let equal = |n: usize| layout(&weighted(&vec![1; n]), 0, MIN_CARD_W).cards[0].rect.w;
-        assert_eq!([equal(1), equal(2), equal(3), equal(4)], [688.0, 340.0, 224.0, 166.0]);
+        assert_eq!([equal(1), equal(2), equal(3)], [688.0, 340.0, 224.0]);
     }
 
     #[test]
@@ -1332,11 +1243,11 @@ mod tests {
 
     #[test]
     fn narrow_cards_paginate_with_a_stable_page_size() {
-        let four = weighted(&[1, 1, 1, 1]);
-        // Four cards are 166 DIP wide; next to the button, three are 195, two 296 and one 600.
-        for (min, per_page, pages) in [(170.0, 3, 2), (200.0, 2, 2), (400.0, 1, 4), (9999.0, 1, 4)] {
+        let three = weighted(&[1, 1, 1]);
+        // Three cards are 224 DIP wide; next to the button, two are 296 and one 600.
+        for (min, per_page, pages) in [(230.0, 2, 2), (400.0, 1, 3), (9999.0, 1, 3)] {
             for page in 0..pages + 2 {
-                let row = layout(&four, page, min);
+                let row = layout(&three, page, min);
                 assert_eq!((row.page_count, row.max_per_page, row.slot_count), (pages, per_page, per_page + 1));
                 assert_eq!(row.page, page.min(pages - 1));
                 let btn = row.page_button.unwrap();
@@ -1345,14 +1256,14 @@ mod tests {
                 let shown: Vec<_> = row.cards.iter().map(|s| s.id).collect();
                 assert_eq!(shown, WidgetId::ALL.chunks(per_page).nth(row.page).unwrap());
                 for id in shown {
-                    assert_eq!(row.page_of(&four, id), row.page);
+                    assert_eq!(row.page_of(&three, id), row.page);
                 }
             }
         }
-        let row = layout(&four, 0, 200.0);
+        let row = layout(&three, 0, 230.0);
         assert_eq!((row.page_label().as_str(), row.next_page(), row.prev_page()), ("1 / 2", 1, 1));
         assert_eq!(row.page_accessible_name(), "Next page, page 1 of 2");
-        assert_eq!(layout(&four, 1, 200.0).next_page(), 0);
+        assert_eq!(layout(&three, 1, 230.0).next_page(), 0);
 
         // Weights are normalized within a page only.
         let weights = |page| -> Vec<u8> {
@@ -1373,7 +1284,7 @@ mod tests {
         let big = DesignTokens::from_config(&c);
         let (min, extra) = (min_card_width(&big), row_height_extra(&big));
         assert!(min > MIN_CARD_W && extra > 0.0);
-        let row = layout_widget_row(&weighted(&[1, 1, 1, 1]), 0, 1.0, min, extra);
+        let row = layout_widget_row(&weighted(&[1, 1, 1]), 0, 1.0, min, extra);
         assert!(row.page_count > 1 && row.cards.iter().all(|s| s.rect.h == ROW_H + extra));
         let entries = trim_to_body(cap_deck_entries(deck(7), row.slot_count), WIDTH, extra);
         assert!((0..entries.len()).all(|i| {
@@ -1383,45 +1294,6 @@ mod tests {
     }
 
     // ---------- Content ----------
-
-    #[test]
-    fn schedule_prefers_the_current_event_and_keeps_the_time() {
-        let mut d = Data::default();
-        d.schedule.next_event = Some(event("Design review", at(5, 14, 30)));
-        let small = d.card(Schedule, 166.0);
-        assert_eq!((small.value.as_str(), small.detail, small.context), ("14:30 · Design review", None, None));
-        assert_eq!(small.accessible_name, "Schedule, 14:30, Design review, Room 4");
-        let mid = d.card(Schedule, DETAIL_W);
-        assert_eq!((mid.value.as_str(), mid.detail.as_deref(), mid.context), ("14:30", Some("Design review"), None));
-        assert_eq!(d.card(Schedule, CONTEXT_W).context.as_deref(), Some("Room 4"));
-        assert_eq!(mid.action, WidgetAction::OpenHub(HubTab::Schedule));
-
-        d.schedule.current_event = Some(event("Standup", at(5, 13, 45)));
-        assert_eq!(d.card(Schedule, 688.0).value, "Now");
-        d.schedule.current_event = Some(CalendarEvent { all_day: true, ..event("Holiday", at(4, 0, 0)) });
-        assert_eq!(d.card(Schedule, 688.0).value, "All day");
-        d.schedule.current_event = None;
-        // Another day is always named: 6 January 2026 is a Tuesday.
-        d.schedule.next_event = Some(event("Planning", at(6, 9, 0)));
-        assert_eq!(d.card(Schedule, 688.0).value, "Tue 09:00");
-        d.schedule.next_event = Some(CalendarEvent { all_day: true, ..event("Trip", at(6, 0, 0)) });
-        assert_eq!(d.card(Schedule, 688.0).value, "Tue all day");
-    }
-
-    #[test]
-    fn empty_schedule_states_are_specific() {
-        let mut d = Data::default();
-        assert_eq!(d.card(Schedule, 166.0).value, "No upcoming events");
-        d.schedule.feed_errors = vec!["timeout".into()];
-        let failed = d.card(Schedule, 166.0);
-        assert!(failed.alert && failed.value == "Calendar sync failed");
-        d.schedule.next_event = Some(event("Review", at(5, 15, 0)));
-        let stale = d.card(Schedule, 688.0);
-        assert_eq!(stale.context.as_deref(), Some("Sync failed"));
-        assert!(stale.accessible_name.ends_with("calendar sync failed") && !stale.accessible_name.contains("timeout"));
-        let off = Data { connected: false, ..Default::default() }.card(Schedule, 166.0);
-        assert_eq!((off.value.as_str(), off.action), ("Connect calendar", WidgetAction::OpenHub(HubTab::Schedule)));
-    }
 
     #[test]
     fn media_offers_only_supported_commands() {
@@ -1503,7 +1375,7 @@ mod tests {
     #[test]
     fn samples_are_complete_and_inert() {
         let values = WidgetId::ALL.map(|id| build_sample_card(id, DETAIL_W).value);
-        assert_eq!(values, ["14:30", "Night train", "18:42", "2 of 3 ready"]);
+        assert_eq!(values, ["Night train", "18:42", "2 of 3 ready"]);
         for id in WidgetId::ALL {
             let card = build_sample_card(id, 166.0);
             assert!(card.id == id && card.menu.is_empty() && card.detail.is_none());
@@ -1512,12 +1384,12 @@ mod tests {
 
     #[test]
     fn menus_list_widget_commands_then_effective_layout_commands() {
-        let c = cfg(&[("schedule", 1), ("focus", 1)]);
+        let c = cfg(&[("now_playing", 1), ("focus", 1)]);
         let d = Data { cc: playing(PlaybackStatus::Playing, media_caps::NEXT), ..Default::default() };
-        let menu = widget_menu(&d.card(Schedule, 340.0), &c, 1);
+        let menu = widget_menu(&Data::default().card(Media, 340.0), &c, 1);
         assert_eq!(
             labels(&menu),
-            ["Open Schedule", "Move right", "Make larger", "Make smaller", "Remove widget", "Hide widgets", "Manage widgets"]
+            ["Open Sound", "Move right", "Make larger", "Make smaller", "Remove widget", "Hide widgets", "Manage widgets"]
         );
         assert_eq!((menu[0].shortcut, menu[1].shortcut), (Some("Enter"), Some("Ctrl+Shift+Right")));
         for id in WidgetId::ALL {
@@ -1531,10 +1403,9 @@ mod tests {
     #[test]
     fn the_footer_never_repeats_a_visible_widget() {
         let glance = |tab| Some(Glance { text: "x".into(), alert: false, tab });
-        assert_eq!(filter_glance(glance(HubTab::Schedule), &[Schedule]), None);
-        assert_eq!(filter_glance(glance(HubTab::AiUsage), &[Schedule, AiUsage]), None);
-        assert_eq!(filter_glance(glance(HubTab::AiUsage), &[Schedule]), glance(HubTab::AiUsage));
-        assert_eq!(filter_glance(glance(HubTab::Schedule), &[]), glance(HubTab::Schedule));
+        assert_eq!(filter_glance(glance(HubTab::AiUsage), &[Focus, AiUsage]), None);
+        assert_eq!(filter_glance(glance(HubTab::AiUsage), &[Focus]), glance(HubTab::AiUsage));
+        assert_eq!(filter_glance(glance(HubTab::Audio), &WidgetId::ALL), glance(HubTab::Audio));
         assert_eq!(filter_glance(None, &WidgetId::ALL), None);
     }
 
@@ -1580,10 +1451,10 @@ mod tests {
 
     type Painted = Canvas<Option<WidgetId>>;
 
-    /// Four sample cards; a hit carries its widget, or `None` for the page button.
+    /// Three sample cards; a hit carries its widget, or `None` for the page button.
     fn draw(theme: ThemeName, min: f32, mouse: Option<(f32, f32)>, selected: Option<WidgetId>, keyboard: bool) -> Painted {
         let tokens = DesignTokens::from_config(&Config { theme, ..Config::default() });
-        let row = layout(&weighted(&[1, 1, 1, 1]), 0, min);
+        let row = layout(&weighted(&[1, 1, 1]), 0, min);
         let cards: Vec<_> = row.cards.iter().map(|s| build_sample_card(s.id, s.rect.w)).collect();
         let mut c = Canvas::new(theme, mouse);
         let focused = selected.filter(|_| keyboard);
@@ -1611,7 +1482,7 @@ mod tests {
     fn the_row_is_borderless_clamped_and_outlined_only_for_the_keyboard() {
         for theme in ThemeName::all() {
             let pal = DesignTokens::from_config(&Config { theme: *theme, ..Config::default() }).palette;
-            for min in [MIN_CARD_W, 200.0] {
+            for min in [MIN_CARD_W, 230.0] {
                 let rest = draw(*theme, min, None, None, false);
                 assert!(strokes(&rest).is_empty());
                 for cmd in &rest.cmds {
@@ -1631,18 +1502,18 @@ mod tests {
             let (first, second) = (rest.hits[0].0, rest.hits[1].0);
             assert_eq!(fill_of(&rest, first), Some(pal.pill_bg));
 
-            let hover = draw(*theme, MIN_CARD_W, Some((20.0, 80.0)), Some(Media), false);
+            let hover = draw(*theme, MIN_CARD_W, Some((20.0, 80.0)), Some(Focus), false);
             assert!(strokes(&hover).is_empty(), "pointer selection has no outline");
             assert_eq!((fill_of(&hover, first), fill_of(&hover, second)), (Some(pal.pill_hover), Some(pal.pill_hover)));
 
-            let focus = strokes(&draw(*theme, MIN_CARD_W, None, Some(Media), true));
+            let focus = strokes(&draw(*theme, MIN_CARD_W, None, Some(Focus), true));
             assert_eq!(focus, [(second.inset(1.0, 1.0), OUTLINE_W)]);
         }
     }
 
     #[test]
     fn a_paged_row_draws_its_button_where_it_is_hit() {
-        let c = draw(ThemeName::Slate, 200.0, None, None, false);
+        let c = draw(ThemeName::Slate, 230.0, None, None, false);
         let (btn, action) = c.hits.last().unwrap();
         assert_eq!((c.hits.len(), *action, btn.w), (3, None, PAGE_BTN_W));
         let label = |cmd: &Cmd| matches!(cmd, Cmd::Text { text, rect, .. } if &**text == "1 / 2" && rect == btn);
@@ -1651,7 +1522,7 @@ mod tests {
 
     // ---------- Selection ----------
 
-    const ROW: [WidgetId; 4] = WidgetId::ALL;
+    const ROW: [WidgetId; MAX_WIDGETS] = WidgetId::ALL;
 
     fn walk(nav: DeckNav, pins: usize, widgets: &[WidgetId], keys: &[IdleKey]) -> DeckNav {
         keys.iter().fold(nav, |n, k| step_deck_selection(n, &deck(pins), widgets, *k))
@@ -1664,13 +1535,13 @@ mod tests {
         let start = DeckNav::default();
         assert_eq!(start.selection, Entry(0));
         let third = walk(start, 4, &ROW, &[Right, Right, Up]);
-        assert_eq!((third.selection, third.last_entry), (Widget(Schedule), 2));
+        assert_eq!((third.selection, third.last_entry), (Widget(Media), 2));
         assert_eq!(walk(third, 4, &ROW, &[Down]).selection, Entry(2));
         // The last widget is remembered.
         let back = walk(third, 4, &ROW, &[Right, Right, Down, Up]);
-        assert_eq!(back.selection, Widget(Focus));
+        assert_eq!(back.selection, Widget(AiUsage));
         // Without pins only the first row enters; other rows walk as before.
-        assert_eq!(walk(start, 0, &ROW, &[Up]).selection, Widget(Schedule));
+        assert_eq!(walk(start, 0, &ROW, &[Up]).selection, Widget(Media));
         assert_eq!(walk(start, 0, &ROW, &[Down, Down, Up]).selection, Entry(1));
         assert_eq!(walk(start, 3, &ROW, &[Down, Up]).selection, Entry(0));
         // Up leaves to the last suggestion, whose Down wraps to the first entry.
@@ -1687,12 +1558,12 @@ mod tests {
     #[test]
     fn left_and_right_stop_at_the_ends_and_cross_pages() {
         use IdleKey::{Left, Right};
-        let items = weighted(&[1, 1, 1, 1]);
+        let items = weighted(&[1, 1, 1]);
         let page = |nav: DeckNav| match nav.selection {
-            DeckSelection::Widget(w) => layout(&items, 0, 200.0).page_of(&items, w),
+            DeckSelection::Widget(w) => layout(&items, 0, 230.0).page_of(&items, w),
             DeckSelection::Entry(_) => panic!("left the row"),
         };
-        let first = DeckNav::default().select_widget(Schedule);
+        let first = DeckNav::default().select_widget(Media);
         assert_eq!(walk(first, 2, &ROW, &[Left]), first);
         let mut nav = first;
         let mut pages = vec![page(nav)];
@@ -1710,7 +1581,7 @@ mod tests {
         const KEYS: [IdleKey; 4] = [IdleKey::Left, IdleKey::Right, IdleKey::Up, IdleKey::Down];
         let nav = DeckNav::default().select_entry(3).select_widget(Media);
         for key in KEYS {
-            let gone = walk(nav, 4, &[Schedule], &[key]);
+            let gone = walk(nav, 4, &[AiUsage], &[key]);
             assert_eq!((gone.selection, gone.last_widget), (Entry(0), None));
         }
         // The remembered entry disappeared while a widget was selected.

@@ -15,17 +15,10 @@ Direct2D. Small, focused PRs with tests are the easiest to review.
 | `aether-lens` | Screen Lens, color picker, OCR and pin roles (in-process in `aether-shell.exe`) |
 | `aether-system` | System telemetry, screenshots, productivity and window control |
 | `aether-audio` | Core Audio device and per-app mixer, media session control |
-| `aether-media` | Media library: screenshots, OBS recordings/replays, downloads, conversion |
-| `aether-games` | Game discovery (Steam / Epic / HoYoPlay), frame-pacing stats, RTSS helpers |
-| `aether-obs` | OBS Studio WebSocket v5 controller and input overlay poller |
+| `aether-games` | Game discovery (stores, Kuro / Perfect World, Unreal / Unity / GDK / publisher heuristics), direct launch (`launch::plan_launch` / `execute`: game exe, `RunAsInvoker`, opt-in admin tasks, launcher fallback), frame-pacing stats, RTSS helpers |
 | `aether-ai` | Opt-in multi-account AI usage / quota monitor |
-| `aether-schedule` | Shift schedule manager (manual entries and ICS feeds) |
 | `aether-connectivity` | VPN, Bluetooth / USB device state, LocalSend peer discovery |
-| `aether-files` | Everything IPC search, terminal / file-manager launchers, recents and favorites |
-| `aether-explorer` | Aether Files (`--files`): multi-tab native explorer, Everything / `walkdir` search, `IFileOperation` ops with undo, preview |
-| `aether-imaging` | UI-free imaging backend: WIC decode (via `CoCreateInstance`), EXIF, mip pyramid, non-destructive edits, metadata-free encoders |
-| `aether-photos` | Aether Photos (`--photos <path> [--edit]`): viewer and editor on top of `aether-imaging` |
-| `aether-video` | Aether Video (`--video <file>`, one process per window): Media Foundation Source Reader + WASAPI player; MF and AVRT load only at runtime (`mf_dyn`) |
+| `aether-files` | Native whole-PC file index (mmap base + live watcher overlay), terminal / file-manager launchers (File Pilot auto-detect, Explorer fallback), recents and favorites |
 | `aether-wm` | Zero-injection DWM window styler, `Win+Alt` tiler and per-window actions |
 | `aether-oleio` | Shared OLE file drag-out (`DoDragDrop`) and drop target (`IDropTarget`) |
 | `aether-elevated` | Optional elevated RTSS helper (`aether-elevated.exe`); see [SECURITY.md](SECURITY.md) |
@@ -39,17 +32,17 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
   (`crates/aether-shell/tests/pe_imports.rs`) additionally bans `mf*`, `evr`, `dxgi`, `d3d*`,
   `dcomp`, `opengl32`, `windowscodecs` and `avrt` (pre-existing `dxva2.dll` for DDC/CI brightness is
   allowed; WIC and `IDesktopWallpaper` go through `CoCreateInstance` with zero flat WIC imports).
-- **Media Foundation / AVRT only through `mf_dyn` (v6.0-M3):** `mfplat`, `mfreadwrite` and `avrt`
-  are loaded at runtime by `crates/aether-video/src/mf_dyn.rs`. CI fails on any `MF*(`,
-  `AvSetMmThreadCharacteristics*(` or `AvRevertMmThreadCharacteristics(` call outside that file;
-  everything else uses the `aether_video::player` facade, so `aether-shell.exe` imports none of them.
 - **No circles, ellipses, arcs or ring gauges.** Every rounded rect clamps
   `radius <= 0.4 * min(w, h)`. Use squircles / rounded rects.
 - **Performance:** ULW 880x640 redraw latency `p99 <= 4.0 ms` (also on the 200% DPI dirty path);
-  Aether Video's 1920x1080 picture + HUD present `p99 <= 8.0 ms`; idle CPU stays well under 1%
-  (a paused video with its HUD hidden runs at 0 Hz).
+  idle CPU stays well under 1%.
 - **Frozen palettes:** `TokyoNight` and `PureOled` are never changed. Use palette tokens, never
-  literal colors.
+  literal colors. Exercise all eleven themes, including Hearth with and without scenery, light Snow and dark Glacier. Use the cached
+  `DesignTokens` for paint and `Config::theme_palette()` for other accent-aware surfaces.
+- **Display settings** — route gestures on the selected monitor and keep
+  `hot_corners.saved_overrides` and `hot_corners.saved_shared` inactive until explicitly restored.
+  Test persistence of `appearance.winter_scene`, custom accents, `clock_date`, `twelve_hour_clock`, `dock.pinned_only` and
+  `dock.magnification_pct`. See [native display and appearance checks](docs/design/displays.md).
 - **OS replacements are OFF by default:** `replace_win_key`, `replace_win_s`, `taskbar_mode`,
   `dock.enabled`, `hot_corners.enabled`, `win_n_button`, `clipboard_disk_cache`, `shell.*`, `wm.*`
   and `apps.*`. A fresh install must leave Windows behaving exactly as before.
@@ -68,13 +61,12 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
   `UpdateLayeredWindow*`.
 - **Taskbar journal:** `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` keeps its name; schema
   changes are additive only (`tray_lock` and `frozen` in v6.0), so older builds can still restore it.
-- **App roles (v6.0-M2/M3):** `--files` / `--photos` / `--video` run as separate `aether-shell.exe` processes in a
-  memory-capped job (the `JobHandle` must live until exit), forward to a running host with
-  `WM_COPYDATA`, and take paths as separate OS arguments (`launch_role`, never a shell string).
-  Aether Video is one process per window (no forwarding). AetherShell routes folders, the Recycle
-  Bin, images and videos to them only with `apps.files_internal`
-  and `Win+E` only with `apps.files_win_e` (both off by default; Full Shell turns them on).
-  Default-app registration (`aether_system::assoc`) is HKCU-only, opt-in and never writes `UserChoice`.
+- **No built-in file explorer, photo editor or media player:** folders, Reveal and the Recycle Bin
+  go to the configured file manager (`aether_files::open_in_file_manager`: `auto` = File Pilot when
+  installed, else Explorer); files open with their Windows default handler (`ShellExecuteW` "open",
+  path as its own argument). Never register default apps or write `UserChoice`.
+- **Config tolerance:** keys of removed features stay loadable (no `deny_unknown_fields`; retired
+  bar modules round-trip as `BarModuleId::Unknown`) and never make `config.v3.toml` unparseable.
 
 UI changes must also follow [`.claude/skills/apple-craft/SKILL.md`](.claude/skills/apple-craft/SKILL.md)
 (elevation levels, radii, type scale, spacing, disclosure, motion).
@@ -99,16 +91,14 @@ $env:CARGO_TARGET_DIR = "$env:USERPROFILE\.cargo-targets\my-branch"
 
 Useful runtime flags: `aether-shell.exe --restore-windows` (alias `--restore-taskbar`: restore the
 taskbar and turn every OS replacement off), `--preset full-shell|companion`, `--probe-tray` (dump
-the tray's UIA elements), `--reset-appearance`, `--files [path] [--select <file>] [--recycle-bin]`,
-`--photos <image> [--edit]`, `--video <file>`.
+the tray's UIA elements), `--reset-appearance`.
 
-M2/M3 performance and golden-export gates run in release (the Aether Video bench renders a
-1920x1080 `Player::test_pattern` picture with HUD and subtitles through the real retained path and
-fails above `p99 = 8.0 ms` or if any GPU driver DLL is loaded):
+The file index has a release latency gate (3 M synthetic entries, `p99 < 10 ms`) and an opt-in,
+read-only measurement on the local drives (crawls into a temp folder):
 
 ```powershell
-cargo test --release -p aether-explorer -p aether-imaging -p aether-photos --locked -- --nocapture
-cargo test --release -p aether-video --locked -- --nocapture
+cargo test --release -p aether-files --locked -- --nocapture query_latency_three_million
+cargo test --release -p aether-files --locked -- --ignored --nocapture real_drives
 ```
 
 After installing a build (`scripts\Install-AetherShell.ps1`), `scripts\Verify-AetherShell-Live.ps1`
@@ -121,13 +111,12 @@ checks integrity level, GPU DLLs, memory and handle budgets on the live process;
 - [ ] `cargo test --workspace --locked`: 0 failed; new logic has unit tests
 - [ ] `cargo test --release -p aether-shell --test pe_imports --locked`: `aether-shell.exe` imports only allowed DLLs
 - [ ] No circle / ellipse / arc APIs; radii clamped
-- [ ] No new `timeBeginPeriod`, DXGI, DComp, flat WIC, or GPU render targets; MF / AVRT only via `aether_video::mf_dyn`
+- [ ] No new `timeBeginPeriod`, DXGI, DComp, flat WIC, or GPU render targets; no Media Foundation / AVRT
 - [ ] Process suspend only in `host_freeze.rs`; `EnableWindow` only in `shell_guard/`
 - [ ] New OS-level behaviour is opt-in and reversible
 - [ ] No global `VK_TAB` binding
 - [ ] No `ms-screenclip:`; no registry writes in `policy.rs`; taskbar journal changes are additive
 - [ ] `cargo test -p aether-ui --release --locked -- --test-threads=1`: redraw p99 `<= 4.0 ms`
-- [ ] `cargo test --release -p aether-video --locked -- --nocapture`: 1080p present p99 `<= 8.0 ms`
 - [ ] UI follows the apple-craft rules; checked at 100/150/200% DPI and across all themes
 - [ ] No personal paths, names or credentials; no new network calls without docs in the README
       privacy section

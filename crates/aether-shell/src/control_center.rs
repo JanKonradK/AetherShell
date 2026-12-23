@@ -25,7 +25,7 @@ use aether_types::{
     MediaCmd, PlaybackStatus, PowerAction, PowerCaps, PowerMode, RadioKind, RadioState, SecretString, SystemSnapshot,
     WifiListState, WifiNetwork, WifiSecurity, WindowsQuiet,
 };
-use aether_ui::motion::{ContentSwap, PressFeedback, Stagger, ToggleThumb, ValueSpring};
+use aether_ui::motion::{ContentSwap, PressFeedback, Stagger, ToggleThumb};
 use aether_ui::scene::{Align, BitmapData, Canvas, FontRole, Rect};
 use aether_ui::widgets::{
     Button, ButtonStyle, ControlTile, ListRow, ListRowStyle, SectionHeader, Segmented, Slider, Toggle,
@@ -39,7 +39,7 @@ pub const WIDTH: f32 = 368.0;
 const PAD: f32 = 16.0;
 const GAP: f32 = 8.0;
 const GROUP_GAP: f32 = 16.0;
-const GROUP_R: f32 = 12.0;
+const GROUP_R: f32 = 16.0;
 const ROW_H: f32 = 44.0;
 const ART: f32 = 64.0;
 /// Inner width of the content column.
@@ -79,7 +79,7 @@ const GLYPH_BACK: &str = "\u{E76B}";
 const GLYPH_REFRESH: &str = "\u{E72C}";
 
 /// Everything a click in the Control Center can do.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CcAction {
     Radio(RadioKind, bool),
     Vpn(String),
@@ -95,12 +95,12 @@ pub enum CcAction {
     Input(String),
     /// Master volume slider; the pointer x picks the value.
     Volume,
-    /// Default input volume slider.
-    InputVolume,
+    DeviceVolume(String, bool),
     Mute,
-    InputMute(bool),
+    DeviceMute(String, bool),
     SessionVolume(String),
     SessionMute(String),
+    AllBrightness,
     Brightness(Box<str>),
     Media(MediaCmd),
     Metrics,
@@ -128,7 +128,7 @@ pub enum CcAction {
 impl CcAction {
     /// Sliders act on press and follow the pointer while it is held.
     pub fn is_slider(&self) -> bool {
-        matches!(self, Self::Volume | Self::InputVolume | Self::SessionVolume(_) | Self::Brightness(_))
+        matches!(self, Self::Volume | Self::DeviceVolume(..) | Self::SessionVolume(_) | Self::AllBrightness | Self::Brightness(_))
     }
 
     /// Stable key for per-action motion (press, thumbs).
@@ -164,14 +164,14 @@ pub struct CcFx {
     /// On/off blend of tiles, keyed by [`tile_key`].
     pub thumbs: Vec<(u64, ToggleThumb)>,
     /// Drawn slider values.
-    pub values: Vec<(CcAction, ValueSpring)>,
+    pub(crate) values: pop::SpringMap<CcAction>,
     pub stagger: Stagger,
     pub swap: ContentSwap,
 }
 
 impl CcFx {
     fn value(&self, a: &CcAction) -> Option<f32> {
-        self.values.iter().find(|(k, _)| k == a).map(|(_, s)| s.drawn())
+        self.values.value(a)
     }
 
     fn thumb(&self, k: u64) -> Option<f32> {
@@ -191,34 +191,21 @@ impl CcFx {
 
     /// Glides drawn slider values to the system values (new sliders start at rest).
     pub fn sync_values(&mut self, rests: &[(CcAction, f32)]) {
-        for (a, v) in rests {
-            match self.values.iter_mut().find(|(k, _)| k == a) {
-                Some((_, s)) => s.set_external(*v),
-                None => self.values.push((a.clone(), ValueSpring::new(*v))),
-            }
-        }
-        self.values.retain(|(k, _)| rests.iter().any(|(a, _)| a == k));
+        self.values.sync(rests);
     }
 
     pub fn track(&mut self, a: &CcAction, v: f32) {
-        match self.values.iter_mut().find(|(k, _)| k == a) {
-            Some((_, s)) => s.track(v),
-            None => {
-                let mut s = ValueSpring::new(v);
-                s.track(v);
-                self.values.push((a.clone(), s));
-            }
-        }
+        self.values.track(a, v);
     }
 
     pub fn end_track(&mut self) {
-        self.values.iter_mut().for_each(|(_, s)| s.end_track());
+        self.values.end_track();
     }
 
     pub fn set_animate(&mut self, on: bool) {
         self.press.set_animate(on);
         self.thumbs.iter_mut().for_each(|(_, t)| t.set_animate(on));
-        self.values.iter_mut().for_each(|(_, s)| s.set_animate(on));
+        self.values.set_animate(on);
         self.stagger.set_animate(on);
         self.swap.set_animate(on);
     }
@@ -229,9 +216,7 @@ impl CcFx {
         for (_, t) in &mut self.thumbs {
             m |= t.step(dt);
         }
-        for (_, s) in &mut self.values {
-            m |= s.step(dt);
-        }
+        m |= self.values.step(dt);
         m |= self.stagger.step(dt);
         m |= self.swap.step(dt);
         m
@@ -243,7 +228,7 @@ impl CcFx {
                 let mut probe = *t;
                 probe.step(0.0)
             })
-            || self.values.iter().any(|(_, s)| s.is_moving())
+            || self.values.is_moving()
             || self.stagger.is_moving()
             || self.swap.is_moving()
     }
@@ -289,16 +274,6 @@ pub fn tiles(cc: &ControlCenterSnapshot) -> Vec<TileSpec> {
         let detail = if on { w.detail.as_deref().map(str::to_owned).or_else(|| Some("Not connected".into())) } else { None };
         let action = if w.can_toggle { CcAction::Radio(RadioKind::WiFi, !on) } else { CcAction::Page(CcPage::WiFi) };
         out.push(TileSpec { icon: GLYPH_WIFI, label: "Wi-Fi", detail, on, action, page: Some(CcPage::WiFi) });
-    }
-    if cc.ethernet_connected {
-        out.push(TileSpec {
-            icon: GLYPH_ETHERNET,
-            label: "Ethernet",
-            detail: Some("Connected".into()),
-            on: true,
-            action: CcAction::Page(CcPage::Display),
-            page: None,
-        });
     }
     if let Some(b) = cc.bluetooth.as_ref().filter(|b| b.state != RadioState::Unavailable) {
         let on = b.state == RadioState::On;
@@ -401,10 +376,13 @@ fn slider_value(v: &CcView<'_>, action: &CcAction, rest: f32) -> f32 {
 /// The system values sliders glide to (keyed like their actions).
 pub fn slider_rests(cc: &ControlCenterSnapshot, mixer: &AudioMixerSnapshot, snap: &SystemSnapshot) -> Vec<(CcAction, f32)> {
     let mut out = vec![(CcAction::Volume, f32::from(snap.audio.volume_pct))];
-    if let Some(d) = mixer.inputs.iter().find(|d| d.is_default) {
-        out.push((CcAction::InputVolume, f32::from(d.volume_pct)));
+    for d in mixer.outputs.iter().chain(&mixer.inputs) {
+        out.push((CcAction::DeviceVolume(d.id.clone(), d.flow == AudioFlow::Capture), f32::from(d.volume_pct)));
     }
     out.extend(mixer.sessions.iter().map(|s| (CcAction::SessionVolume(s.id.clone()), f32::from(s.volume_pct))));
+    if cc.displays.len() > 1 {
+        out.push((CcAction::AllBrightness, mean_brightness(cc)));
+    }
     out.extend(cc.displays.iter().map(|d| (CcAction::Brightness(d.monitor_key.clone()), f32::from(d.pct))));
     out
 }
@@ -480,12 +458,15 @@ fn tile(c: &mut Canvas<CcAction>, v: &CcView<'_>, t: &TileSpec, r: Rect) {
 fn connectivity(c: &mut Canvas<CcAction>, v: &CcView<'_>, mut y: f32) -> f32 {
     let list = tiles(v.cc);
     let (_, th) = ControlTile::size(&c.tokens);
-    let tw = (IW - GAP) * 0.5;
+    // A single column keeps full names and separate switch targets at large type.
+    let cols = if c.tokens.body_size > 15. { 1 } else { 2 };
+    let tw = if cols == 1 { IW } else { (IW - GAP) * 0.5 };
     for (i, t) in list.iter().enumerate() {
-        let r = Rect::new(PAD + (tw + GAP) * (i % 2) as f32, y + (th + GAP) * (i / 2) as f32, tw, th);
+        let width = if i + 1 == list.len() && i % cols == 0 { IW } else { tw };
+        let r = Rect::new(PAD + (tw + GAP) * (i % cols) as f32, y + (th + GAP) * (i / cols) as f32, width, th);
         tile(c, v, t, r);
     }
-    y += (th + GAP) * list.len().div_ceil(2) as f32 - GAP;
+    y += (th + GAP) * list.len().div_ceil(cols) as f32 - GAP;
     if v.cc.windows_quiet == WindowsQuiet::QuietTime {
         // Read-only: Windows owns its own Do not disturb; this only links to it (tertiary).
         y += GAP;
@@ -499,12 +480,14 @@ fn connectivity(c: &mut Canvas<CcAction>, v: &CcView<'_>, mut y: f32) -> f32 {
 }
 
 fn sound(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
-    let y = header(c, y, "Sound", Some(("More", CcAction::Page(CcPage::Sound))));
+    let y = header(c, y, "Sound", None);
     let audio = &v.snap.audio;
     let g = Rect::new(PAD, y, IW, ROW_H * 2.0);
     group(c, g);
     let device = crate::sound_flyout::active_output_name(v.mixer, v.snap);
-    let row = ListRow { label: device, icon: Some(GLYPH_SPEAKER), ..Default::default() };
+    // Keep driver suffixes on the full output picker.
+    let short = device.split_once(" (").filter(|(name, _)| !name.is_empty()).map_or(device, |(name, _)| name);
+    let row = ListRow { label: short, icon: Some(GLYPH_SPEAKER), ..Default::default() };
     let style = ListRowStyle { value: Some("›"), separator: true, ..Default::default() };
     row.draw(c, Rect::new(PAD, y, IW, ROW_H), style, Some(CcAction::Page(CcPage::Sound)));
     let ry = y + ROW_H;
@@ -523,15 +506,14 @@ fn slider_row(c: &mut Canvas<CcAction>, v: &CcView<'_>, ry: f32, glyph: &str, ic
     Slider::new(value, 0.0, 100.0, 1.0, "%").draw(c, sr, Some(slider));
 }
 
-fn display(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
-    let y = header(c, y, "Display", None);
-    // Brightness rows exist only for displays that can actually change it.
-    let n = v.cc.displays.len() as f32;
-    let g = Rect::new(PAD, y, IW, ROW_H * (n + 1.0));
-    group(c, g);
-    let mut ry = y;
-    let multi = v.cc.displays.len() > 1;
-    for d in &v.cc.displays {
+fn mean_brightness(cc: &ControlCenterSnapshot) -> f32 {
+    cc.displays.iter().map(|d| f32::from(d.pct)).sum::<f32>() / cc.displays.len().max(1) as f32
+}
+
+fn brightness_rows(c: &mut Canvas<CcAction>, v: &CcView<'_>, mut ry: f32, sep_last: bool) -> f32 {
+    let n = v.cc.displays.len();
+    let multi = n > 1;
+    for (i, d) in v.cc.displays.iter().enumerate() {
         let ink = c.pal.muted;
         c.text(Rect::new(PAD + 12.0, ry, 24.0, ROW_H), GLYPH_BRIGHTNESS, FontRole::Icon, ink, Align::Center);
         let mut x = PAD + 44.0;
@@ -543,12 +525,29 @@ fn display(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
         let action = CcAction::Brightness(d.monitor_key.clone());
         let value = slider_value(v, &action, f32::from(d.pct));
         Slider::new(value, 0.0, 100.0, 1.0, "%").draw(c, Rect::new(x, ry + 8.0, PAD + IW - 12.0 - x, 28.0), Some(action));
-        let sep = c.pal.border;
-        c.line((PAD + 44.0, ry + ROW_H - 0.5), (PAD + IW, ry + ROW_H - 0.5), aether_types::ThemePalette::with_alpha(sep, 0x80), 1.0);
+        if sep_last || i + 1 < n {
+            let sep = aether_types::ThemePalette::with_alpha(c.pal.border, 0x80);
+            c.line((PAD + 44.0, ry + ROW_H - 0.5), (PAD + IW, ry + ROW_H - 0.5), sep, 1.0);
+        }
         ry += ROW_H;
     }
-    let row = ListRow { label: "Display & network", ..Default::default() };
-    row.draw(c, Rect::new(PAD, ry, IW, ROW_H), ListRowStyle { value: Some("›"), ..Default::default() }, Some(CcAction::Page(CcPage::Display)));
+    ry
+}
+
+fn display(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
+    let page = CcAction::Page(CcPage::Display);
+    if v.cc.displays.is_empty() {
+        let r = Rect::new(PAD, y, IW, ROW_H);
+        group(c, r);
+        let row = ListRow { label: "Display & network", icon: Some(GLYPH_ETHERNET), ..Default::default() };
+        row.draw(c, r, ListRowStyle { value: Some("›"), ..Default::default() }, Some(page));
+        return r.bottom();
+    }
+    let link = if v.cc.displays.len() > 1 { "All displays ›" } else { "Network ›" };
+    let y = header(c, y, "Brightness", Some((link, page)));
+    let g = Rect::new(PAD, y, IW, ROW_H * v.cc.displays.len() as f32);
+    group(c, g);
+    brightness_rows(c, v, y, false);
     g.bottom()
 }
 
@@ -628,17 +627,16 @@ fn footer(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
     let muted_dot = c.pal.readable_muted(c.pal.panel_bg);
     for (i, (name, pct)) in parts.iter().enumerate() {
         let text = format!("{name} {pct:.0}%");
-        let w = measure_small(&c.tokens, &text).min((right_edge - x).max(0.0));
-        if w < 12.0 {
-            break;
+        let w = measure_small(&c.tokens, &text);
+        let gap = if i == 0 { 0. } else { 10. };
+        if x + gap + w > right_edge { break; }
+        if i > 0 {
+            c.text(Rect::new(x, y, gap, h), "·", FontRole::Small, muted_dot, Align::Center);
+            x += gap;
         }
         let ink = load_ink(c, *pct);
         c.text(Rect::new(x, y, w, h), text, FontRole::Small, ink, Align::Left);
         x += w;
-        if i + 1 < parts.len() && x + 12.0 < right_edge {
-            c.text(Rect::new(x, y, 10.0, h), "·", FontRole::Small, muted_dot, Align::Center);
-            x += 10.0;
-        }
     }
     c.hit(Rect::new(summary_start, y, (x - summary_start).max(1.0), h), CcAction::Metrics);
     y + h
@@ -680,10 +678,7 @@ fn muted_row(c: &mut Canvas<CcAction>, y: f32, text: &str) -> f32 {
 /// Tertiary `ms-settings:` link row.
 fn link_row(c: &mut Canvas<CcAction>, y: f32, label: &str, uri: &'static str) -> f32 {
     let r = Rect::new(PAD, y, IW, ROW_H);
-    let row = ListRow { label, ..Default::default() };
-    let muted = c.pal.muted;
-    let out = row.draw(c, r, ListRowStyle { value: Some("›"), ..Default::default() }, Some(CcAction::Open(uri)));
-    let _ = (out, muted);
+    ListRow { label, ..Default::default() }.draw(c, r, ListRowStyle { value: Some("›"), ..Default::default() }, Some(CcAction::Open(uri)));
     r.bottom()
 }
 
@@ -731,7 +726,6 @@ fn wifi_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
         }
     };
     let net_row_h = |n: &WifiNetwork| if net_detail(n).is_empty() { ROW_H } else { 54.0 };
-    let y0 = y;
     let rows: f32 = nets
         .iter()
         .map(|n| {
@@ -762,7 +756,6 @@ fn wifi_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
             y = wifi_expanded(c, v, n, y, i + 1 == nets.len());
         }
     }
-    let _ = y0;
     g.bottom()
 }
 
@@ -891,45 +884,25 @@ fn bt_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
 
 fn sound_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
     let mut y = page_header(c, v.ui.scroll, "Sound", |_, _| {});
-    let audio = &v.snap.audio;
-    // Output: device picker + master volume.
-    y = header(c, y + GROUP_GAP, "Output", None);
-    let outputs: Vec<_> = v.mixer.outputs.iter().filter(|d| d.flow == AudioFlow::Render).collect();
-    let pick = outputs.len() > 1;
-    let rows = if pick { outputs.len() as f32 } else { 0.0 } + 1.0;
-    let g = Rect::new(PAD, y, IW, ROW_H * rows);
-    group(c, g);
-    let mut ry = y;
-    if pick {
-        for d in &outputs {
-            let row = ListRow { label: &d.name, icon: Some(GLYPH_SPEAKER), ..Default::default() };
-            let style = ListRowStyle { selected: d.is_default, separator: true, ..Default::default() };
-            row.draw(c, Rect::new(PAD, ry, IW, ROW_H), style, Some(CcAction::Output(d.id.clone())));
-            ry += ROW_H;
+    // Each slider stays bound to its endpoint even when the default changes mid-drag.
+    for (title, devices, input) in [("Output", &v.mixer.outputs, false), ("Input", &v.mixer.inputs, true)] {
+        if devices.is_empty() { continue; }
+        y = header(c, y + GROUP_GAP, title, None);
+        for d in devices {
+            let g = Rect::new(PAD, y, IW, ROW_H * 2.);
+            group(c, g);
+            let row = ListRow { label: &d.name, ..Default::default() };
+            let style = ListRowStyle { value: d.is_default.then_some("Default"), ..Default::default() };
+            let select = if input { CcAction::Input(d.id.clone()) } else { CcAction::Output(d.id.clone()) };
+            row.draw(c, Rect::new(PAD, y, IW, ROW_H), style, Some(select));
+            let glyph = match (input,d.muted) {
+                (true,true) => GLYPH_MIC_OFF, (true,false) => GLYPH_MIC,
+                (false,true) => GLYPH_MUTED, (false,false) => GLYPH_SPEAKER,
+            };
+            slider_row(c, v, y + ROW_H, glyph, CcAction::DeviceMute(d.id.clone(),input),
+                CcAction::DeviceVolume(d.id.clone(),input), f32::from(d.volume_pct));
+            y = g.bottom() + 4.;
         }
-    }
-    slider_row(c, v, ry, if audio.muted { GLYPH_MUTED } else { GLYPH_SPEAKER }, CcAction::Mute, CcAction::Volume, f32::from(audio.volume_pct));
-    y = g.bottom();
-    // Input: device picker + volume / mute.
-    let inputs: Vec<_> = v.mixer.inputs.iter().filter(|d| d.flow == AudioFlow::Capture).collect();
-    if let Some(def) = inputs.iter().find(|d| d.is_default) {
-        y = header(c, y + GROUP_GAP, "Input", None);
-        let pick = inputs.len() > 1;
-        let rows = if pick { inputs.len() as f32 } else { 0.0 } + 1.0;
-        let g = Rect::new(PAD, y, IW, ROW_H * rows);
-        group(c, g);
-        let mut ry = y;
-        if pick {
-            for d in &inputs {
-                let row = ListRow { label: &d.name, icon: Some(GLYPH_MIC), ..Default::default() };
-                let style = ListRowStyle { selected: d.is_default, separator: true, ..Default::default() };
-                row.draw(c, Rect::new(PAD, ry, IW, ROW_H), style, Some(CcAction::Input(d.id.clone())));
-                ry += ROW_H;
-            }
-        }
-        let glyph = if def.muted { GLYPH_MIC_OFF } else { GLYPH_MIC };
-        slider_row(c, v, ry, glyph, CcAction::InputMute(!def.muted), CcAction::InputVolume, f32::from(def.volume_pct));
-        y = g.bottom();
     }
     // Per-app mixer.
     let sessions = &v.mixer.sessions;
@@ -959,28 +932,17 @@ fn display_page(c: &mut Canvas<CcAction>, v: &CcView<'_>) -> f32 {
     let mut y = page_header(c, v.ui.scroll, "Display", |_, _| {});
     if !v.cc.displays.is_empty() {
         y = header(c, y + GROUP_GAP, "Brightness", None);
+        if v.cc.displays.len() > 1 {
+            let r = Rect::new(PAD,y,IW,ROW_H);
+            group(c,r);
+            c.text(Rect::new(PAD+12.,y,100.,ROW_H),"All displays",FontRole::Body,c.pal.text,Align::Left);
+            let value = slider_value(v,&CcAction::AllBrightness,mean_brightness(v.cc));
+            Slider::new(value,0.,100.,1.,"%").draw(c,Rect::new(PAD+120.,y+8.,IW-132.,28.),Some(CcAction::AllBrightness));
+            y += ROW_H+4.;
+        }
         let g = Rect::new(PAD, y, IW, ROW_H * v.cc.displays.len() as f32);
         group(c, g);
-        let mut ry = y;
-        let multi = v.cc.displays.len() > 1;
-        for (i, d) in v.cc.displays.iter().enumerate() {
-            let ink = c.pal.muted;
-            c.text(Rect::new(PAD + 12.0, ry, 24.0, ROW_H), GLYPH_BRIGHTNESS, FontRole::Icon, ink, Align::Center);
-            let mut x = PAD + 44.0;
-            if multi {
-                let text = c.pal.text;
-                c.text(Rect::new(x, ry, 88.0, ROW_H), &*d.name, FontRole::Small, text, Align::Left);
-                x += 92.0;
-            }
-            let action = CcAction::Brightness(d.monitor_key.clone());
-            let value = slider_value(v, &action, f32::from(d.pct));
-            Slider::new(value, 0.0, 100.0, 1.0, "%").draw(c, Rect::new(x, ry + 8.0, PAD + IW - 12.0 - x, 28.0), Some(action));
-            if i + 1 < v.cc.displays.len() {
-                let sep = aether_types::ThemePalette::with_alpha(c.pal.border, 0x80);
-                c.line((PAD + 44.0, ry + ROW_H - 0.5), (PAD + IW, ry + ROW_H - 0.5), sep, 1.0);
-            }
-            ry += ROW_H;
-        }
+        brightness_rows(c, v, y, false);
         y = g.bottom();
     }
     if let Some(e) = v.detail.ethernet.as_ref() {
@@ -1066,27 +1028,6 @@ fn power_menu(c: &mut Canvas<CcAction>, v: &CcView<'_>, y: f32) -> f32 {
     g.bottom()
 }
 
-/// `0..=100` value of a slider of `action` at pointer `x`, given its hit rect.
-fn slider_at(tokens: &DesignTokens, hit: Rect, x: f32) -> f32 {
-    // The hit rect is the slider's track area (readout excluded); reuse the widget's geometry.
-    let probe = Slider::new(0.0, 0.0, 100.0, 1.0, "%");
-    let readout = probe.layout(tokens, Rect::new(0.0, 0.0, 1000.0, 28.0)).readout.w;
-    let full = Rect::new(hit.x, hit.y, hit.w + readout, hit.h);
-    probe.value_at(tokens, full, x).clamp(0.0, 100.0)
-}
-
-/// Union of two optional rects, padded 2 DIP for text overhang.
-fn dirty_union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
-    let pad = |r: Rect| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0);
-    match (a.map(pad), b.map(pad)) {
-        (Some(a), Some(b)) => {
-            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-            Some(Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y))
-        }
-        (a, b) => a.or(b),
-    }
-}
-
 // ---- Window state ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -1137,17 +1078,11 @@ pub fn toggle_at(anchor: &crate::anchor::BarAnchor, page: CcPage) {
 }
 
 fn open_at(anchor: aether_ui::Anchor, page: Option<CcPage>) {
-    // Never over a focused game: it would steal the foreground.
-    if crate::app::shared().game_focus() != crate::worker::GAME_FOCUS_NONE {
+    // Suppress the panel on the display hosting the focused game.
+    if crate::app::game_on_panel_monitor(anchor) {
         return;
     }
-    crate::sound_flyout::hide();
-    crate::keyboard_flyout::hide();
-    crate::today::hide();
-    crate::quick_captures::hide();
-    crate::background_apps::hide();
-    crate::gaming_flyout::hide();
-    crate::ai_flyout::hide();
+    pop::hide_all_except("control_center");
     let owner = pop::owner();
     let power = aether_system::power::caps();
     let page = page.unwrap_or_default();
@@ -1321,7 +1256,7 @@ fn pump() {
                     let before = p.hit_at_mouse().map(|(r, _)| r);
                     p.mouse = Some((x, y));
                     if let (Some((a, v)), Some(r)) = (s.ui.drag.as_mut(), s.drag_rect) {
-                        *v = slider_at(&tokens, r, x);
+                        *v = pop::slider_at(&tokens, r, x);
                         live_slider(a, *v);
                         let (a, v) = (a.clone(), *v);
                         s.fx.track(&a, v);
@@ -1330,7 +1265,7 @@ fn pump() {
                     }
                     let after = p.hit_at_mouse().map(|(r, _)| r);
                     if before != after {
-                        s.dirty = dirty_union(before, after);
+                        s.dirty = pop::pad_union(before, after, 2.0);
                         return true;
                     }
                     false
@@ -1344,7 +1279,7 @@ fn pump() {
                     if p.mouse.take().is_none() {
                         return false;
                     }
-                    s.dirty = before.map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0));
+                    s.dirty = pop::pad_union(before, None, 2.0);
                     true
                 })
                 .unwrap_or(false);
@@ -1353,7 +1288,7 @@ fn pump() {
                 with_state(|s| {
                     let Some((r, a)) = s.pop.as_ref().and_then(|p| p.hit_at((x, y))) else { return };
                     if a.is_slider() {
-                        let v = slider_at(&tokens, r, x);
+                        let v = pop::slider_at(&tokens, r, x);
                         live_slider(&a, v);
                         s.fx.track(&a, v);
                         s.ui.drag = Some((a, v));
@@ -1451,9 +1386,6 @@ fn pump() {
 
 /// A key while the Wi-Fi key field has focus: typing, Backspace, Ctrl+V, Enter submits.
 fn key_input(vk: u16) -> Option<CcAction> {
-    const VK_BACK: u16 = 0x08;
-    const VK_RETURN: u16 = 0x0D;
-    const VK_V: u16 = 0x56;
     let ctrl = pop::ctrl_down();
     let ch = if ctrl { None } else { crate::today::typed_char(vk) };
     with_state(|s| {
@@ -1461,12 +1393,12 @@ fn key_input(vk: u16) -> Option<CcAction> {
             return None;
         }
         match vk {
-            VK_RETURN => {
+            pop::VK_RETURN => {
                 let ssid = s.ui.wifi_sel.clone()?;
                 return Some(CcAction::WifiConnect(ssid));
             }
-            VK_BACK => s.key.pop_char(),
-            VK_V if ctrl => pop::paste_secret(&mut s.key, MAX_KEY_UNITS),
+            pop::VK_BACK => s.key.pop_char(),
+            pop::VK_V if ctrl => pop::paste_secret(&mut s.key, MAX_KEY_UNITS),
             _ => {
                 if let Some(c) = ch.filter(|_| s.key.len() < MAX_KEY_UNITS) {
                     s.key.push_char(c);
@@ -1480,6 +1412,10 @@ fn key_input(vk: u16) -> Option<CcAction> {
 }
 
 /// Applies a slider value while it is dragged (volume follows live; brightness on release).
+fn device_target(id: String, input: bool) -> crate::worker::VolTarget {
+    crate::worker::VolTarget::Device { id, flow: if input { AudioFlow::Capture } else { AudioFlow::Render } }
+}
+
 fn live_slider(action: &CcAction, v: f32) {
     let pct = v.round().clamp(0.0, 100.0) as u8;
     let shared = crate::app::shared();
@@ -1489,7 +1425,7 @@ fn live_slider(action: &CcAction, v: f32) {
                 shared.set_volume(crate::worker::VolTarget::Device { id, flow: AudioFlow::Render }, pct);
             }
         }
-        CcAction::InputVolume => shared.control_command(ControlCommand::InputVolume(pct)),
+        CcAction::DeviceVolume(id,input) => shared.set_volume(device_target(id.clone(), *input), pct),
         CcAction::SessionVolume(id) => shared.set_volume(crate::worker::VolTarget::Session(id.clone()), pct),
         _ => {}
     }
@@ -1497,6 +1433,13 @@ fn live_slider(action: &CcAction, v: f32) {
 
 fn commit_slider(action: &CcAction, v: f32) {
     live_slider(action, v);
+    if matches!(action,CcAction::AllBrightness) {
+        let shared = crate::app::shared();
+        let displays = shared.control.lock().displays.clone();
+        for d in displays {
+            shared.control_command(ControlCommand::SetBrightness { monitor_key: d.monitor_key, pct: v.round() as u8 });
+        }
+    }
     if let CcAction::Brightness(key) = action {
         crate::app::shared().control_command(ControlCommand::SetBrightness { monitor_key: key.clone(), pct: v.round() as u8 });
     }
@@ -1549,7 +1492,7 @@ fn activate(a: CcAction) -> bool {
         CcAction::Output(id) => crate::app::switch_audio(id, false),
         CcAction::Input(id) => shared.control_command(ControlCommand::SetDefaultInput(id.into())),
         CcAction::Mute => crate::app::toggle_mute(),
-        CcAction::InputMute(want) => shared.control_command(ControlCommand::InputMute(want)),
+        CcAction::DeviceMute(id,input) => crate::app::toggle_mute_of(device_target(id,input)),
         CcAction::SessionMute(id) => crate::app::toggle_mute_of(crate::worker::VolTarget::Session(id)),
         CcAction::Media(cmd) => shared.control_command(ControlCommand::Media(cmd)),
         CcAction::Metrics => {
@@ -1626,7 +1569,7 @@ fn activate(a: CcAction) -> bool {
         }
         CcAction::BtConnect(id) => shared.control_command(ControlCommand::BtConnect(id)),
         CcAction::BtDisconnect(id) => shared.control_command(ControlCommand::BtDisconnect(id)),
-        CcAction::Volume | CcAction::InputVolume | CcAction::SessionVolume(_) | CcAction::Brightness(_) => {}
+        CcAction::Volume | CcAction::DeviceVolume(..) | CcAction::SessionVolume(_) | CcAction::AllBrightness | CcAction::Brightness(_) => {}
     }
     true
 }
@@ -1637,10 +1580,14 @@ fn activate(a: CcAction) -> bool {
 /// ([`aether_ui::overlay::thread_gfx`]).
 pub(crate) mod pop {
     use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::hash::Hash;
     use std::sync::Arc;
 
     use aether_types::{DesignTokens, SecretString};
+    use aether_ui::motion::ValueSpring;
     use aether_ui::scene::{Canvas, Cmd, Rect};
+    use aether_ui::widgets::Slider;
     use aether_ui::{Anchor, OverlayEvent, PopoverHost};
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -1670,6 +1617,8 @@ pub(crate) mod pop {
     pub const MSG_KB: u32 = WM_APP + 0x109;
     /// Dedicated Gaming (+ conditional OBS) popover input.
     pub const MSG_GAMING: u32 = WM_APP + 0x10A;
+    /// Context menu of a game in the Gaming popover.
+    pub const MSG_GAMING_MENU: u32 = WM_APP + 0x10C;
     /// Dedicated AI Usage popover input.
     pub const MSG_AI: u32 = WM_APP + 0x10B;
 
@@ -1738,6 +1687,7 @@ pub(crate) mod pop {
             MSG_SOUND => crate::sound_flyout::pump(),
             MSG_KB => crate::keyboard_flyout::pump(),
             MSG_GAMING => crate::gaming_flyout::pump(),
+            MSG_GAMING_MENU => crate::gaming_flyout::pump_menu(),
             MSG_AI => crate::ai_flyout::pump(),
             MSG_DATA => match wp.0 {
                 crate::worker::POP_DATA_QUICK_THUMBS => crate::quick_captures::refresh(),
@@ -1803,7 +1753,145 @@ pub(crate) mod pop {
         })
     }
 
-    const VK_ESCAPE: u16 = 0x1B;
+    pub(crate) const VK_BACK: u16 = 0x08;
+    pub(crate) const VK_TAB: u16 = 0x09;
+    pub(crate) const VK_RETURN: u16 = 0x0D;
+    pub(crate) const VK_ESCAPE: u16 = 0x1B;
+    pub(crate) const VK_SPACE: u16 = 0x20;
+    pub(crate) const VK_LEFT: u16 = 0x25;
+    pub(crate) const VK_UP: u16 = 0x26;
+    pub(crate) const VK_RIGHT: u16 = 0x27;
+    pub(crate) const VK_DOWN: u16 = 0x28;
+    pub(crate) const VK_C: u16 = 0x43;
+    pub(crate) const VK_M: u16 = 0x4D;
+    pub(crate) const VK_V: u16 = 0x56;
+    pub(crate) const VK_APPS: u16 = 0x5D;
+    pub(crate) const VK_F10: u16 = 0x79;
+
+    /// Hides every bar flyout except `keep`.
+    pub(crate) fn hide_all_except(keep: &'static str) {
+        let hide: [(&'static str, fn()); 8] = [
+            ("control_center", crate::control_center::hide),
+            ("sound_flyout", crate::sound_flyout::hide),
+            ("today", crate::today::hide),
+            ("quick_captures", crate::quick_captures::hide),
+            ("background_apps", crate::background_apps::hide),
+            ("gaming_flyout", crate::gaming_flyout::hide),
+            ("ai_flyout", crate::ai_flyout::hide),
+            ("keyboard_flyout", crate::keyboard_flyout::hide),
+        ];
+        for (name, f) in hide {
+            if name != keep {
+                f();
+            }
+        }
+    }
+
+    /// Union of two optional rects, each padded by `pad` DIPs (`None` when both are absent).
+    pub(crate) fn pad_union(a: Option<Rect>, b: Option<Rect>, pad: f32) -> Option<Rect> {
+        let expand = |r: Rect| Rect::new(r.x - pad, r.y - pad, r.w + 2.0 * pad, r.h + 2.0 * pad);
+        match (a.map(expand), b.map(expand)) {
+            (Some(a), Some(b)) => {
+                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                Some(Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y))
+            }
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// `0..=100` value of a percentage slider at pointer `x`, given its track hit rect.
+    pub(crate) fn slider_at(tokens: &DesignTokens, hit: Rect, x: f32) -> f32 {
+        let probe = Slider::new(0.0, 0.0, 100.0, 1.0, "%");
+        let readout = probe.layout(tokens, Rect::new(0.0, 0.0, 1000.0, 28.0)).readout.w;
+        probe.value_at(tokens, Rect::new(hit.x, hit.y, hit.w + readout, hit.h), x).clamp(0.0, 100.0)
+    }
+
+    /// Wraps a linear keyboard focus index across `0..count`.
+    pub(crate) fn step_focus(focused: Option<usize>, count: usize, up: bool) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        Some(match (focused, up) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(i), false) => (i + 1) % count,
+            (Some(i), true) => (i + count - 1) % count,
+        })
+    }
+
+    /// Applies one mouse-wheel step to `scroll`; returns whether the offset changed noticeably.
+    pub(crate) fn wheel_scroll(scroll: &mut f32, delta: i32, step: f32, content_h: f32, max_h: f32) -> bool {
+        let max_scroll = (content_h - max_h).max(0.0);
+        if max_scroll <= 0.0 {
+            return false;
+        }
+        let next = (*scroll - (delta as f32 / 120.0) * step).clamp(0.0, max_scroll);
+        let changed = (next - *scroll).abs() > 0.5;
+        *scroll = next;
+        changed
+    }
+
+    /// Keyed map of [`ValueSpring`]s for slider glide and pointer drag tracking.
+    #[derive(Debug, Clone)]
+    pub(crate) struct SpringMap<K> {
+        map: HashMap<K, ValueSpring>,
+        animate: bool,
+    }
+
+    impl<K> Default for SpringMap<K> {
+        fn default() -> Self {
+            Self { map: HashMap::new(), animate: true }
+        }
+    }
+
+    impl<K: Eq + Hash + Clone> SpringMap<K> {
+        pub(crate) fn value(&self, k: &K) -> Option<f32> {
+            self.map.get(k).map(ValueSpring::drawn)
+        }
+
+        pub(crate) fn sync(&mut self, rests: &[(K, f32)]) {
+            for (k, v) in rests {
+                match self.map.get_mut(k) {
+                    Some(s) => s.set_external(*v),
+                    None => {
+                        let mut s = ValueSpring::new(*v);
+                        s.set_animate(self.animate);
+                        self.map.insert(k.clone(), s);
+                    }
+                }
+            }
+            self.map.retain(|k, _| rests.iter().any(|(a, _)| a == k));
+        }
+
+        pub(crate) fn track(&mut self, k: &K, v: f32) {
+            match self.map.get_mut(k) {
+                Some(s) => s.track(v),
+                None => {
+                    let mut s = ValueSpring::new(v);
+                    s.set_animate(self.animate);
+                    s.track(v);
+                    self.map.insert(k.clone(), s);
+                }
+            }
+        }
+
+        pub(crate) fn end_track(&mut self) {
+            self.map.values_mut().for_each(ValueSpring::end_track);
+        }
+
+        pub(crate) fn set_animate(&mut self, on: bool) {
+            self.animate = on;
+            self.map.values_mut().for_each(|s| s.set_animate(on));
+        }
+
+        pub(crate) fn step(&mut self, dt: f32) -> bool {
+            self.map.values_mut().fold(false, |m, s| m | s.step(dt))
+        }
+
+        pub(crate) fn is_moving(&self) -> bool {
+            self.map.values().any(ValueSpring::is_moving)
+        }
+    }
 
     /// Whether Ctrl is held right now.
     pub fn ctrl_down() -> bool {
@@ -1975,6 +2063,10 @@ pub(crate) mod pop {
             self.hits.len()
         }
 
+        pub fn hit_rect_at_index(&self, i: usize) -> Option<(Rect, A)> {
+            self.hits.get(i).cloned()
+        }
+
         pub fn hit_action_at_index(&self, i: usize) -> Option<A> {
             self.hits.get(i).map(|(_, a)| a.clone())
         }
@@ -2063,23 +2155,36 @@ pub(crate) mod pop {
 #[cfg(test)]
 mod tests {
     use super::pop::test_util::*;
-    use aether_ui::scene::Cmd;
     use super::*;
     use aether_types::{
-        AudioDeviceItem, AudioSessionItem, BatteryState, BrightnessBackend, Config, DisplayBrightness, NowPlaying, RadioTile,
-        VpnSummary,
+        AudioDeviceItem, AudioSessionItem, BatteryState, BrightnessBackend, Config, DisplayBrightness, NowPlaying,
+        RadioTile, VpnSummary,
     };
+    use aether_ui::scene::Cmd;
 
     fn tokens() -> DesignTokens {
         DesignTokens::from_config(&Config::default())
     }
 
     fn texts(c: &Canvas<CcAction>) -> Vec<String> {
-        c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.to_string()) } else { None }).collect()
+        c.cmds.iter().filter_map(|c| match c { Cmd::Text { text, .. } => Some(text.to_string()), _ => None }).collect()
     }
 
     fn has(c: &Canvas<CcAction>, a: &CcAction) -> bool {
         c.hits.iter().any(|(_, h)| h == a)
+    }
+
+    fn assert_texts(c: &Canvas<CcAction>, wants: &[&str]) {
+        let t = texts(c);
+        for w in wants {
+            assert!(t.iter().any(|x| x == w), "{w}: {t:?}");
+        }
+    }
+
+    fn assert_hits(c: &Canvas<CcAction>, wants: &[CcAction]) {
+        for a in wants {
+            assert!(has(c, a), "{a:?}");
+        }
     }
 
     fn radio(kind: RadioKind, state: RadioState) -> RadioTile {
@@ -2090,7 +2195,6 @@ mod tests {
         assert_clamped(&c.cmds);
         for cmd in &c.cmds {
             if let Cmd::Text { text, .. } = cmd {
-                // Acronyms (CPU, VPN, OBS) are fine; ALL-CAPS words and kickers are not.
                 for w in text.split_whitespace() {
                     let letters: Vec<char> = w.chars().filter(|c| c.is_alphabetic()).collect();
                     assert!(letters.len() < 5 || letters.iter().any(|c| c.is_lowercase()), "sentence case: {text}");
@@ -2098,13 +2202,11 @@ mod tests {
                 assert!(!text.contains("screenclip"));
             }
         }
-        // Glyph-level outlines (slider handle) are fine; a group-sized border is not.
-        let strokes: Vec<_> =
-            c.cmds.iter().filter(|c| matches!(c, Cmd::StrokeRect { rect, .. } if rect.w.max(rect.h) > 24.0)).collect();
-        assert!(strokes.is_empty(), "borderless groups: {strokes:?}");
-        for (r, a) in &c.hits {
-            assert!(r.x >= 0.0 && r.right() <= WIDTH + 0.01 && r.bottom() <= h + 0.01, "{a:?} {r:?}");
-        }
+        assert!(
+            !c.cmds.iter().any(|cmd| matches!(cmd, Cmd::StrokeRect { rect, .. } if rect.w.max(rect.h) > 24.0 * c.tokens.ui_scale.max(1.))),
+            "borderless groups"
+        );
+        assert!(c.hits.iter().all(|(r, _)| r.x >= 0.0 && r.right() <= WIDTH + 0.01 && r.bottom() <= h + 0.01));
     }
 
     struct Fixture {
@@ -2117,25 +2219,11 @@ mod tests {
 
     impl Fixture {
         fn bare() -> Self {
-            Self {
-                cc: ControlCenterSnapshot::default(),
-                mixer: AudioMixerSnapshot::default(),
-                snap: SystemSnapshot::default(),
-                detail: CcDetail::default(),
-                fx: CcFx::default(),
-            }
+            Self { cc: Default::default(), mixer: Default::default(), snap: Default::default(), detail: Default::default(), fx: Default::default() }
         }
 
         fn build(&self, ui: &CcUi) -> (Canvas<CcAction>, f32) {
-            let v = CcView {
-                cc: &self.cc,
-                mixer: &self.mixer,
-                snap: &self.snap,
-                detail: &self.detail,
-                ui,
-                fx: &self.fx,
-                power: PowerCaps { sleep: true, hibernate: false },
-            };
+            let v = CcView { cc: &self.cc, mixer: &self.mixer, snap: &self.snap, detail: &self.detail, ui, fx: &self.fx, power: PowerCaps { sleep: true, hibernate: false } };
             build(&v, &tokens(), None)
         }
     }
@@ -2149,15 +2237,7 @@ mod tests {
             localsend_installed: true,
             windows_quiet: WindowsQuiet::QuietTime,
             displays: vec![DisplayBrightness { monitor_key: "m1".into(), name: "Built-in".into(), pct: 40, backend: BrightnessBackend::Wmi }],
-            now_playing: Some(NowPlaying {
-                app: "Spotify".into(),
-                title: "Song".into(),
-                artist: "Band".into(),
-                status: PlaybackStatus::Playing,
-                caps: 0b111,
-                art: Some(vec![0u8; 64 * 64 * 4].into()),
-                gen: 3,
-            }),
+            now_playing: Some(NowPlaying { app: "Spotify".into(), title: "Song".into(), artist: "Band".into(), status: PlaybackStatus::Playing, caps: 0b111, art: Some(vec![0u8; 64 * 64 * 4].into()), gen: 3 }),
             battery: Some(BatteryState { pct: 84, charging: false, plugged: false }),
             ..Default::default()
         };
@@ -2177,49 +2257,60 @@ mod tests {
     }
 
     #[test]
-    fn absent_hardware_hides_its_tiles_and_rows() {
-        let f = Fixture::bare();
-        let labels: Vec<_> = tiles(&f.cc).iter().map(|t| t.label).collect();
-        assert_eq!(labels, ["Quiet", "Screen Lens"], "no radios, VPN or LocalSend");
-        let (c, h) = f.build(&CcUi::default());
-        let t = texts(&c);
-        for gone in ["Wi-Fi", "Bluetooth", "VPN", "LocalSend", "Ethernet"] {
-            assert!(!t.iter().any(|x| x == gone), "{gone}: {t:?}");
+    fn native_snow_controls() {
+        let mut f = rich();
+        f.cc.ethernet_connected = true;
+        f.cc.now_playing = None;
+        f.cc.windows_quiet = Default::default();
+        f.cc.displays.push(DisplayBrightness { monitor_key: "m2".into(), name: "Display 2".into(), pct: 80, backend: BrightnessBackend::Wmi });
+        f.mixer.outputs[0].name = "Speakers (Realtek High Definition Audio)".into();
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let ui = CcUi::default();
+        let v = CcView { cc: &f.cc, mixer: &f.mixer, snap: &f.snap, detail: &f.detail, ui: &ui, fx: &f.fx, power: PowerCaps { sleep: true, hibernate: false } };
+        for (dpi, scale) in [(96, 1.), (144, 0.85), (192, 1.35)] {
+            let mut cfg = Config::default();
+            cfg.typography.ui_scale = scale;
+            let t = DesignTokens::from_config(&cfg);
+            let (c, h) = build(&v, &t, Some((60., 55.)));
+            assert_clean(&c, h);
+            assert_hits(&c, &[CcAction::Page(CcPage::Display), CcAction::Brightness("m2".into()), CcAction::Volume]);
+            assert_texts(&c, &["Speakers", "All displays ›"]);
+            crate::d2d::review_scene(&gfx, &t, &c.cmds, (WIDTH, h), dpi, &format!("controls-{dpi}"));
+            for (page,name) in [(CcPage::Sound,"audio"),(CcPage::Display,"brightness")] {
+                let ui = CcUi { page, ..Default::default() };
+                let (c,h) = build(&CcView {ui:&ui,..v},&t,None);
+                assert_clean(&c,h);
+                if page==CcPage::Display {assert_hits(&c,&[CcAction::AllBrightness]);}
+                crate::d2d::review_scene(&gfx,&t,&c.cmds,(WIDTH,h),dpi,&format!("{name}-{dpi}"));
+            }
         }
-        assert!(!c.hits.iter().any(|(_, a)| matches!(a, CcAction::Brightness(_))), "no brightness without displays");
-        assert!(!c.hits.iter().any(|(_, a)| matches!(a, CcAction::Media(_))), "no Now Playing without a session");
-        assert!(!t.iter().any(|x| x.ends_with('%') && x.len() <= 4 && x != "0%"), "no battery on desktops: {t:?}");
-        assert!(!t.iter().any(|x| x.contains("Do not disturb")));
-        assert!(has(&c, &CcAction::Page(CcPage::Display)) && has(&c, &CcAction::Page(CcPage::Sound)));
-        assert_clean(&c, h);
     }
 
     #[test]
-    fn main_page_tiles_split_toggle_and_drill_down() {
-        let f = rich();
-        let labels: Vec<_> = tiles(&f.cc).iter().map(|t| t.label).collect();
-        assert_eq!(labels, ["Wi-Fi", "Bluetooth", "VPN", "LocalSend", "Quiet", "Screen Lens"]);
-        let (c, h) = f.build(&CcUi::default());
+    fn main_page_hardware_gating_split_tiles_and_load_colors() {
+        let mut bare = Fixture::bare();
+        assert_eq!(tiles(&bare.cc).iter().map(|t| t.label).collect::<Vec<_>>(), ["Quiet", "Screen Lens"]);
+        (bare.snap.cpu.usage_pct, bare.snap.memory.usage_pct) = (40.0, 91.0);
+        let (c, h) = bare.build(&CcUi::default());
         let t = texts(&c);
-        for want in ["Wi-Fi", "Home", "Work", "Windows: Do not disturb on", "Song", "Band", "84%", "Speakers"] {
-            assert!(t.iter().any(|x| x == want), "{want}: {t:?}");
-        }
-        for a in [
-            CcAction::Radio(RadioKind::WiFi, false),
-            CcAction::Radio(RadioKind::Bluetooth, true),
-            CcAction::Page(CcPage::WiFi),
-            CcAction::Page(CcPage::Bluetooth),
-            CcAction::Page(CcPage::Power),
-            CcAction::Vpn("w".into()),
-            CcAction::Brightness("m1".into()),
-            CcAction::Media(MediaCmd::PlayPause),
-            CcAction::Open("ms-settings:notifications"),
-            CcAction::Metrics,
-            CcAction::Settings,
-        ] {
-            assert!(has(&c, &a), "{a:?}");
-        }
-        // The Wi-Fi tile: the icon toggles, the label drills down.
+        assert!(["Wi-Fi", "Bluetooth", "VPN", "LocalSend", "Ethernet"].iter().all(|g| !t.iter().any(|x| x == g)));
+        assert!(!c.hits.iter().any(|(_, a)| matches!(a, CcAction::Brightness(_) | CcAction::Media(_))));
+        assert!(!t.iter().any(|x| x.contains("Do not disturb") || (x.ends_with('%') && x.len() <= 4 && x != "0%")));
+        assert_hits(&c, &[CcAction::Page(CcPage::Display), CcAction::Page(CcPage::Sound)]);
+        let color = |want: &str| c.cmds.iter().find_map(|k| match k { Cmd::Text { text, color, .. } if &**text == want => Some(*color), _ => None });
+        assert_eq!((color("CPU 40%"), color("RAM 91%")), (Some(c.pal.muted), Some(c.pal.warn)));
+        assert_clean(&c, h);
+
+        let f = rich();
+        assert_eq!(tiles(&f.cc).iter().map(|t| t.label).collect::<Vec<_>>(), ["Wi-Fi", "Bluetooth", "VPN", "LocalSend", "Quiet", "Screen Lens"]);
+        let (c, h) = f.build(&CcUi::default());
+        assert_texts(&c, &["Wi-Fi", "Home", "Work", "Windows: Do not disturb on", "Song", "Band", "84%", "Speakers"]);
+        assert_hits(&c, &[
+            CcAction::Radio(RadioKind::WiFi, false), CcAction::Radio(RadioKind::Bluetooth, true),
+            CcAction::Page(CcPage::WiFi), CcAction::Page(CcPage::Bluetooth), CcAction::Page(CcPage::Power),
+            CcAction::Vpn("w".into()), CcAction::Brightness("m1".into()), CcAction::Media(MediaCmd::PlayPause),
+            CcAction::Open("ms-settings:notifications"), CcAction::Metrics, CcAction::Settings,
+        ]);
         let wifi = tiles(&f.cc).into_iter().next().unwrap();
         let r = c.hits.iter().find(|(_, a)| *a == CcAction::Page(CcPage::WiFi)).unwrap().0;
         let l = ControlTile::layout(&tokens(), r);
@@ -2231,8 +2322,9 @@ mod tests {
     }
 
     #[test]
-    fn wifi_page_lists_networks_with_glyphs_password_and_location_hint() {
+    fn drill_down_pages_render_clean_and_gate_actions() {
         let mut f = rich();
+        // Wi-Fi page: list, password gate, forget confirm, 802.1X exit, 24H2 location gate.
         f.detail.wifi_loaded = true;
         f.detail.networks = vec![
             WifiNetwork { ssid: "Home".into(), signal: 90, security: WifiSecurity::Wpa2Psk, known: true, connected: true },
@@ -2240,48 +2332,25 @@ mod tests {
             WifiNetwork { ssid: "Neighbour".into(), signal: 10, security: WifiSecurity::Wpa3Sae, known: false, connected: false },
             WifiNetwork { ssid: "Corp".into(), signal: 60, security: WifiSecurity::Enterprise, known: false, connected: false },
         ];
-        let ui = CcUi { page: CcPage::WiFi, ..Default::default() };
-        let (c, h) = f.build(&ui);
-        let t = texts(&c);
-        for want in ["Wi-Fi", "Home", "Connected", "Cafe", "Neighbour", GLYPH_WIFI, GLYPH_WIFI_1, GLYPH_LOCK] {
-            assert!(t.iter().any(|x| x == want), "{want}: {t:?}");
-        }
-        assert!(has(&c, &CcAction::Page(CcPage::Main)) && has(&c, &CcAction::WifiScan));
-        assert!(has(&c, &CcAction::WifiSelect("Cafe".into())));
+        let (c, h) = f.build(&CcUi { page: CcPage::WiFi, ..Default::default() });
+        assert_texts(&c, &["Wi-Fi", "Home", "Connected", "Cafe", "Neighbour", GLYPH_WIFI, GLYPH_WIFI_1, GLYPH_LOCK]);
+        assert_hits(&c, &[CcAction::Page(CcPage::Main), CcAction::WifiScan, CcAction::WifiSelect("Cafe".into())]);
         assert_clean(&c, h);
-
-        // Unknown WPA3 network expanded: key field, Connect disabled until 8 units are typed.
         let ui = CcUi { page: CcPage::WiFi, wifi_sel: Some("Neighbour".into()), key_focused: true, key_len: 3, ..Default::default() };
         let (c, h) = f.build(&ui);
-        assert!(has(&c, &CcAction::FocusPassword));
-        assert!(!has(&c, &CcAction::WifiConnect("Neighbour".into())));
-        assert!(texts(&c).iter().any(|x| x.starts_with("•••")), "masked key");
+        assert!(has(&c, &CcAction::FocusPassword) && !has(&c, &CcAction::WifiConnect("Neighbour".into())) && texts(&c).iter().any(|x| x.starts_with("•••")));
         assert_clean(&c, h);
-        let ui = CcUi { key_len: 12, ..ui };
-        assert!(has(&f.build(&ui).0, &CcAction::WifiConnect("Neighbour".into())));
-
-        // Connected network: disconnect + forget behind confirm.
-        let ui = CcUi { page: CcPage::WiFi, wifi_sel: Some("Home".into()), ..Default::default() };
-        let (c, _) = f.build(&ui);
-        assert!(has(&c, &CcAction::WifiDisconnect) && has(&c, &CcAction::WifiForgetAsk("Home".into())));
-        assert!(!has(&c, &CcAction::WifiForget("Home".into())), "forget asks first");
-        let ui = CcUi { forget: Some("Home".into()), ..ui };
-        assert!(has(&f.build(&ui).0, &CcAction::WifiForget("Home".into())));
-
-        // 802.1X: tertiary Windows exit only.
-        let ui = CcUi { page: CcPage::WiFi, wifi_sel: Some("Corp".into()), ..Default::default() };
-        assert!(has(&f.build(&ui).0, &CcAction::Open("ms-settings:network-wifi")));
-
-        // 24H2 location gate.
+        assert!(has(&f.build(&CcUi { key_len: 12, ..ui }).0, &CcAction::WifiConnect("Neighbour".into())));
+        let home = CcUi { page: CcPage::WiFi, wifi_sel: Some("Home".into()), ..Default::default() };
+        let (c, _) = f.build(&home);
+        assert!(has(&c, &CcAction::WifiDisconnect) && has(&c, &CcAction::WifiForgetAsk("Home".into())) && !has(&c, &CcAction::WifiForget("Home".into())));
+        assert!(has(&f.build(&CcUi { forget: Some("Home".into()), ..home }).0, &CcAction::WifiForget("Home".into())));
+        assert!(has(&f.build(&CcUi { page: CcPage::WiFi, wifi_sel: Some("Corp".into()), ..Default::default() }).0, &CcAction::Open("ms-settings:network-wifi")));
         f.detail.wifi_state = WifiListState::LocationDenied;
         f.detail.networks.clear();
-        let (c, _) = f.build(&CcUi { page: CcPage::WiFi, ..Default::default() });
-        assert!(has(&c, &CcAction::Open("ms-settings:privacy-location")));
-    }
+        assert!(has(&f.build(&CcUi { page: CcPage::WiFi, ..Default::default() }).0, &CcAction::Open("ms-settings:privacy-location")));
 
-    #[test]
-    fn bluetooth_sound_display_and_power_pages() {
-        let mut f = rich();
+        // Bluetooth, Sound, Display, Power pages.
         f.cc.bluetooth = Some(radio(RadioKind::Bluetooth, RadioState::On));
         f.detail.bt_loaded = true;
         f.detail.bt = vec![
@@ -2289,73 +2358,42 @@ mod tests {
             aether_types::BtDevice { id: "k".into(), name: "Keys".into(), kind: BtKind::Input, connected: false, battery: None, can_connect: false },
         ];
         let (c, h) = f.build(&CcUi { page: CcPage::Bluetooth, ..Default::default() });
-        let t = texts(&c);
-        assert!(t.iter().any(|x| x == "Connected · 80%") && t.iter().any(|x| x == "Keys"));
-        assert!(has(&c, &CcAction::BtDisconnect("h".into())));
-        assert!(!c.hits.iter().any(|(_, a)| matches!(a, CcAction::BtConnect(id) if &**id == "k")), "no connect where unsupported");
-        assert!(has(&c, &CcAction::Open("ms-settings:bluetooth")));
+        assert_texts(&c, &["Connected · 80%", "Keys"]);
+        assert_hits(&c, &[CcAction::BtDisconnect("h".into()), CcAction::Open("ms-settings:bluetooth")]);
+        assert!(!c.hits.iter().any(|(_, a)| matches!(a, CcAction::BtConnect(id) if &**id == "k")));
         assert_clean(&c, h);
 
         let (c, h) = f.build(&CcUi { page: CcPage::Sound, ..Default::default() });
-        for a in [
-            CcAction::Output("b".into()),
-            CcAction::Input("m2".into()),
-            CcAction::InputVolume,
-            CcAction::InputMute(true),
-            CcAction::SessionVolume("s".into()),
-            CcAction::Volume,
-        ] {
-            assert!(has(&c, &a), "{a:?}");
+        assert_hits(&c, &[CcAction::Output("b".into()), CcAction::Input("m2".into()), CcAction::SessionVolume("s".into())]);
+        assert_clean(&c, h);
+
+        for (id,input) in [("a",false),("b",false),("m1",true),("m2",true)] {
+            assert_hits(&c, &[CcAction::DeviceVolume(id.into(),input), CcAction::DeviceMute(id.into(),input)]);
         }
-        assert_clean(&c, h);
-
-        f.detail.ethernet = Some(aether_connectivity::EthernetInfo {
-            adapter: "Ethernet".into(),
-            ipv4: Some(std::net::Ipv4Addr::new(192, 168, 1, 20)),
-            link_speed_bps: 1_000_000_000,
-        });
+        f.detail.ethernet = Some(aether_connectivity::EthernetInfo { adapter: "Ethernet".into(), ipv4: Some(std::net::Ipv4Addr::new(192, 168, 1, 20)), link_speed_bps: 1_000_000_000 });
         let (c, h) = f.build(&CcUi { page: CcPage::Display, ..Default::default() });
-        let t = texts(&c);
-        assert!(t.iter().any(|x| x == "192.168.1.20") && t.iter().any(|x| x == "1 Gbps"));
-        assert!(has(&c, &CcAction::Brightness("m1".into())) && has(&c, &CcAction::Open("ms-settings:nightlight")));
+        assert_texts(&c, &["192.168.1.20", "1 Gbps"]);
+        assert_hits(&c, &[CcAction::Brightness("m1".into()), CcAction::Open("ms-settings:nightlight")]);
         assert_clean(&c, h);
 
-        let (c, _) = f.build(&CcUi { page: CcPage::Power, ..Default::default() });
-        assert!(!has(&c, &CcAction::PowerMode(PowerMode::Balanced)), "mode hidden when unsupported");
+        assert!(!has(&f.build(&CcUi { page: CcPage::Power, ..Default::default() }).0, &CcAction::PowerMode(PowerMode::Balanced)));
         f.detail.power_mode = Some(PowerMode::Balanced);
         f.detail.plans = vec![
             aether_types::PowerPlan { guid: Guid128(1), name: "Balanced".into(), active: true },
             aether_types::PowerPlan { guid: Guid128(2), name: "High performance".into(), active: false },
         ];
         let (c, h) = f.build(&CcUi { page: CcPage::Power, ..Default::default() });
-        assert!(has(&c, &CcAction::PowerMode(PowerMode::BestPerformance)) && has(&c, &CcAction::PowerPlan(Guid128(2))));
-        let t = texts(&c);
-        for want in ["Lock", "Sleep", "Sign out…", "Restart…", "Shut down…"] {
-            assert!(t.iter().any(|x| x == want), "{want}: {t:?}");
-        }
-        assert!(!t.iter().any(|x| x == "Hibernate"), "unsupported actions are hidden");
+        assert_hits(&c, &[CcAction::PowerMode(PowerMode::BestPerformance), CcAction::PowerPlan(Guid128(2))]);
+        assert_texts(&c, &["Lock", "Sleep", "Sign out…", "Restart…", "Shut down…"]);
+        assert!(!texts(&c).iter().any(|x| x == "Hibernate"));
         assert_clean(&c, h);
         let (c, _) = f.build(&CcUi { page: CcPage::Power, confirm: Some(PowerAction::Shutdown), ..Default::default() });
-        assert!(has(&c, &CcAction::Confirm(PowerAction::Shutdown)) && has(&c, &CcAction::CancelConfirm));
-        assert!(texts(&c).iter().any(|x| x == "Shut down now?"));
+        assert_hits(&c, &[CcAction::Confirm(PowerAction::Shutdown), CcAction::CancelConfirm]);
+        assert_texts(&c, &["Shut down now?"]);
     }
 
     #[test]
-    fn load_summary_is_muted_until_it_needs_attention() {
-        let mut f = Fixture::bare();
-        f.snap.cpu.usage_pct = 40.0;
-        f.snap.memory.usage_pct = 91.0;
-        let (c, _) = f.build(&CcUi::default());
-        let color = |want: &str| c.cmds.iter().find_map(|k| match k {
-            Cmd::Text { text, color, .. } if &**text == want => Some(*color),
-            _ => None,
-        });
-        assert_eq!(color("CPU 40%"), Some(c.pal.muted));
-        assert_eq!(color("RAM 91%"), Some(c.pal.warn));
-    }
-
-    #[test]
-    fn press_scales_tile_fills_but_never_text() {
+    fn press_sliders_events_and_swap_motion_settle_cleanly() {
         let mut f = rich();
         let wifi = tiles(&f.cc).into_iter().next().unwrap();
         f.fx.press.press(tile_key(&wifi));
@@ -2364,72 +2402,55 @@ mod tests {
         let mut depth = 0;
         for k in &c.cmds {
             match k {
-                Cmd::PushTransform { scale, .. } => {
-                    assert!(*scale >= aether_ui::motion::PRESS_MIN_SCALE - 1e-3);
-                    depth += 1;
-                }
+                Cmd::PushTransform { scale, .. } => { assert!(*scale >= aether_ui::motion::PRESS_MIN_SCALE - 1e-3); depth += 1; }
                 Cmd::PopTransform => depth -= 1,
                 Cmd::Text { text, .. } if depth > 0 => assert!(text.is_empty() || text.chars().all(|c| c > '\u{E000}'), "text scaled: {text}"),
                 _ => {}
             }
         }
-        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::PushTransform { .. })), "pressed tile scales");
-    }
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::PushTransform { .. })));
 
-    #[test]
-    fn slider_drag_value_tracks_the_pointer_and_events_map_to_dips() {
         let t = tokens();
-        let s = Slider::new(0.0, 0.0, 100.0, 1.0, "%");
-        let rect = Rect::new(10.0, 0.0, 300.0, 28.0);
-        let l = s.layout(&t, rect);
-        assert!(slider_at(&t, l.hit, l.track.x) < 1.0);
-        assert!(slider_at(&t, l.hit, l.track.right()) > 99.0);
+        let l = Slider::new(0.0, 0.0, 100.0, 1.0, "%").layout(&t, Rect::new(10.0, 0.0, 300.0, 28.0));
+        assert!(pop::slider_at(&t, l.hit, l.track.x) < 1.0 && pop::slider_at(&t, l.hit, l.track.right()) > 99.0);
         use aether_ui::OverlayEvent;
-        assert_eq!(pop::map_event(OverlayEvent::LeftDown(30, 60), 1.5, 0.0), Some(Input::Down(20.0, 40.0)));
-        assert_eq!(pop::map_event(OverlayEvent::Frame, 1.0, 0.016), Some(Input::Frame(0.016)), "frames reach the content");
-        assert_eq!(pop::map_event(OverlayEvent::TransitDone, 1.0, 0.0), None);
-        assert_eq!(pop::map_event(OverlayEvent::Dismiss, 1.0, 0.0), Some(Input::Dismissed));
-        // External changes glide; a drag tracks quickly and ignores external updates.
+        for (ev, scale, dt, want) in [
+            (OverlayEvent::LeftDown(30, 60), 1.5, 0.0, Some(Input::Down(20.0, 40.0))),
+            (OverlayEvent::Frame, 1.0, 0.016, Some(Input::Frame(0.016))),
+            (OverlayEvent::TransitDone, 1.0, 0.0, None),
+            (OverlayEvent::Dismiss, 1.0, 0.0, Some(Input::Dismissed)),
+        ] {
+            assert_eq!(pop::map_event(ev, scale, dt), want);
+        }
         let mut fx = CcFx::default();
         fx.sync_values(&[(CcAction::Volume, 20.0)]);
-        assert_eq!(fx.value(&CcAction::Volume), Some(20.0), "new sliders start at rest");
+        assert_eq!(fx.value(&CcAction::Volume), Some(20.0));
         fx.sync_values(&[(CcAction::Volume, 80.0)]);
         assert!(fx.is_moving());
         fx.track(&CcAction::Volume, 30.0);
         fx.sync_values(&[(CcAction::Volume, 90.0)]);
         settle(|dt| fx.step(dt));
         assert!((fx.value(&CcAction::Volume).unwrap() - 30.0).abs() < 0.1);
-    }
 
-    #[test]
-    fn page_swap_and_open_stagger_settle_and_release_frames() {
-        let f = rich();
+        // Page swap snaps height at midpoint without morphing.
         let mut fx = CcFx::default();
         fx.stagger.start();
         let (old, h_main) = f.build(&CcUi::default());
         fx.swap.begin(old.cmds.clone());
-        assert!(fx.is_moving());
         let (_, h_power) = f.build(&CcUi { page: CcPage::Power, ..Default::default() });
-        assert_ne!(h_main, h_power);
-        // Height snaps at the midpoint: before it the old height, after it the new one.
-        let mut shown = h_main;
-        let mut snapped_at = None;
-        let mut frames = 0;
+        assert!(fx.is_moving() && h_main != h_power);
+        let (mut shown, mut snapped) = (h_main, false);
         settle(|dt| {
-            frames += 1;
-            let moving = fx.step(dt);
+            let m = fx.step(dt);
             if !fx.swap.is_moving() || fx.swap.past_midpoint() {
-                if shown != h_power {
-                    snapped_at = Some(frames);
-                }
+                snapped |= shown != h_power;
                 shown = h_power;
             } else {
                 assert_eq!(shown, h_main, "no height morph");
             }
-            moving
+            m
         });
-        assert!(snapped_at.is_some() && !fx.is_moving());
-        assert_eq!(shown, h_power);
+        assert!(snapped && !fx.is_moving() && shown == h_power);
     }
 
     #[test]
@@ -2448,15 +2469,13 @@ mod tests {
         p.set_frames(fx.is_moving());
         assert!(!p.frames_on());
         p.hide();
-        // Drain the exit animation with synthetic paced frames.
         if let Some(hwnd) = p.hwnd() {
             for _ in 0..90 {
                 let (wp, lp) = aether_ui::pacer::FrameInfo { dt: 1.0 / 60.0, hz: 60.0, frame: 1 }.pack();
                 // SAFETY: same-thread message to our own popover window.
                 unsafe {
                     windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        hwnd,
-                        aether_ui::pacer::WM_AETHER_FRAME,
+                        hwnd, aether_ui::pacer::WM_AETHER_FRAME,
                         Some(windows::Win32::Foundation::WPARAM(wp)),
                         Some(windows::Win32::Foundation::LPARAM(lp)),
                     );
@@ -2467,4 +2486,12 @@ mod tests {
         assert!(!p.frames_on() && !p.is_visible());
         assert_zero_subscribers();
     }
+}
+
+#[test]
+#[ignore = "read-only hardware census on a Windows desktop"]
+fn native_device_census() {
+    let m = aether_audio::AudioMixer::new().snapshot();
+    let b = aether_system::brightness::list();
+    println!("Outputs {} inputs {} brightness {} monitors {}",m.outputs.len(),m.inputs.len(),b.len(),crate::appbar::enumerate_info().len());
 }

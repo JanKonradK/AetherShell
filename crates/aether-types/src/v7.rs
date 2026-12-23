@@ -69,55 +69,13 @@ impl Default for WmConfig {
     }
 }
 
-/// `[apps]`: route Windows entry points to AetherShell's own apps.
+/// `[apps]`: route Windows entry points to AetherShell. Retired keys (`files_win_e`,
+/// `files_internal`) in an existing config are ignored on load.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppsConfig {
-    /// Win+E opens Aether Files.
-    pub files_win_e: bool,
     /// Win+I opens AetherShell Settings ▸ System.
     pub settings_win_i: bool,
-    /// Hub/Dock/Lens "open folder" opens Aether Files.
-    pub files_internal: bool,
-}
-
-/// An app role subprocess of `aether-shell.exe`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AppRole {
-    Files,
-    Photos,
-    Video,
-}
-
-impl AppRole {
-    pub const ALL: [AppRole; 3] = [Self::Files, Self::Photos, Self::Video];
-
-    /// Command-line flag that starts this role.
-    pub const fn flag(self) -> &'static str {
-        match self {
-            Self::Files => "--files",
-            Self::Photos => "--photos",
-            Self::Video => "--video",
-        }
-    }
-
-    /// Window class of the single host process, or `None` when every window is its own process.
-    pub const fn host_class(self) -> Option<&'static str> {
-        match self {
-            Self::Files => Some("AetherFilesHost"),
-            Self::Photos => Some("AetherPhotosHost"),
-            Self::Video => None,
-        }
-    }
-
-    /// Job Object memory cap in MiB.
-    pub const fn mem_cap_mb(self) -> u32 {
-        match self {
-            Self::Files => 1024,
-            Self::Photos => 3072,
-            Self::Video => 2048,
-        }
-    }
 }
 
 /// Window tiling target (Win+Alt chords).
@@ -154,12 +112,6 @@ pub struct TrayLockJournal {
     pub prev_layered: bool,
 }
 
-/// Role IPC (`WM_COPYDATA` dwData = 'AER1'); payload is UTF-16, at most this many bytes.
-pub const ROLE_IPC_DWDATA: usize = 0x4145_5231;
-pub const ROLE_IPC_MAX_BYTES: u32 = 32 * 1024;
-/// `RegisterWindowMessageW` name the shell posts to role windows after a config flush.
-pub const CONFIG_CHANGED_MSG: &str = "AetherShell.ConfigChanged";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,7 +122,7 @@ mod tests {
         let wm = WmConfig::default();
         assert!(!wm.enabled && !wm.focus_border && !wm.caption_tint && !wm.dark_titlebars && !wm.tiling_chords);
         assert_eq!((wm.corners, wm.gap_dip, wm.exclude_exes.len()), (WmCorners::Default, 8, 0));
-        assert_eq!(AppsConfig::default(), AppsConfig { files_win_e: false, settings_win_i: false, files_internal: false });
+        assert_eq!(AppsConfig::default(), AppsConfig { settings_win_i: false });
         assert_eq!(
             TrayLockJournal::default(),
             TrayLockJournal { disabled: false, z_bottom: false, cloaked: false, prev_layered: false }
@@ -184,7 +136,10 @@ mod tests {
         let text = toml::to_string(&wm).unwrap();
         assert_eq!(toml::from_str::<WmConfig>(&text).unwrap(), wm);
         let apps: AppsConfig = toml::from_str("settings_win_i = true").unwrap();
-        assert!(apps.settings_win_i && !apps.files_win_e);
+        assert!(apps.settings_win_i);
+        // Retired keys from v6.0 configs still load.
+        let old: AppsConfig = toml::from_str("files_win_e = true\nfiles_internal = true").unwrap();
+        assert_eq!(old, AppsConfig::default());
         let j: TrayLockJournal = serde_json::from_str("{}").unwrap();
         assert_eq!(j, TrayLockJournal::default());
         let f = FrozenHost { name: "SearchHost.exe".into(), pid: 4, create_time: 9 };
@@ -205,14 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn app_roles_and_ipc_constants() {
-        let flags: Vec<_> = AppRole::ALL.iter().map(|r| r.flag()).collect();
-        assert_eq!(flags, ["--files", "--photos", "--video"]);
-        assert_eq!(AppRole::Video.host_class(), None);
-        assert_eq!(AppRole::Files.host_class(), Some("AetherFilesHost"));
-        assert_eq!(AppRole::Photos.mem_cap_mb(), 3072);
-        assert_eq!(&ROLE_IPC_DWDATA.to_be_bytes()[4..], b"AER1");
-        assert_eq!(ROLE_IPC_MAX_BYTES, 32768);
+    fn confirm_and_config_version_constants() {
         assert_eq!((CONFIRM_SECS, CONFIG_VERSION), (30, 7));
     }
 }

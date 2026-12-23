@@ -18,7 +18,7 @@ pub mod metrics;
 pub mod notify_state;
 pub mod policy;
 pub mod power;
-pub mod process;
+pub mod preferences;
 pub mod productivity;
 pub mod recycle;
 mod reg;
@@ -29,13 +29,13 @@ pub mod startup;
 pub mod storage;
 pub mod tray_icons;
 pub mod wallpaper;
+pub mod web_app;
 pub mod windows_ctl;
 
 pub use aether_types::SystemSnapshot;
 pub use audio::{
     cycle_keyboard_layout, cycle_keyboard_layout_for, get_audio, get_keyboard_layout, get_keyboard_layout_for,
-    list_keyboard_layouts, media_next, media_play_pause, media_prev, set_keyboard_layout, set_volume, toggle_mute,
-    KeyboardLayoutInfo,
+    list_keyboard_layouts, set_keyboard_layout, set_volume, KeyboardLayoutInfo,
 };
 pub use census::{Census, ProcLite};
 pub use folder_watch::{CaptureEvent, DropKind, EntryChange, EntryEvent, FolderWatcher, WatchEvent, WatchMode};
@@ -56,8 +56,8 @@ pub use input_spi::{
 pub use metrics::{kill_process, snapshot_processes, MetricsCollector};
 pub use productivity::{NotesStore, PomodoroTimer};
 pub use screenshots::{
-    convert_to_jpg, copy_image_to_clipboard, copy_path_to_clipboard, launch_game, load_folder_thumbs,
-    open_file, resolve_screenshots_dir, reveal_in_file_pilot, ScreenshotStore, ThumbSize,
+    convert_to_jpg, copy_image_to_clipboard, copy_path_to_clipboard, launch_game,
+    open_file, resolve_screenshots_dir, ScreenshotStore, ThumbSize,
 };
 pub use windows_ctl::{
     move_active_to_other_monitor, snap_active_center, snap_active_left, snap_active_max,

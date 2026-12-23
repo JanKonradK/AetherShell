@@ -50,6 +50,8 @@ $capsPath    = Join-Path $appKeyPath 'Capabilities'
 $regAppsPath = 'HKCU:\Software\RegisteredApplications'
 $programs    = [Environment]::GetFolderPath('Programs')
 $shortcuts   = @(
+    (Join-Path $programs 'Snow.lnk'),
+    (Join-Path $programs ('Snow {0} Restore Windows.lnk' -f [char]0x2014)),
     (Join-Path $programs 'AetherShell.lnk'),
     (Join-Path $programs ('AetherShell {0} Restore Windows.lnk' -f [char]0x2014))
 )

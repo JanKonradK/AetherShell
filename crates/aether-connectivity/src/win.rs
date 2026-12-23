@@ -9,6 +9,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiDestroyDeviceInfoList, SetupDiGetDeviceInstanceIdW, HDEVINFO, SP_DEVINFO_DATA,
+};
 use windows::Win32::Foundation::{CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
@@ -37,6 +40,52 @@ pub(crate) struct Adapter {
 pub(crate) fn from_wide(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..len])
+}
+
+/// Owned SetupAPI device information set, destroyed on drop.
+pub(crate) struct DevInfo(pub(crate) HDEVINFO);
+
+impl Drop for DevInfo {
+    fn drop(&mut self) {
+        // SAFETY: created by SetupDiGetClassDevsW and destroyed exactly once.
+        unsafe {
+            let _ = SetupDiDestroyDeviceInfoList(self.0);
+        }
+    }
+}
+
+/// Reads the PnP instance id of `data` from `set`.
+pub(crate) fn device_instance_id(set: &DevInfo, data: &SP_DEVINFO_DATA) -> Option<String> {
+    let mut buf = [0u16; 512];
+    // SAFETY: `set` and `data` are live; buffer length is passed by the slice.
+    unsafe { SetupDiGetDeviceInstanceIdW(set.0, data, Some(&mut buf), None).ok()? };
+    Some(from_wide(&buf))
+}
+
+/// Extracts the last non-zero 12-hex-digit Bluetooth MAC from a PnP instance id or WinRT device id
+/// (ignoring `{GUID}` groups and `:` separators).
+pub(crate) fn bluetooth_mac(id: &str) -> Option<String> {
+    let mut in_guid = false;
+    let mut stripped = String::with_capacity(id.len());
+    for c in id.chars() {
+        match c {
+            '{' => {
+                in_guid = true;
+                stripped.push('_');
+            }
+            '}' => {
+                in_guid = false;
+                stripped.push('_');
+            }
+            ':' if !in_guid => {}
+            _ if !in_guid => stripped.push(c.to_ascii_uppercase()),
+            _ => stripped.push('_'),
+        }
+    }
+    stripped
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .rfind(|t| t.len() == 12 && t.chars().all(|c| c.is_ascii_hexdigit()) && t.chars().any(|c| c != '0'))
+        .map(str::to_string)
 }
 
 /// # Safety

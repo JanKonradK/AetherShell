@@ -51,8 +51,6 @@ fn scan_names<'a>(names: impl IntoIterator<Item = &'a str>, game_exes: &[String]
     for name in names {
         if name.eq_ignore_ascii_case("RTSS.exe") {
             status.rtss_running = true;
-        } else if name.eq_ignore_ascii_case("obs64.exe") {
-            status.obs_running = true;
         } else if status.active_game.is_none()
             && game_exes.iter().any(|g| g.eq_ignore_ascii_case(name))
         {
@@ -281,13 +279,13 @@ mod tests {
             names.iter().enumerate().map(|(i, n)| crate::census::ProcLite { pid: i as u32 + 1, name: (*n).into(), ..Default::default() }).collect(),
         );
         let s = scan_names(census.procs().iter().map(|p| &*p.name), &exes);
-        assert!(s.rtss_running && s.obs_running);
+        assert!(s.rtss_running);
         assert_eq!(s.active_game.as_deref(), Some("GenshinImpact.exe"));
         let full = detect_game_status_with_census(&census, &exes);
         assert_eq!(full.active_game.as_deref(), Some("GenshinImpact.exe"));
 
         let none = scan_names(std::iter::empty(), &exes);
-        assert!(!none.rtss_running && !none.obs_running && none.active_game.is_none());
+        assert!(!none.rtss_running && none.active_game.is_none());
     }
 
     #[test]

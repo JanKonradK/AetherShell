@@ -1,12 +1,9 @@
 //! Pre-mutex auxiliary CLI role dispatcher for single-binary `aether-shell.exe`.
 //!
-//! Dispatches `--lens`, `--pick`, `--ocr`, `--pin-host`, `--convert`, `--thumb-worker`,
-//! `--guard`, `--restore-windows` (alias `--restore-taskbar`), `--probe-tray` and
-//! `--reset-appearance` before mutex acquisition, and validates `--preset full-shell|companion`
-//! (forwarded to a running instance with `WM_COPYDATA`, else applied after startup).
-//! App roles (`--files`, `--photos`, `--video`) go through [`try_run_app_role`] after de-elevation.
-
-use std::path::PathBuf;
+//! Dispatches `--lens`, `--pick`, `--ocr`, `--pin-host`, `--guard`, `--restore-windows` (alias
+//! `--restore-taskbar`), `--probe-tray` and `--reset-appearance` before mutex acquisition, and
+//! validates `--preset full-shell|companion` (forwarded to a running instance with `WM_COPYDATA`,
+//! else applied after startup).
 
 use aether_games as _;
 use aether_types::{Config, PresetId};
@@ -120,7 +117,7 @@ pub fn run_request(req: IpcRequest) {
         Ok(()) => {
             crate::desktop_preset::keep();
             let text = match req {
-                IpcRequest::Preset(PresetId::FullShell) => "AetherShell is your desktop",
+                IpcRequest::Preset(PresetId::FullShell) => "Snow is your desktop",
                 _ => "Windows desktop restored",
             };
             crate::app::set_bar_toast(text.into(), true);
@@ -144,30 +141,7 @@ pub fn try_run_role(args: &[String]) -> Option<i32> {
         "--guard" => Some(crate::guard_role::run_guard_role(args)),
         "--restore-windows" | "--restore-taskbar" => Some(run_restore_windows_role()),
         "--probe-tray" => Some(run_probe_tray_role()),
-        "--thumb-worker" => Some(aether_media::run_thumb_worker(args)),
-        "--convert" => Some(run_convert_role(args)),
         "--reset-appearance" => Some(run_reset_appearance_role()),
-        _ => None,
-    }
-}
-
-/// App roles (`--files`, `--photos`, `--video`), dispatched after de-elevation and before the
-/// single-instance mutex (T9): they run at medium IL for OLE drag and drop and never hold the shell
-/// mutex. Aether Video runs one process per window (no host forwarding).
-pub fn try_run_app_role(args: &[String]) -> Option<i32> {
-    match app_role_of(args)? {
-        aether_types::AppRole::Files => Some(aether_explorer::run_role(args)),
-        aether_types::AppRole::Photos => Some(aether_photos::run_role(args)),
-        aether_types::AppRole::Video => Some(aether_video::run_role(args)),
-    }
-}
-
-/// The app role `args` asks for: only as the first argument.
-fn app_role_of(args: &[String]) -> Option<aether_types::AppRole> {
-    match args.get(1).map(String::as_str)? {
-        "--files" => Some(aether_types::AppRole::Files),
-        "--photos" => Some(aether_types::AppRole::Photos),
-        "--video" => Some(aether_types::AppRole::Video),
         _ => None,
     }
 }
@@ -224,37 +198,6 @@ fn run_probe_tray_role() -> i32 {
     0
 }
 
-fn run_convert_role(args: &[String]) -> i32 {
-    attach_parent_console();
-    let Some(src) = args.get(2) else {
-        eprintln!("Usage: aether-shell --convert <src_path> <png|jpg|white_jpg|webp> [staging_dir]");
-        return 2;
-    };
-    let Some(fmt_raw) = args.get(3) else {
-        eprintln!("Usage: aether-shell --convert <src_path> <png|jpg|white_jpg|webp> [staging_dir]");
-        return 2;
-    };
-    let Some(fmt) = aether_media::ConvertFormat::parse(fmt_raw) else {
-        eprintln!("Unsupported format '{fmt_raw}' (expected png|jpg|white_jpg|webp)");
-        return 2;
-    };
-    let out_dir = args
-        .get(4)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(aether_media::default_staging_dir);
-    match aether_media::convert_image_file(std::path::Path::new(src), fmt, &out_dir) {
-        Ok(out) => {
-            println!("{}", out.display());
-            0
-        }
-        Err(e) => {
-            eprintln!("aether-shell convert error: {e}");
-            1
-        }
-    }
-}
-
 fn run_reset_appearance_role() -> i32 {
     attach_parent_console();
     let mut store = aether_config::ConfigStore::load();
@@ -291,40 +234,9 @@ mod tests {
     fn roles_validate_args_and_pass_through_normal_launch() {
         assert_eq!(try_run_role(&[s("aether-shell.exe")]), None);
         assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--unknown")]), None);
-        assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--convert")]), Some(2));
-        assert_eq!(
-            try_run_role(&[s("aether-shell.exe"), s("--convert"), s("img.png"), s("bogus")]),
-            Some(2)
-        );
         assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--guard"), s("0")]), Some(2));
         assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--preset"), s("gamer")]), Some(2));
         assert_eq!(try_run_role(&[s("aether-shell.exe"), s("--preset")]), Some(2));
-    }
-
-    #[test]
-    fn app_roles_dispatch_only_on_the_first_argument() {
-        let args = |v: &[&str]| v.iter().map(|x| s(x)).collect::<Vec<_>>();
-        use aether_types::AppRole;
-        // `--files` starts a real Aether Files host (window + message loop), so dispatch is
-        // checked through the pure mapping; `--photos` / `--video` with a bad path exit 2 before
-        // any UI.
-        assert_eq!(try_run_app_role(&args(&["exe"])), None);
-        assert_eq!(app_role_of(&args(&["exe", "--files"])), Some(AppRole::Files));
-        assert_eq!(app_role_of(&args(&["exe", "--files", "--recycle-bin"])), Some(AppRole::Files));
-        assert_eq!(try_run_app_role(&args(&["exe", "--photos", r"C:\aether-missing\a b.png"])), Some(2), "missing file");
-        assert_eq!(app_role_of(&args(&["exe", "--video", "a.mp4"])), Some(AppRole::Video));
-        assert_eq!(try_run_app_role(&args(&["exe", "--video", r"C:ether-missing b.mp4"])), Some(2), "missing file");
-        assert_eq!(try_run_app_role(&args(&["exe", "--video"])), Some(2), "missing path");
-        assert_eq!(app_role_of(&args(&["exe", "--no-deelevate", "--video"])), None);
-        assert_eq!(try_run_app_role(&args(&["exe", "--no-deelevate", "--files"])), None);
-        assert_eq!(try_run_app_role(&args(&["exe", "--lens"])), None);
-        // App roles are not auxiliary roles: the pre-mutex aux dispatcher leaves them alone.
-        assert_eq!(try_run_role(&args(&["exe", "--files"])), None);
-        assert_eq!(try_run_role(&args(&["exe", "--photos"])), None);
-        assert_eq!(try_run_role(&args(&["exe", "--video", "a.mp4"])), None);
-        for role in AppRole::ALL {
-            assert_eq!(app_role_of(&args(&["exe", role.flag()])), Some(role), "{role:?}");
-        }
     }
 
     #[test]

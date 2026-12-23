@@ -6,8 +6,10 @@
 //! (`WM_AETHER_FRAME`) only while something moves; the one-second timer only runs during a
 //! Keep/Revert countdown.
 //!
-//! It is a normal captioned window: a press on empty space starts the native move (with Snap), and
-//! the position is remembered in `state.toml` (see [`crate::window_move`]).
+//! It draws its own title bar (`settings_ui::TitleBar`) over a borderless top edge: `WM_NCCALCSIZE`
+//! drops only the caption, `WM_NCHITTEST` maps the strip and caption buttons to their native codes,
+//! so resize, Snap, maximize and the Snap layouts flyout stay native. A press on empty space also
+//! starts the native move, and the position is remembered in `state.toml` (see [`crate::window_move`]).
 
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
@@ -26,14 +28,14 @@ use aether_ui::widgets::{clamp_scroll, ListAction, ScrollArea};
 use parking_lot::Mutex;
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, ScreenToClient, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -43,12 +45,21 @@ use crate::app::track_leave;
 use crate::cmd_dirty::CmdDirty;
 use crate::settings_ui::sections::{Health, TrayHealth};
 use crate::settings_ui::{
-    self, appearance, bar_composer, quick, schema, scrolled, Act, Disclosure, Drag, Effects, Field, Fix, Frame,
-    SettingsState, TextSlot,
+    self, appearance, bar_composer, displays, quick, schema, scrolled, Act, Disclosure, Drag, Effects, Field, Fix, Frame,
+    Caption, SettingsState, TextSlot, TitleBar,
 };
 use crate::window_move::{SavedPos, WindowState};
+
+#[path = "corner_overlay.rs"]
+mod corner_overlay;
+#[path = "display_modes.rs"]
+mod display_modes;
+#[path = "power_settings.rs"]
+mod power_settings;
+#[path = "system_tools.rs"]
+mod system_tools;
 use crate::worker::{WM_APP_SETTINGS, WM_APP_SETTINGS_MENU};
-use crate::{appbar, overlay_window};
+use crate::appbar;
 
 const SIZE: (i32, i32) = (880, 640);
 const MIN_SIZE: (i32, i32) = (720, 480);
@@ -65,8 +76,15 @@ const RELOADED: usize = 1;
 const MENU_RESET: ActionId = ActionId(1);
 const MENU_COPY: ActionId = ActionId(2);
 const MENU_RESET_BAR: ActionId = ActionId(3);
+const SHORTCUT_BASE: u32 = 20;
 /// `menu_spec` of the Top bar "…" menu (not a setting row).
 const BAR_MENU: usize = usize::MAX;
+const DISPLAY_MENU: usize = usize::MAX - 1;
+const PRIMARY_BAR: ActionId = ActionId(10);
+const ALL_BARS: ActionId = ActionId(11);
+const AUTO_DOCK: ActionId = ActionId(12);
+const SHARED_CORNERS: ActionId = ActionId(13);
+const WINDOWS_DISPLAY: ActionId = ActionId(14);
 
 static SETTINGS_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Results of worker jobs, collected on [`WM_APP_SETTINGS`].
@@ -121,6 +139,12 @@ fn render_region(d: Dirty) -> Option<RectPx> {
 
 #[derive(Default)]
 struct Win {
+    modes: display_modes::Picker,
+    prefs_result: Option<std::sync::mpsc::Receiver<settings_ui::win_catalog::WinPrefs>>,
+    system_targets: Vec<String>,
+    power_plan: Option<aether_types::Guid128>,
+    power_timer: Option<(aether_types::Guid128, aether_system::power::IdleTimer)>,
+    startup_result: Option<std::sync::mpsc::Receiver<Vec<aether_system::startup::StartupEntry>>>,
     surface: Surface,
     /// Precision-touchpad deltas of the running gesture, for the fling when it goes quiet.
     fling: FlingTracker,
@@ -145,6 +169,9 @@ struct Win {
     veil: Option<Spring>,
     /// Paced frames while anything moves; `None` at rest (0 Hz).
     frames: Option<FrameToken>,
+    /// Title bar of the last frame, for non-client hit testing.
+    title: TitleBar,
+    nc_tracking: bool,
 }
 
 /// Opacity of the background veil drawn over the content while it fades in.
@@ -179,9 +206,58 @@ pub fn open() {
     }
 }
 
-/// Win+I (`ShellChord::Settings`, `apps.settings_win_i`): opens AetherShell Settings.
+/// Win+I (`ShellChord::Settings`, `apps.settings_win_i`): opens Snow Settings at System.
+/// Only handle pages that Snow can present directly. Keep explicit Windows links
+/// and advanced system pages available without changing URI registration.
+pub(crate) fn system_page(uri: &str) -> Option<&'static str> {
+    Some(match uri {
+        "ms-settings:" => "",
+        "ms-settings:network" | "ms-settings:network-status" => "network",
+        "ms-settings:mousetouchpad" | "ms-settings:devices" | "ms-settings:typing" => "devices",
+        "ms-settings:personalization" | "ms-settings:colors" | "ms-settings:personalization-background" => "personalization",
+        "ms-settings:easeofaccess-visualeffects" => "accessibility",
+        "ms-settings:display" | "ms-settings:display-advanced" => "win.display",
+        "ms-settings:sound" | "ms-settings:sound-devices" => "win.sound",
+        "ms-settings:network-wifi" => "win.network",
+        "ms-settings:bluetooth" => "win.bluetooth",
+        "ms-settings:powersleep" => "win.power",
+        "ms-settings:about" => "win.about",
+        "ms-settings:storagesense" => "win.storage",
+        "ms-settings:focus" => "win.focus",
+        "ms-settings:startupapps" => "win.startup",
+        _ => return None,
+    })
+}
+
+pub(crate) fn open_page(uri: &str) -> bool {
+    let Some(id) = system_page(uri) else { return false };
+    if !id.is_empty() && !id.starts_with("win.") { return open_windows_setting(id); }
+    if matches!(id, "win.sound" | "win.network" | "win.bluetooth") {
+        press(id);
+    } else {
+        open_system();
+        if !id.is_empty() && is_open() { press(id); }
+    }
+    true
+}
+
 pub fn open_system() {
-    open_section("quick");
+    open_section("system");
+}
+
+/// Opens System ▸ Windows settings at the category of a `win_catalog::ITEMS` id (e.g.
+/// `devices.mouse_speed`) or a `win_catalog::CATEGORIES` id (e.g. `devices`). `false` when unknown.
+pub fn open_windows_setting(id: &str) -> bool {
+    use settings_ui::win_catalog::{category_index, index_of, navigate, ITEMS};
+    let Some(c) = category_index(id).or_else(|| index_of(id).and_then(|i| category_index(ITEMS[i].category))) else {
+        return false;
+    };
+    open_system();
+    with_win(|w| navigate(&mut w.st, Some(c)));
+    if is_open() {
+        app::invalidate(hwnd());
+    }
+    true
 }
 
 /// Typed Settings sections for v5.1 entry points (Full Shell health row, Win+X menu, bar menus).
@@ -223,6 +299,7 @@ pub fn open_section(section: impl AsRef<str>) {
     win.st.go(index);
     // Opening is not a section switch: the veil fades the whole window in instead.
     win.st.motion.fade = Default::default();
+    if app::tokens().winter_scene && app::animations() { win.st.motion.snow = 1.; }
     win.st.focus = Some(Field::Search);
     if app::animations() {
         let mut veil = preset::WINDOW.spring(0.0);
@@ -246,13 +323,40 @@ pub fn open_section(section: impl AsRef<str>) {
         }
         Err(e) => {
             release();
-            app::notify("AetherShell", &format!("Could not open Settings: {e}"));
+            app::notify("Snow", &format!("Could not open Settings: {e}"));
         }
+    }
+}
+
+pub fn displays_changed() {
+    if is_open() {
+        let screens = appbar::enumerate_info();
+        corner_overlay::displays_changed(&screens);
+        with_win(|w| {
+            if w.st.screens != screens {
+                w.st.screens = screens;
+                if displays::active(&w.st) {
+                    // A queued release must not edit a new display at the old index.
+                    w.pressed = None;
+                    w.st.popup = None;
+                    w.st.kbd_focus = None;
+                    w.st.motion.display = Default::default();
+                    w.st.motion.toggles.clear();
+                }
+            }
+        });
+        app::invalidate(hwnd());
     }
 }
 
 pub fn is_open() -> bool {
     SETTINGS_HWND.load(Ordering::Acquire) != 0
+}
+
+/// The full-monitor hot corner editor is open: the hot corner runtime should stay quiet so
+/// pointing at a corner edits it instead of running it. Readable from any thread.
+pub fn editing_corners() -> bool {
+    corner_overlay::editing()
 }
 
 /// Shows configuration that was changed elsewhere.
@@ -262,6 +366,7 @@ pub fn refresh_config() {
     }
     let modules = app::config().bar_layout.modules.len();
     with_win(|w| w.st.module = w.st.module.filter(|i| *i < modules));
+    corner_overlay::refresh();
     load_toml();
     sync_caption(hwnd());
     app::invalidate(hwnd());
@@ -273,7 +378,7 @@ pub fn hwnd() -> HWND {
 
 // ---- Window --------------------------------------------------------------------------------
 
-const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 & !WS_MAXIMIZEBOX.0);
+const STYLE: WINDOW_STYLE = WS_OVERLAPPEDWINDOW;
 
 fn create() -> windows::core::Result<HWND> {
     // SAFETY: class data outlives the call (static strings); the class is registered once.
@@ -294,7 +399,7 @@ fn create() -> windows::core::Result<HWND> {
         let h = CreateWindowExW(
             WS_EX_APPWINDOW,
             w!("AetherShellSettings"),
-            w!("AetherShell Settings"),
+            w!("Snow Settings"),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -326,65 +431,23 @@ fn create() -> windows::core::Result<HWND> {
 fn window_icon() -> Option<HICON> {
     static ICON: OnceLock<Option<isize>> = OnceLock::new();
     let handle = ICON.get_or_init(|| {
-        let (xor, and) = (icon_pixels(), [0u8; ICON_PX * ICON_PX / 8]);
-        let n = ICON_PX as i32;
-        // SAFETY: buffers match `n` x `n` at 32 bpp / 1 bpp.
-        unsafe { CreateIcon(None, n, n, 1, 32, and.as_ptr(), xor.as_ptr()) }.ok().map(|i| i.0 as isize)
+        let (xor, and) = (crate::tray::icon_pixels(), [0u8; 32 * 32 / 8]);
+        // SAFETY: buffers match 32x32 at 32 bpp / 1 bpp.
+        unsafe { CreateIcon(None, 32, 32, 1, 32, and.as_ptr(), xor.as_ptr()) }.ok().map(|i| i.0 as isize)
     });
     handle.map(|h| HICON(h as *mut _))
 }
 
-const ICON_PX: usize = 32;
-
-/// Rounded-square frame with a chevron and crossbar, straight-alpha BGRA.
-fn icon_pixels() -> Vec<u8> {
-    let segment = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
-        let (v, w) = ((b.0 - a.0, b.1 - a.1), (p.0 - a.0, p.1 - a.1));
-        let t = ((w.0 * v.0 + w.1 * v.1) / (v.0 * v.0 + v.1 * v.1)).clamp(0.0, 1.0);
-        (w.0 - t * v.0).hypot(w.1 - t * v.1)
-    };
-    let mut px = Vec::with_capacity(ICON_PX * ICON_PX * 4);
-    for i in 0..ICON_PX * ICON_PX {
-        let p = ((i % ICON_PX) as f32, (i / ICON_PX) as f32);
-        // 26 px frame with a 5 px radius.
-        let q = ((p.0 - 15.5).abs() - 8.0, (p.1 - 15.5).abs() - 8.0);
-        let edge = q.0.max(0.0).hypot(q.1.max(0.0)) + q.0.max(q.1).min(0.0) - 5.0;
-        let frame = (1.6 - edge.abs()).clamp(0.0, 1.0);
-        let glyph = [((15.5, 7.5), (9.5, 22.5)), ((15.5, 7.5), (21.5, 22.5)), ((11.8, 17.5), (19.2, 17.5))]
-            .into_iter()
-            .map(|(a, b)| segment(p, a, b))
-            .fold(f32::INFINITY, f32::min);
-        let glyph = (1.9 - glyph).clamp(0.0, 1.0);
-        let alpha = frame.max(glyph).max((0.5 - edge).clamp(0.0, 1.0) * 0.18);
-        let bgr = if glyph > frame * 0.8 { [0xF8, 0xBD, 0x38] } else { [0x75, 0xC2, 0xE2] };
-        px.extend_from_slice(&bgr);
-        px.push((alpha * 255.0).round() as u8);
-    }
-    px
-}
-
-/// Opaque `COLORREF` of `rgba` over `under`.
-fn colorref(rgba: u32, under: u32) -> COLORREF {
-    let (r, g, b, a) = ThemePalette::to_rgba_f32(rgba);
-    let (ur, ug, ub, _) = ThemePalette::to_rgba_f32(under);
-    let ch = |c: f32, u: f32| ((c * a + u * (1.0 - a)) * 255.0).round().clamp(0.0, 255.0) as u32;
-    COLORREF(ch(r, ur) | ch(g, ug) << 8 | ch(b, ub) << 16)
-}
-
-/// Makes the title bar continue the rail.
+/// Makes the title bar continue the rail; caption buttons follow a light or dark theme.
 fn sync_caption(h: HWND) {
     if h.is_invalid() {
         return;
     }
-    let pal = app::config().theme.palette();
-    let set = |attr: DWMWINDOWATTRIBUTE, color: COLORREF| {
-        // SAFETY: own window and a local of the documented size; unsupported before Windows 11.
-        unsafe {
-            let _ = DwmSetWindowAttribute(h, attr, (&raw const color).cast(), std::mem::size_of::<COLORREF>() as u32);
-        }
-    };
-    set(DWMWA_CAPTION_COLOR, colorref(pal.bar_bg, pal.panel_bg));
-    set(DWMWA_TEXT_COLOR, colorref(pal.text, pal.panel_bg));
+    let cfg = app::config();
+    let pal = cfg.theme_palette();
+    aether_ui::dwm::set_dark(h, !cfg.theme.is_light());
+    aether_ui::dwm::set_caption(h, aether_ui::dwm::colorref_over(pal.bar_bg, pal.panel_bg).0);
+    aether_ui::dwm::set_text(h, aether_ui::dwm::colorref_over(pal.text, pal.panel_bg).0);
 }
 
 /// Restores the remembered position (when its monitor is still there), else centers the window
@@ -399,6 +462,8 @@ fn place(h: HWND) {
     // SAFETY: own window and a local rect.
     unsafe {
         let _ = AdjustWindowRectExForDpi(&mut r, STYLE, false, WS_EX_APPWINDOW, mon.dpi);
+        // No caption or top frame: the client area starts at the window's top edge.
+        r.top = 0;
         let work = mon.work;
         let (ww, wh) = ((r.right - r.left).min(work.right - work.left), (r.bottom - r.top).min(work.bottom - work.top));
         let (x, y) = match saved.and_then(|p| p.restore((ww, wh), &monitors)) {
@@ -563,18 +628,22 @@ fn paint(h: HWND) {
             // Content shrank (or the window grew) under the scroll offset: lay out once more.
             let scroll = clamp_scroll(w.st.scroll, frame.area.content_h, frame.area.viewport.h);
             if scroll != w.st.scroll {
-                w.st.scroll = scroll;
+                w.st.set_scroll(scroll);
                 frame = draw(w);
             }
             if let Some(slot) = frame.texts.iter().find(|t| w.st.focus == Some(t.field)) {
                 w.st.edit_scroll = slot.scroll;
             }
             w.st.motion.scroll.set_max(frame.area.max_scroll());
+            if let Some(display) = frame.display_pill {
+                w.st.motion.display = display;
+            }
             if let Some(target) = frame.rail_target {
                 w.st.motion.rail.to(target);
-                glide = w.st.motion.is_moving();
             }
-            let Frame { canvas, sliders, texts, area, popup, .. } = frame;
+            glide = w.st.motion.is_moving();
+            let Frame { canvas, sliders, texts, area, popup, title, .. } = frame;
+            w.title = title;
             let Canvas { mut cmds, hits, pal, .. } = canvas;
             if let Some(spring) = &w.veil {
                 let veil = veil_alpha(spring.value());
@@ -664,15 +733,10 @@ fn apply(e: Effects) {
     if e.win_key {
         app::sync_win_key();
     }
-    if e.overlay {
-        overlay_window::sync();
-    }
     if e.clock {
         app::arm_clock();
     }
-    if e.dock {
-        app::sync_dock();
-    }
+    // repaint_all below also reconciles Dock hosts and reservations.
     if needs_hot_corner_sync(&e) {
         app::sync_hot_corners();
     }
@@ -831,7 +895,35 @@ fn reimport_legacy() {
     });
 }
 
+fn open_startup() {
+    go(schema::section_index("system").unwrap_or(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    with_win(|w| {
+        w.st.startup = Some(Vec::new());
+        w.st.startup_loading = true;
+        w.startup_result = Some(rx);
+    });
+    let target = SETTINGS_HWND.load(Ordering::Acquire);
+    app::shared().run_shell(move || {
+        let mut rows = aether_system::startup::list();
+        rows.sort_by_cached_key(|e| e.name.to_lowercase());
+        if tx.send(rows).is_ok() { post(target, 0); }
+        Ok(String::new())
+    });
+}
+
 fn job_done(wp: WPARAM) {
+    with_win(|w| {
+        if let Some(prefs) = w.prefs_result.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            w.prefs_result = None;
+            w.st.win_prefs = prefs;
+        }
+        if let Some(rows) = w.startup_result.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            w.startup_result = None;
+            w.st.startup_loading = false;
+            if w.st.startup.is_some() { w.st.startup = Some(rows); }
+        }
+    });
     let (toml, legacy, notice) = (TOML.lock().take(), LEGACY.lock().take(), NOTICE.lock().take());
     let (tray, bar_notice) = (TRAY.lock().take(), BAR_NOTICE.lock().take());
     with_win(|w| {
@@ -861,6 +953,9 @@ fn job_done(wp: WPARAM) {
 // ---- Actions -------------------------------------------------------------------------------
 
 fn section_shown(h: HWND) {
+    if with_win(|w| displays::active(&w.st)) == Some(true) {
+        displays_changed();
+    }
     load_toml();
     refresh_section_data();
     app::invalidate(h);
@@ -876,6 +971,15 @@ fn refresh_section_data() {
     let Some((section, searching)) = with_win(|w| (w.st.section, w.st.searching())) else { return };
     let id = schema::SECTIONS.get(section).map_or("", |s| s.id);
     let cfg = app::config();
+    if with_win(|w| w.prefs_result.is_none() && (w.st.win_prefs.0.is_empty() || id == "gaming" || searching)) == Some(true) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_win(|w| w.prefs_result = Some(rx));
+        let target = SETTINGS_HWND.load(Ordering::Acquire);
+        app::shared().run_shell(move || {
+            if tx.send(settings_ui::win_catalog::read_all()).is_ok() { post(target, 0); }
+            Ok(String::new())
+        });
+    }
     if id == "desktop" || id == "quick" || searching {
         let tray = with_win(|w| w.st.health.as_ref().map(|h| h.tray)).flatten().unwrap_or_default();
         let health = Health { tray, ..probe_health(&cfg) };
@@ -1004,6 +1108,19 @@ fn dismiss_bar_notice() {
     }
 }
 
+/// "Reset appearance": defaults for theme, accent, sizes and surfaces under the 15 s Keep/Revert
+/// guard (Revert or a crash restores the previous look as one).
+fn reset_appearance() -> bool {
+    let before = app::config();
+    commit(|c| {
+        if !appearance::reset_look(c) {
+            return false;
+        }
+        with_win(|w| w.st.guard.arm_look(&before, Instant::now()));
+        true
+    })
+}
+
 /// Changes `bar_layout` under the Keep/Revert guard (layout presets, the notice's actions).
 fn change_layout(f: impl FnOnce(&mut Config) -> bool) -> bool {
     let before = app::config();
@@ -1056,12 +1173,51 @@ fn go(section: usize) {
     section_shown(hwnd());
 }
 
+fn edit_control(a: Act) {
+    commit(|cfg| with_win(|w| displays::edit(&w.st, cfg, a)).unwrap_or(false));
+}
+
+fn close_popup(st: &mut SettingsState) {
+    if let Some((i, _)) = st.popup.take() {
+        st.motion.menu = None;
+        if matches!(st.kbd_focus, Some(Act::Pick(..))) {
+            st.kbd_focus = Some(Act::Open(i));
+        }
+    }
+}
+
 fn act(a: Act) {
     if a != button("advanced.reimport") {
         with_win(|w| w.st.confirm_reimport = false);
     }
     match a {
         Act::Section(i) => go(i),
+        Act::StartupToggle(i) => {
+            with_win(|w| {
+                let Some(entry) = w.st.startup.as_mut().and_then(|rows| rows.get_mut(i)) else { return };
+                if !entry.source.user_writable() { return; }
+                match aether_system::startup::set_enabled(entry, !entry.enabled) {
+                    Ok(()) => entry.enabled = !entry.enabled,
+                    Err(e) => w.st.status = Some((e, false)),
+                }
+            });
+        }
+        Act::Display(i) => {
+            with_win(|w| {
+                if let Some(m) = w.st.screens.get(i) {
+                    w.st.selected_display = Some(m.id().into());
+                }
+            });
+        }
+        Act::UseShared | Act::CornersOff | Act::ForgetCorners | Act::RestoreCorners => edit_control(a),
+        Act::EditCorners => {
+            let target = with_win(|w| displays::selected_monitor(&w.st).map(|m| (m.clone(), w.st.screens.iter().position(|x| x == m))))
+                .flatten();
+            if let Some((m, Some(i))) = target {
+                corner_overlay::open(&m, i);
+            }
+            return;
+        }
         Act::ClearSearch => {
             with_win(|w| {
                 w.st.search.set("");
@@ -1069,18 +1225,33 @@ fn act(a: Act) {
             });
         }
         Act::Open(i) => {
-            with_win(|w| w.st.popup = Some((i, 0.0)));
+            let cfg = app::config();
+            let animate = app::animations();
+            with_win(|w| {
+                if animate {
+                    let mut menu = aether_ui::motion::SurfaceReveal::default();
+                    menu.set_animate(true);
+                    menu.show();
+                    w.st.motion.menu = Some(menu);
+                }
+                w.st.popup = Some((i, 0.0));
+                if w.st.kbd_focus.is_some() {
+                    let k = choice_index(&w.st, &cfg, i);
+                    w.st.kbd_focus = Some(Act::Pick(i, k));
+                }
+            });
+            if animate { start_frames(hwnd()); }
         }
         Act::Dismiss => {
-            with_win(|w| w.st.popup = None);
+            with_win(|w| close_popup(&mut w.st));
         }
         Act::Pick(i, _) if Some(i) == schema::index_of("bar.layout_preset") => {
-            with_win(|w| w.st.popup = None);
+            with_win(|w| close_popup(&mut w.st));
             change_layout(|c| settings_ui::edit(a, c));
         }
         Act::Pick(..) => {
-            with_win(|w| w.st.popup = None);
-            commit(|c| settings_ui::edit(a, c));
+            with_win(|w| close_popup(&mut w.st));
+            edit_control(a);
         }
         Act::Button(i) => press(schema::SPECS[i].id),
         Act::Zone(z) => {
@@ -1122,6 +1293,7 @@ fn act(a: Act) {
         Act::Fix(f) => fix(f),
         Act::CopyPolicyPath => copy_policy_path(),
         Act::GameDirs(ListAction::Add) => add_game_dir(),
+        Act::GameTasks(ListAction::Remove(i)) => remove_game_task(i),
         // Clicking a folder loads it into the field to copy or adapt it.
         Act::GameDirs(ListAction::Select(i)) => {
             let cfg = app::config();
@@ -1143,9 +1315,9 @@ fn act(a: Act) {
             crate::confirm::revert();
             preset_settled();
         }
-        Act::Toggle(_) | Act::Visible(_) | Act::WidgetToggle(_) => {
+        Act::Toggle(_) | Act::Visible(_) | Act::WidgetToggle(_) | Act::BarOn(_) | Act::DockOn(_) => {
             let before = toggle_on(a);
-            commit(|c| settings_ui::edit(a, c));
+            edit_control(a);
             let after = toggle_on(a);
             if let (Some(b), Some(n)) = (before, after) {
                 if b != n {
@@ -1158,12 +1330,55 @@ fn act(a: Act) {
             with_win(|w| w.st.disclose(d));
             load_toml();
         }
+        Act::WinCategory(c) => {
+            blur();
+            with_win(|w| settings_ui::win_catalog::navigate(&mut w.st, Some(c)));
+        }
+        Act::WinBack => {
+            with_win(|w| settings_ui::win_catalog::navigate(&mut w.st, None));
+        }
+        Act::WinToggle(_) | Act::WinStep(..) | Act::WinPick(..) => win_pref(a),
+        Act::WinOpen(i) => win_open(i),
         Act::Focus(_) | Act::Slider(_) | Act::Thumb | Act::Row(_) => {}
         _ => {
             commit(|c| settings_ui::edit(a, c));
         }
     }
     app::invalidate(hwnd());
+}
+
+/// Native Windows preference row (System ▸ Windows settings): writes through
+/// `aether_system::preferences`; a refusal leaves the row unchanged and says so.
+fn win_pref(a: Act) {
+    use settings_ui::win_catalog;
+    let before = with_win(|w| win_catalog::toggle_on(&w.st.win_prefs, a)).flatten();
+    match with_win(|w| {
+        // A pending read begun before this user edit must not overwrite it.
+        w.prefs_result = None;
+        win_catalog::apply(&mut w.st, a, win_catalog::write)
+    }).flatten() {
+        Some(Ok(())) => {
+            if let Some(b) = before {
+                with_win(|w| w.st.motion.flip(a, !b));
+                start_frames(hwnd());
+            }
+        }
+        Some(Err(e)) => {
+            with_win(|w| w.st.status = Some((e, false)));
+        }
+        None => {}
+    }
+}
+
+/// Snow surface, Snow section or Windows Settings page of a Windows settings row.
+fn win_open(i: usize) {
+    use settings_ui::win_catalog::{route, Route};
+    match route(i) {
+        Some(Route::Snow(id)) => press(id),
+        Some(Route::Section(id)) => go(schema::section_index(id).unwrap_or(0)),
+        Some(Route::Windows(uri)) => app::open_target(uri.into()),
+        None => {}
+    }
 }
 
 /// Current value of a toggle action.
@@ -1174,6 +1389,7 @@ fn toggle_on(a: Act) -> Option<bool> {
             Some(SettingValue::Bool(b)) => Some(b),
             _ => None,
         },
+        Act::BarOn(_) | Act::DockOn(_) => with_win(|w| displays::checked(&w.st, &cfg, a)).flatten(),
         Act::Visible(i) => cfg.bar_layout.modules.get(i).map(|m| m.visible),
         Act::WidgetToggle(id) => {
             Some(crate::launcher_widgets::visible_items(&cfg.launcher_widgets).iter().any(|(w, _)| *w == id))
@@ -1232,6 +1448,13 @@ fn button(id: &str) -> Act {
 
 fn press(id: &str) {
     match id {
+        "display.layout" => {
+            if with_win(|w| displays::active(&w.st)) == Some(true) {
+                open_display_menu(hwnd());
+            } else {
+                go(schema::section_index("displays").unwrap_or(0));
+            }
+        }
         "bar.layout" => go(schema::section_index("bar").unwrap_or(0)),
         // Search results reach the reset too, but only through the same confirmation.
         "bar.reset" => {
@@ -1252,16 +1475,22 @@ fn press(id: &str) {
             app::shared().refresh_ai();
             with_win(|w| w.st.status = Some(("Refreshing AI usage\u{2026}".into(), true)));
         }
-        "win.display" => app::open_target("ms-settings:display".into()),
-        "win.sound" => app::open_target("ms-settings:sound".into()),
-        "win.network" => app::open_target("ms-settings:network".into()),
-        "win.bluetooth" => app::open_target("ms-settings:bluetooth".into()),
-        "win.startup" => app::open_target("ms-settings:startupapps".into()),
+        "win.picture" | "win.storage" | "win.about" => system_tools::open(hwnd(),id),
+        "win.focus" => crate::today::toggle(),
+        "win.display" => display_modes::open(hwnd()),
+        // Snow's native views; Control Center links on to Windows for the rest.
+        "win.sound" => crate::control_center::toggle_at(&app::cursor_anchor(), aether_types::CcPage::Sound),
+        "win.network" => crate::control_center::toggle_at(&app::cursor_anchor(), aether_types::CcPage::WiFi),
+        "win.bluetooth" => crate::control_center::toggle_at(&app::cursor_anchor(), aether_types::CcPage::Bluetooth),
+        "win.startup" => open_startup(),
         "win.defaults" => app::open_target("ms-settings:defaultapps".into()),
-        "win.power" => app::open_target("ms-settings:powersleep".into()),
+        "win.power" => power_settings::open(hwnd()),
         "gaming.extra_game_dirs" => go(schema::section_index("gaming").unwrap_or(0)),
         "launcher.quicklinks" | "launcher.snippets" | "advanced.open_config" => app::open_config(),
         "advanced.reimport" => reimport_legacy(),
+        "appearance.reset" => {
+            reset_appearance();
+        }
         id => {
             if let Some(p) = quick::of_spec(id) {
                 go(schema::section_index("quick").unwrap_or(0));
@@ -1283,6 +1512,32 @@ fn clear_usage() {
 }
 
 /// Adds the typed folder, or focuses the field when there is nothing to add.
+/// Removes prompt-free game launch `i`: deletes its `\AetherShell\Games` task (one UAC prompt,
+/// off the UI thread), then drops it from the config. A task that no longer exists is dropped too.
+fn remove_game_task(i: usize) {
+    let Some(task) = app::config().gaming.elevated_game_tasks.get(i).cloned() else { return };
+    app::shared().run_shell(move || {
+        let result = aether_games::unregister_prompt_free(&task);
+        if result.is_ok() || !task_exists(&task) {
+            app::edit_config(|c| c.gaming.elevated_game_tasks.retain(|t| t.game_id != task.game_id));
+        }
+        result.map(|()| format!("{} will ask for admin rights again", task.name))
+    });
+}
+
+/// `true` unless the task is known to be gone (its name only; no prompt needed to check).
+fn task_exists(task: &aether_types::ElevatedGameTask) -> bool {
+    use std::os::windows::process::CommandExt;
+    let tn = format!(r"{}\{}", aether_games::launch::TASK_FOLDER, aether_games::launch::task_name(&task.task));
+    std::process::Command::new("schtasks")
+        .args(["/query", "/tn", &tn])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .status()
+        .map_or(true, |s| s.success())
+}
+
 fn add_game_dir() {
     if with_win(|w| w.st.focus == Some(Field::GameDir)) == Some(true)
         && commit(|c| with_win(|w| w.st.commit_field(c)) == Some(Ok(true)))
@@ -1483,7 +1738,16 @@ fn scroll(delta: f32, raw_wheel: Option<i32>) {
             return false;
         }
         if let (Some((i, s)), Some((view, content))) = (w.st.popup, w.popup) {
-            w.st.popup = Some((i, scrolled(s, delta, content, view)));
+            let mut offset = s;
+            if let Some(Act::Pick(j, k)) = w.st.kbd_focus {
+                if let aether_types::SettingKind::Dropdown { choices } = schema::SPECS[j].kind {
+                    let row = content / choices.len() as f32;
+                    let top = k as f32 * row;
+                    offset = offset.min(top).max(top + row - view);
+                }
+                w.st.kbd_focus = None;
+            }
+            w.st.popup = Some((i, scrolled(offset, delta, content, view)));
             return false;
         }
         let Some(a) = w.area else { return false };
@@ -1580,26 +1844,58 @@ fn open_menu(h: HWND, spec: usize, p: (f32, f32)) {
     if with_win(|w| w.st.focus.is_some_and(|f| f != Field::Search)) == Some(true) {
         blur();
     }
+    if with_win(|w| displays::corner(&w.st, spec).is_some()) == Some(true) {
+        return open_display_menu(h);
+    }
     let entries = menu_entries(&app::config(), spec);
     show_menu(h, entries, spec, p);
 }
 
 /// The Top bar "…" menu: the bar reset lives here, behind an inline confirmation.
-fn bar_menu_entries() -> Vec<MenuEntry> {
-    vec![MenuEntry::Action {
+fn bar_menu_entries(layout: &BarLayoutConfig) -> Vec<MenuEntry> {
+    let mut entries = vec![MenuEntry::info("Bar shortcuts")];
+    for (n, id) in BarLayoutConfig::SHORTCUTS.iter().enumerate() {
+        let visible = layout.modules.iter().any(|m| m.id == *id && m.visible);
+        let (label, glyph) = settings_ui::bar_composer::module_info(id);
+        entries.push(MenuEntry::Action {
+            id: ActionId(SHORTCUT_BASE + n as u32),
+            label: label.into(),
+            shortcut: Some(if visible { "Hide" } else { "Show" }.into()),
+            icon: glyph.chars().next(),
+            danger: false,
+            disabled: false,
+        });
+    }
+    entries.push(MenuEntry::Separator);
+    entries.push(MenuEntry::Action {
         id: MENU_RESET_BAR,
-        label: "Reset bar layout\u{2026}".into(),
+        label: "Reset bar layout…".into(),
         shortcut: None,
         icon: None,
         danger: true,
         disabled: false,
-    }]
+    });
+    entries
+}
+
+fn open_display_menu(h: HWND) {
+    let r = with_win(|w| w.hits.iter().find(|x| x.1 == button("display.layout")).map(|x| x.0))
+        .flatten().unwrap_or(Rect::new(220.0, 8.0, 0.0, 0.0));
+    let entries = vec![
+        MenuEntry::action(PRIMARY_BAR, "Top bar on primary display"),
+        MenuEntry::action(ALL_BARS, "Top bar on all displays"),
+        MenuEntry::action(AUTO_DOCK, "Automatic dock placement"),
+        MenuEntry::Separator,
+        MenuEntry::action(SHARED_CORNERS, "Edit shared corner actions"),
+        MenuEntry::action(WINDOWS_DISPLAY, "Windows display settings"),
+    ];
+    show_menu(h, entries, DISPLAY_MENU, (r.x, r.bottom()));
 }
 
 fn open_bar_menu(h: HWND) {
     let anchor = with_win(|w| w.hits.iter().find(|x| x.1 == Act::BarMore).map(|x| x.0)).flatten();
     let Some(r) = anchor else { return };
-    show_menu(h, bar_menu_entries(), BAR_MENU, (r.x, r.bottom()));
+    show_menu(h, bar_menu_entries(&app::config().bar_layout), BAR_MENU, (r.x, r.bottom()));
 }
 
 fn show_menu(h: HWND, entries: Vec<MenuEntry>, spec: usize, p: (f32, f32)) {
@@ -1627,8 +1923,15 @@ fn show_menu(h: HWND, entries: Vec<MenuEntry>, spec: usize, p: (f32, f32)) {
 
 /// The keyboard's way to a row menu: the focused field's row, or the one under the pointer.
 fn open_menu_from_keyboard(h: HWND) {
+    let focused = with_win(|w| w.st.kbd_focus).flatten();
+    if matches!(focused, Some(Act::Display(_) | Act::BarOn(_) | Act::DockOn(_))) || focused == Some(button("display.layout")) {
+        return open_display_menu(h);
+    }
     let row = with_win(|w| {
         let rect = |i| w.hits.iter().find(|x| x.1 == Act::Row(i)).map(|x| (i, x.0));
+        if let Some(Act::Toggle(i) | Act::Slider(i) | Act::Open(i) | Act::Pick(i, _)) = focused {
+            return rect(i);
+        }
         match (w.st.focus, w.mouse) {
             (Some(Field::Spec(i)), _) => rect(i),
             (_, Some(p)) => row_at(&w.hits, p).and_then(rect),
@@ -1652,10 +1955,55 @@ fn pump_menu(h: HWND) {
         }
         return;
     };
+    if system_tools::handle(spec, outcome.as_ref()) || power_settings::handle(h, spec, outcome.as_ref()) { return; }
+    if spec == display_modes::MENU {
+        if let Some(result) = outcome { display_modes::handle(h, result); }
+        return;
+    }
     match (outcome, schema::SPECS.get(spec).map(|s| s.id)) {
+        (Some(MenuOutcome::Activated(id)), _) if spec == DISPLAY_MENU => {
+            use aether_types::MonitorTarget;
+            match id {
+                PRIMARY_BAR | ALL_BARS => {
+                    let target = if id == ALL_BARS { MonitorTarget::All } else { MonitorTarget::Primary };
+                    commit(|c| {
+                        if c.monitor == target { return false; }
+                        c.desktop.restore_monitor = (target == MonitorTarget::All).then(|| c.monitor.clone());
+                        c.monitor = target;
+                        true
+                    });
+                }
+                AUTO_DOCK => {
+                    commit(|c| {
+                        let locked = c.dock.lock_position;
+                        c.dock.set_locked(false);
+                        !std::mem::take(&mut c.dock.displays).is_empty() || locked
+                    });
+                }
+                SHARED_CORNERS => {
+                    go(schema::section_index("desktop").unwrap_or(0));
+                    with_win(|w| {
+                        if !w.st.is_open(Disclosure::SharedCorners) {
+                            w.st.disclose(Disclosure::SharedCorners);
+                        }
+                        w.st.set_scroll(100_000.0);
+                    });
+                }
+                WINDOWS_DISPLAY => app::open_target("ms-settings:display".into()),
+                _ => {}
+            }
+        }
         (Some(MenuOutcome::Activated(MENU_RESET_BAR)), _) if spec == BAR_MENU => {
             with_win(|w| w.st.confirm_reset_bar = true);
             app::invalidate(h);
+        }
+        (Some(MenuOutcome::Activated(ActionId(id))), _) if spec == BAR_MENU && id >= SHORTCUT_BASE => {
+            if let Some(shortcut) = BarLayoutConfig::SHORTCUTS.get((id - SHORTCUT_BASE) as usize) {
+                change_layout(|c| {
+                    let shown = c.bar_layout.modules.iter().any(|m| m.id == *shortcut && m.visible);
+                    c.bar_layout.set_shortcut(shortcut.clone(), !shown)
+                });
+            }
         }
         (Some(MenuOutcome::Activated(MENU_RESET)), Some(id)) => {
             commit(|c| schema::reset(c, id));
@@ -1696,12 +2044,15 @@ fn text_changed() {
 fn escape(h: HWND) {
     let close = with_win(|w| {
         let st = &mut w.st;
-        if st.popup.take().is_some() {
+        if st.popup.is_some() {
+            close_popup(st);
         } else if st.focus.is_some_and(|f| f != Field::Search) {
             st.focus = None;
         } else if st.searching() {
             st.search.set("");
             st.set_scroll(0.0);
+        } else if st.startup.take().is_some() {
+            st.go(st.section);
         } else if st.confirm_reset_bar {
             st.confirm_reset_bar = false;
         } else if st.kbd_focus.take().is_some() {
@@ -1719,11 +2070,27 @@ fn escape(h: HWND) {
     app::invalidate(h);
 }
 
-/// Steps keyboard focus across all interactive controls on the current frame (`Tab` / `Shift+Tab`).
+/// Build an unclipped tab order on demand. Pointer hits stay clipped to the
+/// viewport, while Tab can reach the last control even on a short display.
 fn step_kbd_focus(h: HWND, back: bool) {
+    let size = client_dip(h);
     let next = with_win(|w| {
-        let mut order: Vec<Act> = Vec::new();
-        for (_, a) in &w.hits {
+        let full = w.area.filter(|area| area.max_scroll() > 0.0).and_then(|area| {
+            let tokens = app::tokens();
+            let cfg = app::config();
+            let offset = std::mem::take(&mut w.st.scroll);
+            let result = with_app(|a| {
+                let gfx = a.gfx.ui();
+                let measure = |t: &str, role| gfx.measure(&tokens, t, role);
+                let tall = (size.0, size.1 + area.max_scroll() + 1.0);
+                settings_ui::build(&w.st, &cfg, (*tokens).clone(), tall, None, &measure, Instant::now()).canvas.hits
+            });
+            w.st.scroll = offset;
+            result
+        });
+        let hits = full.as_ref().unwrap_or(&w.hits);
+        let mut order = Vec::new();
+        for (_, a) in hits {
             if settings_ui::is_focusable(*a) && !order.contains(a) {
                 order.push(*a);
             }
@@ -1739,6 +2106,14 @@ fn step_kbd_focus(h: HWND, back: bool) {
             None => 0,
         };
         let picked = order[idx];
+        if let (Some(area), Some((r, _))) = (w.area, hits.iter().find(|h| h.1 == picked)) {
+            if full.is_some() && r.x >= area.viewport.x && !matches!(picked, Act::Keep | Act::Revert | Act::PresetKeep | Act::PresetRevert) {
+                let offset = w.st.scroll.min(r.y - 8.0).max(r.bottom() + 8.0 - area.viewport.h);
+                if (offset - w.st.scroll).abs() > 0.1 {
+                    w.st.set_scroll(offset.min(area.max_scroll()));
+                }
+            }
+        }
         w.st.kbd_focus = Some(picked);
         Some(picked)
     })
@@ -1762,6 +2137,33 @@ fn step_focused_slider(spec: usize, dir: f32) -> bool {
     })
 }
 
+fn choice_index(st: &SettingsState, cfg: &Config, i: usize) -> usize {
+    let aether_types::SettingKind::Dropdown { choices } = schema::SPECS[i].kind else { return 0 };
+    let Some(SettingValue::Choice(key)) = displays::value(st, cfg, i) else { return 0 };
+    choices.iter().position(|c| c.0 == key).unwrap_or(0)
+}
+
+fn popup_key(st: &mut SettingsState, cfg: &Config, key: VIRTUAL_KEY) -> Option<Act> {
+    let (i, _) = st.popup?;
+    let aether_types::SettingKind::Dropdown { choices } = schema::SPECS[i].kind else { return None };
+    let k = match st.kbd_focus {
+        Some(Act::Pick(j, k)) if i == j => k,
+        _ => choice_index(st, cfg, i),
+    };
+    let n = choices.len();
+    let next = match key {
+        VK_UP => (k + n - 1) % n,
+        VK_DOWN => (k + 1) % n,
+        VK_HOME => 0,
+        VK_END => n - 1,
+        VK_RETURN | VK_SPACE => return Some(Act::Pick(i, k)),
+        VK_ESCAPE => return Some(Act::Dismiss),
+        _ => return None,
+    };
+    st.kbd_focus = Some(Act::Pick(i, next));
+    None
+}
+
 fn key_down(h: HWND, vk: u16) {
     // SAFETY: key state query.
     let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
@@ -1769,6 +2171,17 @@ fn key_down(h: HWND, vk: u16) {
     // AltGr arrives as Ctrl+Alt and must keep typing characters.
     let ctrl = ctrl && !down(VK_MENU);
     let key = VIRTUAL_KEY(vk);
+    if with_win(|w| w.st.popup.is_some()) == Some(true) {
+        if key == VK_TAB {
+            with_win(|w| close_popup(&mut w.st));
+        } else if matches!(key, VK_UP | VK_DOWN | VK_HOME | VK_END | VK_RETURN | VK_SPACE | VK_ESCAPE) {
+            let cfg = app::config();
+            if let Some(a) = with_win(|w| popup_key(&mut w.st, &cfg, key)).flatten() {
+                act(a);
+            }
+            return app::invalidate(h);
+        }
+    }
     let text_focused = with_win(|w| w.st.focus.is_some()).unwrap_or(false);
     match key {
         VK_ESCAPE => return escape(h),
@@ -1885,15 +2298,152 @@ fn copy(text: Option<String>) {
     }
 }
 
+/// Resize border thickness in pixels (frame plus padded border) at the window's DPI.
+fn frame_px(h: HWND) -> i32 {
+    // SAFETY: plain metric queries.
+    unsafe {
+        let dpi = GetDpiForWindow(h).max(96);
+        GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
+fn maximized(h: HWND) -> bool {
+    // SAFETY: own window.
+    unsafe { IsZoomed(h).as_bool() }
+}
+
+/// Client point of a screen-coordinate `lParam`.
+fn screen_to_client(h: HWND, lp: LPARAM) -> POINT {
+    let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+    // SAFETY: own window and a local point.
+    unsafe {
+        let _ = ScreenToClient(h, &mut p);
+    }
+    p
+}
+
+/// Non-client hit code of a client pixel: top resize edge, caption buttons, then the drag strip.
+fn nc_hit(title: &TitleBar, p: (f32, f32), py: i32, edge: Option<i32>) -> Option<u32> {
+    if let Some(cap) = title.button_at(p) {
+        return Some(match cap {
+            Caption::Minimize => HTMINBUTTON,
+            Caption::Maximize => HTMAXBUTTON,
+            Caption::Close => HTCLOSE,
+        });
+    }
+    if edge.is_some_and(|e| py < e) {
+        return Some(HTTOP);
+    }
+    title.bar.contains(p).then_some(HTCAPTION)
+}
+
+fn caption_of(code: usize) -> Option<Caption> {
+    match code as u32 {
+        HTMINBUTTON => Some(Caption::Minimize),
+        HTMAXBUTTON => Some(Caption::Maximize),
+        HTCLOSE => Some(Caption::Close),
+        _ => None,
+    }
+}
+
+/// Hover or press change on a caption button; repaints only on change.
+fn set_chrome(h: HWND, f: impl FnOnce(&mut settings_ui::Chrome)) {
+    let changed = with_win(|w| {
+        let before = w.st.chrome;
+        f(&mut w.st.chrome);
+        w.st.chrome != before
+    });
+    if changed == Some(true) {
+        app::invalidate(h);
+    }
+}
+
+fn track_nc_leave(h: HWND) {
+    if with_win(|w| std::mem::replace(&mut w.nc_tracking, true)) == Some(false) {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE | TME_NONCLIENT,
+            hwndTrack: h,
+            dwHoverTime: 0,
+        };
+        // SAFETY: valid struct pointing at our own window.
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // SAFETY: standard window procedure; all handles are our own.
     unsafe {
         match msg {
             WM_PAINT => paint(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
+            WM_NCCALCSIZE if wp.0 != 0 => {
+                // Keep the side and bottom resize frame; drop the caption and the top frame. A
+                // maximized window overhangs the monitor by its frame, so inset it instead.
+                let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                let top = params.rgrc[0].top;
+                let r = DefWindowProcW(hwnd, msg, wp, lp);
+                params.rgrc[0].top = if maximized(hwnd) { top + frame_px(hwnd) } else { top };
+                return r;
+            }
+            WM_NCHITTEST => {
+                let hit = DefWindowProcW(hwnd, msg, wp, lp);
+                if hit.0 as u32 != HTCLIENT {
+                    return hit;
+                }
+                let p = screen_to_client(hwnd, lp);
+                let s = scale(hwnd);
+                let edge = (!maximized(hwnd)).then(|| frame_px(hwnd));
+                let title = with_win(|w| w.title).unwrap_or_default();
+                let code = nc_hit(&title, (p.x as f32 / s, p.y as f32 / s), p.y, edge);
+                return LRESULT(code.unwrap_or(HTCLIENT) as isize);
+            }
+            WM_NCMOUSEMOVE => {
+                let cap = caption_of(wp.0);
+                set_chrome(hwnd, |c| {
+                    c.hover = cap;
+                    if c.pressed.is_some() && c.pressed != cap {
+                        c.pressed = None;
+                    }
+                });
+                track_nc_leave(hwnd);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            WM_NCMOUSELEAVE => {
+                with_win(|w| w.nc_tracking = false);
+                set_chrome(hwnd, |c| {
+                    c.hover = None;
+                    c.pressed = None;
+                });
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if caption_of(wp.0).is_some() => {
+                // Caption buttons are ours: no classic button tracking from DefWindowProc.
+                let cap = caption_of(wp.0);
+                set_chrome(hwnd, |c| c.pressed = cap);
+            }
+            WM_NCLBUTTONUP if caption_of(wp.0).is_some() => {
+                let cap = caption_of(wp.0);
+                let pressed = with_win(|w| std::mem::take(&mut w.st.chrome.pressed)).flatten();
+                app::invalidate(hwnd);
+                if pressed == cap {
+                    let cmd = match cap {
+                        Some(Caption::Minimize) => SC_MINIMIZE,
+                        Some(Caption::Maximize) if maximized(hwnd) => SC_RESTORE,
+                        Some(Caption::Maximize) => SC_MAXIMIZE,
+                        _ => SC_CLOSE,
+                    };
+                    PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0)).ok();
+                }
+            }
             WM_SIZE => {
+                let zoomed = wp.0 == SIZE_MAXIMIZED as usize;
                 with_win(|w| {
                     w.st.popup = None;
+                    w.st.chrome.maximized = zoomed;
+                    w.st.chrome.hover = None;
+                    w.st.chrome.pressed = None;
                     w.surface.reset();
                 });
                 app::invalidate(hwnd);
@@ -1925,7 +2475,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if editing == Some(true) {
                         blur();
                     }
-                    with_win(|w| w.st.popup = None);
+                    with_win(|w| close_popup(&mut w.st));
                 } else {
                     refresh_config();
                 }
@@ -1939,6 +2489,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let p = app::mouse_dip(lp, scale(hwnd));
                 if let Some(i) = row_under(p) {
                     open_menu(hwnd, i, p);
+                } else if matches!(with_win(|w| hit_test(&w.hits, p)).flatten(), Some(Act::Display(_) | Act::BarOn(_) | Act::DockOn(_))) {
+                    open_display_menu(hwnd);
                 }
             }
             WM_MOUSEMOVE => mouse_move(hwnd, app::mouse_dip(lp, scale(hwnd))),
@@ -1958,6 +2510,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_KEYDOWN => key_down(hwnd, wp.0 as u16),
             WM_CHAR => type_char(wp.0 as u16),
+            WM_TIMER if wp.0 == display_modes::TIMER => {
+                with_win(|w| { if w.menu_spec == display_modes::MENU { w.menu.dismiss(); } });
+                display_modes::finish(hwnd, false);
+            }
             WM_TIMER if wp.0 == TIMER_GUARD => {
                 revert_changes(true);
                 // The preset countdown (reverted by the confirm session itself) also ticks here.
@@ -1976,6 +2532,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_SETTINGS => job_done(wp),
             WM_APP_SETTINGS_MENU => pump_menu(hwnd),
             WM_DESTROY => {
+                display_modes::finish(hwnd, false);
+                corner_overlay::close(false);
                 blur();
                 // Closing without confirming is not consent (appearance guard). A pending
                 // desktop preset is not reverted here: its own Keep/Revert window keeps running (T10).
@@ -2011,6 +2569,36 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_corner_picker_wraps_commits_and_returns_focus() {
+        let mut st = SettingsState::default();
+        st.go(schema::section_index("displays").unwrap());
+        st.screens.push(appbar::MonitorInfo {
+            monitor: appbar::Monitor {
+                name: "test".into(), rect: RECT { right: 1920, bottom: 1080, ..Default::default() }, ..Default::default()
+            }, ..Default::default()
+        });
+        let mut cfg = Config::default();
+        cfg.hot_corners.enabled = true;
+        let spec = schema::index_of("hot_corners.top_left").unwrap();
+        st.kbd_focus = Some(Act::Open(spec));
+        st.popup = Some((spec, 0.0));
+        assert_eq!(popup_key(&mut st, &cfg, VK_UP), None);
+        let picked = popup_key(&mut st, &cfg, VK_RETURN).unwrap();
+        close_popup(&mut st);
+        assert_eq!(st.kbd_focus, Some(Act::Open(spec)));
+        assert!(displays::edit(&st, &mut cfg, picked));
+        assert_eq!(cfg.hot_corners.overrides[0].actions[0], *schema::corner_choices().0.last().unwrap());
+        assert_eq!(cfg.hot_corners.top_left, aether_types::CornerAction::None);
+        st.popup = Some((spec, 0.0));
+        assert_eq!(popup_key(&mut st, &cfg, VK_DOWN), None);
+        assert_eq!(st.kbd_focus, Some(Act::Pick(spec, 0)));
+        assert_eq!(popup_key(&mut st, &cfg, VK_ESCAPE), Some(Act::Dismiss));
+        close_popup(&mut st);
+        assert_eq!(st.kbd_focus, Some(Act::Open(spec)));
+        assert_eq!(cfg.hot_corners.overrides[0].actions[0], *schema::corner_choices().0.last().unwrap());
+    }
+
+    #[test]
     fn row_menu_offers_reset_only_for_changed_values_and_nothing_for_actions() {
         let mut cfg = Config::default();
         let i = schema::index_of("opacity").unwrap();
@@ -2042,11 +2630,12 @@ mod tests {
 
     #[test]
     fn caption_color_is_the_opaque_rail_color() {
-        assert_eq!(colorref(0x1122_33FF, 0), COLORREF(0x33_2211));
-        assert_eq!(colorref(0xFFFF_FF00, 0x1122_33FF), COLORREF(0x33_2211));
+        use aether_ui::dwm::colorref_over;
+        assert_eq!(colorref_over(0x1122_33FF, 0).0, 0x33_2211);
+        assert_eq!(colorref_over(0xFFFF_FF00, 0x1122_33FF).0, 0x33_2211);
         for t in ThemeName::all() {
             let p = t.palette();
-            assert_ne!(colorref(p.bar_bg, p.panel_bg), colorref(p.text, p.panel_bg), "{t:?}");
+            assert_ne!(colorref_over(p.bar_bg, p.panel_bg), colorref_over(p.text, p.panel_bg), "{t:?}");
         }
     }
 
@@ -2113,6 +2702,49 @@ mod tests {
     }
 
     #[test]
+    fn caption_hover_dirties_only_its_button_at_200_percent() {
+        let cfg = Config::default();
+        let tokens = DesignTokens::from_config(&cfg);
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let measure = |text: &str, role| gfx.measure(&tokens, text, role);
+        let mut st = SettingsState::default();
+        st.motion.set_animate(false);
+        let mut diff = CmdDirty::default();
+        let size = (880., 640.);
+        let mut surface = RetainedSurface::default();
+        let mut samples = Vec::new();
+        for i in 0..200 {
+            st.chrome.hover = [None, Some(Caption::Minimize), Some(Caption::Maximize), Some(Caption::Close)].get(i % 4).copied().flatten();
+            let start = Instant::now();
+            let frame = settings_ui::build(&st, &cfg, tokens.clone(), size, None, &measure, start);
+            let dirty = diff.diff(&frame.canvas.cmds, size, 2.);
+            if i > 0 {
+                let Dirty::Rect(bounds) = dirty else { panic!("caption frame {i}: {dirty:?}") };
+                assert!(bounds.area() < 1760 * 1280 / 16, "{bounds:?}");
+            }
+            surface.render(&gfx, (1760, 1280), 192, &tokens, tokens.palette.panel_bg, &frame.canvas.cmds, render_region(dirty)).unwrap();
+            if i >= 10 { samples.push(start.elapsed()); }
+        }
+        samples.sort_unstable();
+        let p99 = samples[samples.len() * 99 / 100];
+        eprintln!("Settings 1760x1280 @200% caption hover p99 {p99:?}");
+    }
+
+    #[test]
+    fn title_strip_maps_to_native_hit_codes() {
+        let title = TitleBar::new(880.0, 1.0);
+        let close = title.buttons[2].1;
+        assert_eq!(nc_hit(&title, (close.x + 2.0, 10.0), 10, Some(8)), Some(HTCLOSE));
+        assert_eq!(nc_hit(&title, (title.buttons[1].1.x + 2.0, 20.0), 20, Some(8)), Some(HTMAXBUTTON));
+        assert_eq!(nc_hit(&title, (300.0, 3.0), 3, Some(8)), Some(HTTOP));
+        assert_eq!(nc_hit(&title, (300.0, 3.0), 3, None), Some(HTCAPTION), "maximized: no top resize edge");
+        assert_eq!(nc_hit(&title, (300.0, 20.0), 20, Some(8)), Some(HTCAPTION));
+        assert_eq!(nc_hit(&title, (300.0, 60.0), 60, Some(8)), None);
+        assert_eq!(caption_of(HTMAXBUTTON as usize), Some(Caption::Maximize));
+        assert_eq!(caption_of(HTCAPTION as usize), None);
+    }
+
+    #[test]
     fn bar_notice_only_for_a_moved_default_center_and_reset_is_behind_a_menu() {
         let now = BarLayoutConfig::v51_default();
         assert!(notice_applies(&BarLayoutConfig::v5_0_default(), &now));
@@ -2121,7 +2753,9 @@ mod tests {
         let mut custom = now.clone();
         custom.modules[0].visible = !custom.modules[0].visible;
         assert!(!notice_applies(&BarLayoutConfig::v5_0_default(), &custom), "user edited the bar since");
-        assert!(matches!(&bar_menu_entries()[..], [MenuEntry::Action { danger: true, id: MENU_RESET_BAR, .. }]));
+        let menu = bar_menu_entries(&now);
+        assert!(matches!(menu.last(), Some(MenuEntry::Action { danger: true, id: MENU_RESET_BAR, .. })));
+        assert_eq!(menu.iter().filter(|e| matches!(e, MenuEntry::Action { danger: false, disabled: false, .. })).count(), 4);
     }
 
     #[test]
@@ -2152,8 +2786,8 @@ mod tests {
 
     #[test]
     fn window_icon_is_a_full_bgra_buffer() {
-        let px = icon_pixels();
-        assert_eq!(px.len(), ICON_PX * ICON_PX * 4);
+        let px = crate::tray::icon_pixels();
+        assert_eq!(px.len(), 32 * 32 * 4);
         assert!(px.chunks(4).any(|p| p[3] == 255) && px[3] == 0, "visible, with clear corners");
     }
 }

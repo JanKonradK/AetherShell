@@ -28,8 +28,8 @@ pub fn title(id: PresetId) -> &'static str {
 
 pub fn description(id: PresetId) -> &'static str {
     match id {
-        PresetId::Companion => "AetherShell next to Windows. Every Windows replacement stays off.",
-        PresetId::CleanDesktop => "AetherShell replaces the taskbar, Start and Search, with the App Dock.",
+        PresetId::Companion => "Snow next to Windows. Every Windows replacement stays off.",
+        PresetId::CleanDesktop => "Snow replaces the taskbar, Start and Search, with the App Dock.",
         PresetId::Gamer => "Gaming and OBS on the bar. Nothing in Windows changes.",
         PresetId::FullShell => {
             "Hides the taskbar and desktop icons, and pauses Windows Start, Search and Widgets. Undo anytime."
@@ -58,9 +58,9 @@ pub fn os_changes(id: PresetId, cfg: &Config) -> Vec<OsChange> {
 }
 
 /// Bar modules Gamer makes visible.
-pub const GAMER_PILLS: [BarModuleId; 2] = [BarModuleId::Gaming, BarModuleId::Obs];
+pub const GAMER_PILLS: [BarModuleId; 1] = [BarModuleId::Gaming];
 
-/// The config part of Gamer: the Gaming and OBS pills are listed and visible (added to the right
+/// The config part of Gamer: the Gaming pill is listed and visible (added to the right
 /// zone when missing). Touches no OS replacement. Returns whether `cfg` changed.
 pub fn apply_gamer(cfg: &mut Config) -> bool {
     let mut changed = false;
@@ -94,7 +94,8 @@ pub fn apply_gamer(cfg: &mut Config) -> bool {
 pub fn is_current(id: PresetId, cfg: &Config) -> bool {
     let os = os_changes(id, cfg).is_empty();
     match id {
-        PresetId::Gamer => os && !apply_gamer(&mut cfg.clone()),
+        // Gamer = Companion + a visible Gaming pill: when both hold, only Companion is "In use".
+        PresetId::Gamer => os && !apply_gamer(&mut cfg.clone()) && !is_current(PresetId::Companion, cfg),
         _ => os,
     }
 }
@@ -117,14 +118,28 @@ pub fn button_label(id: PresetId) -> (&'static str, ButtonStyle) {
 fn card(ui: &mut Ui<'_>, id: PresetId) {
     let s = ui.s();
     let hero = id == PresetId::FullShell;
-    let head = if hero { ui.row_h(true) + 24.0 * s } else { ui.row_h(true) };
+    let winter = ui.cfg.theme == aether_types::ThemeName::Hearth;
+    let compact = ui.w < 400. * s;
+    let (body, small) = (ui.c.tokens.body_size, ui.c.tokens.small_size);
+    let lines = if hero { 3. } else { 2. };
+    let details_h = small * 1.5 * lines;
+    let head = if winter && compact {
+        ui.control_h() + details_h + 24. * s
+    } else if winter {
+        body * 1.5 + details_h + 32. * s
+    } else if hero { ui.row_h(true) + 24.0 * s } else { ui.row_h(true) };
     ui.y += 12.0 * s;
     let r = ui.take(head, 0.0);
     let (pal, radius) = (ui.c.pal, ui.c.tokens.corner_radius);
     // A pressed card sinks a little: its fill only, never the text (`PressFeedback`).
     let press = ui.st.motion.press.scale(Act::QuickPreset(id));
     let fill = if press < 1.0 { scaled(r, press) } else { r };
-    ui.c.fill(fill, radius.min(0.4 * fill.w.min(fill.h)), pal.pill_bg);
+    if winter {
+        let lit = if hero { ui.c.tokens.selected_bg } else { ui.c.tokens.surface_hi };
+        ui.c.grad(fill, radius, lit, pal.pill_bg, false);
+    } else {
+        ui.c.fill(fill, radius.min(0.4 * fill.w.min(fill.h)), pal.pill_bg);
+    }
     let i = super::schema::index_of(spec_id(id));
     if let Some(i) = i {
         ui.c.hit(r, Act::Row(i));
@@ -133,12 +148,13 @@ fn card(ui: &mut Ui<'_>, id: PresetId) {
     let pad = ROW_PAD * s;
     let inner = r.inset(pad, 0.0);
     let btn_h = ui.control_h().min(head - 4.0);
-    let y = r.y + (head - btn_h) * 0.5;
+    let cy = if winter && compact { r.y + 8. * s + btn_h * 0.5 } else { r.y + head * 0.5 };
+    let y = cy - btn_h * 0.5;
     let current = is_current(id, ui.cfg);
     let right = if current {
         let text = "In use";
         let (bw, bh) = Badge::size(&ui.c.tokens, (ui.measure)(text, Badge::ROLE));
-        let b = Rect::new(inner.right() - bw, r.y + (head - bh) * 0.5, bw, bh);
+        let b = Rect::new(inner.right() - bw, cy - bh * 0.5, bw, bh);
         Badge::new(text, Tone::Neutral).draw(&mut ui.c, b);
         b.x
     } else {
@@ -148,7 +164,36 @@ fn card(ui: &mut Ui<'_>, id: PresetId) {
         Button::new(label, style).draw(&mut ui.c, b, Some(Act::QuickPreset(id)));
         b.x
     };
-    let (body, small) = (ui.c.tokens.body_size, ui.c.tokens.small_size);
+    if winter {
+        let mut x = inner.x;
+        if !compact {
+            let size = 38. * s;
+            let tile = Rect::new(x, r.y + (head - size) * 0.5, size, size);
+            let glyph = match id {
+                PresetId::FullShell => "\u{E8A7}",
+                PresetId::Companion => "\u{E737}",
+                PresetId::Gamer => "\u{E7FC}",
+                PresetId::CleanDesktop => "\u{E7F4}",
+            };
+            ui.c.fill(tile, 10. * s, pal.panel_bg);
+            ui.c.text(tile, glyph, FontRole::Icon, if hero { pal.accent } else { pal.text }, Align::Center);
+            x += size + 12. * s;
+        }
+        let w = (right - x - 12. * s).max(0.);
+        let desc = description(id);
+        let desc_w = if compact { inner.w } else { w };
+        // Leave headroom for the last word to move onto the next line.
+        let n = ((ui.measure)(desc, FontRole::Small) / (desc_w - 32. * s).max(1.)).ceil().clamp(1., lines);
+        let top = if compact { cy - body * 0.75 } else {
+            r.y + (head - body * 1.5 - small * 1.5 * n - 4. * s) * 0.5
+        };
+        let label = Rect::new(x, top, w, body * 1.5);
+        ui.c.text(label, title(id), FontRole::BodyBold, pal.text, Align::Left);
+        let detail_y = if compact { y + btn_h + 4. * s } else { label.bottom() + 4. * s };
+        let detail = Rect::new(x, detail_y, desc_w, (r.bottom() - detail_y - 6. * s).min(details_h));
+        ui.c.text_wrap(detail, desc, FontRole::Small, pal.muted, Align::Left);
+        return;
+    }
     let text_w = (right - inner.x - 12.0 * s).max(0.0);
     let title_role = if hero { FontRole::BodyBold } else { FontRole::Body };
     let top = r.y + (head - body * 1.5 - small * 1.5) * 0.5;
@@ -199,7 +244,7 @@ mod tests {
         match change {
             OsChange::ReplaceWinKey(true) => "Win opens the App Menu instead of Start",
             OsChange::ReplaceWinKey(false) => "Win opens Start again",
-            OsChange::ReplaceWinS(true) => "Win+S opens AetherShell search instead of Windows Search",
+            OsChange::ReplaceWinS(true) => "Win+S opens Snow search instead of Windows Search",
             OsChange::ReplaceWinS(false) => "Win+S opens Windows Search again",
             OsChange::TaskbarMode(TaskbarMode::Replace) => "The Windows taskbar is hidden; the top bar replaces it",
             OsChange::TaskbarMode(TaskbarMode::AutoHide) => "The Windows taskbar hides until you point at it",
@@ -212,9 +257,9 @@ mod tests {
             OsChange::WinNButton(false) => "The notification button leaves the bar",
             OsChange::ClipboardDiskCache(true) => "Clipboard history is kept on disk",
             OsChange::ClipboardDiskCache(false) => "Clipboard history stays in memory",
-            OsChange::ShellChords(true) => "Win+A, Win+N, Win+V and similar shortcuts open AetherShell",
+            OsChange::ShellChords(true) => "Win+A, Win+N, Win+V and similar shortcuts open Snow",
             OsChange::ShellChords(false) => "Windows shortcuts open Windows again",
-            OsChange::ReplaceOsd(true) => "Volume and media keys show the AetherShell indicator",
+            OsChange::ReplaceOsd(true) => "Volume and media keys show the Snow indicator",
             OsChange::ReplaceOsd(false) => "Volume and media keys show the Windows indicator again",
             OsChange::HideDesktopIcons(true) => "Desktop icons are hidden",
             OsChange::HideDesktopIcons(false) => "Desktop icons come back",
@@ -228,12 +273,8 @@ mod tests {
             OsChange::FreezeSearch(false) => "Windows Search runs again",
             OsChange::FreezeWidgets(true) => "Windows Widgets are paused",
             OsChange::FreezeWidgets(false) => "Windows Widgets run again",
-            OsChange::SettingsWinI(true) => "Win+I opens AetherShell Settings",
+            OsChange::SettingsWinI(true) => "Win+I opens Snow Settings",
             OsChange::SettingsWinI(false) => "Win+I opens Windows Settings again",
-            OsChange::FilesWinE(true) => "Win+E opens Aether Files",
-            OsChange::FilesWinE(false) => "Win+E opens File Explorer again",
-            OsChange::FilesInternal(true) => "AetherShell opens folders in Aether Files",
-            OsChange::FilesInternal(false) => "AetherShell opens folders in File Explorer",
             OsChange::WmEnabled(true) => "Window styling turns on",
             OsChange::WmEnabled(false) => "Window styling turns off",
             OsChange::WmTilingChords(true) => "Win+Alt and the arrow keys tile windows",
@@ -263,7 +304,7 @@ mod tests {
             labels,
             [
                 "Win opens the App Menu instead of Start",
-                "Win+S opens AetherShell search instead of Windows Search",
+                "Win+S opens Snow search instead of Windows Search",
                 "The App Dock turns on",
                 "The Windows taskbar is hidden; the top bar replaces it",
             ]
@@ -276,13 +317,13 @@ mod tests {
     }
 
     #[test]
-    fn gamer_shows_gaming_and_obs_and_never_touches_windows() {
+    fn gamer_shows_gaming_and_never_touches_windows() {
         let mut cfg = Config::default();
         assert!(os_changes(PresetId::Gamer, &cfg).is_empty());
         for m in cfg.bar_layout.modules.iter_mut().filter(|m| GAMER_PILLS.contains(&m.id)) {
             m.visible = false;
         }
-        cfg.bar_layout.modules.retain(|m| m.id != BarModuleId::Obs);
+        cfg.bar_layout.modules.retain(|m| m.id != BarModuleId::Gaming);
         let before = OsSurfaceState::from_config(&cfg);
         assert!(!is_current(PresetId::Gamer, &cfg));
         assert!(apply_gamer(&mut cfg));
@@ -293,7 +334,7 @@ mod tests {
         assert_eq!(OsSurfaceState::from_config(&cfg), before, "zero OS replacements");
         assert!(OsSurfaceState::from_config(&cfg).all_off());
         assert!(!apply_gamer(&mut cfg), "idempotent");
-        assert!(is_current(PresetId::Gamer, &cfg));
+        assert!(is_current(PresetId::Companion, &cfg) && !is_current(PresetId::Gamer, &cfg), "one In use badge");
     }
 
     #[test]

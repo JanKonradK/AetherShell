@@ -4,7 +4,6 @@
 //! The shared target refuses our own drag-outs (`aether_oleio::drag::drag_out_active`), accepts
 //! `CF_HDROP` only, and reports `DROPEFFECT_NONE` outside every published zone.
 
-use std::cell::Cell;
 
 use aether_oleio::drop as od;
 use windows::Win32::Foundation::{HWND, LPARAM};
@@ -13,14 +12,7 @@ pub use od::{DropPayload, DropZone};
 
 use crate::msg::WM_APP_DOCK_DROP;
 
-thread_local! {
-    /// The Dock window registered by [`register`] (raw `HWND`, `0` = none).
-    static DOCK: Cell<isize> = const { Cell::new(0) };
-}
-
-fn dock() -> HWND {
-    HWND(DOCK.with(Cell::get) as *mut _)
-}
+use crate::dock::dock_hwnd as dock;
 
 /// Dock-facing drag state: `slot` / `effect` only while the drag is over the Dock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,7 +33,7 @@ pub fn set_zones(zones: &[DropZone]) {
 /// The drag over the Dock right now (default when it is over another target or none).
 pub fn session() -> DropSession {
     let s = od::session();
-    if s.hwnd == 0 || s.hwnd != DOCK.with(Cell::get) {
+    if s.hwnd == 0 || s.hwnd != dock().0 as isize {
         return DropSession::default();
     }
     DropSession { accept: s.accept, slot: s.slot, effect: s.effect }
@@ -52,21 +44,12 @@ pub fn register(hwnd: HWND) -> bool {
     if hwnd.is_invalid() {
         return false;
     }
-    let ok = od::DropTarget::new(crate::app::windows().bar, WM_APP_DOCK_DROP).register(hwnd);
-    if ok {
-        DOCK.with(|d| d.set(hwnd.0 as isize));
-    }
-    ok
+    od::DropTarget::new(crate::app::windows().bar, WM_APP_DOCK_DROP).register(hwnd)
 }
 
-/// Undoes [`register`] (and forgets the zones); call before the window is destroyed.
+/// Undoes registration for this window only.
 pub fn revoke(hwnd: HWND) {
     od::revoke(hwnd);
-    DOCK.with(|d| {
-        if d.get() == hwnd.0 as isize {
-            d.set(0);
-        }
-    });
 }
 
 /// Takes ownership of a `WM_APP_DOCK_DROP` payload so it is freed exactly once.

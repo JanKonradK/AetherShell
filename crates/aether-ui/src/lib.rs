@@ -1,7 +1,7 @@
 //! Shared Direct2D / DirectWrite / ULW UI core, widgets, shadows, icons, motion & layout solver.
 
 pub mod bar_layout;
-pub mod chrome;
+pub mod com;
 pub mod diag;
 pub mod dirty;
 pub mod dwm;
@@ -11,7 +11,6 @@ pub mod motion;
 pub mod overlay;
 pub mod pacer;
 pub mod present;
-pub mod role_host;
 pub mod scene;
 pub mod shadow;
 pub mod text_input;

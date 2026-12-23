@@ -28,6 +28,17 @@ pub use watch::{VolumeWatcher, AETHER_AUDIO_CONTEXT};
 
 const NO_DEVICE: &str = "No audio device";
 
+/// One app's sound session, as far as a taskbar cares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppSound {
+    pub id: String,
+    pub pid: u32,
+    /// Program file name, e.g. `player.exe`.
+    pub exe: String,
+    pub muted: bool,
+    pub volume_pct: u8,
+}
+
 /// Stateless Core Audio mixer; every call opens fresh COM interfaces, so it can
 /// be used from any thread (STA or MTA).
 #[derive(Debug, Clone, Copy, Default)]
@@ -136,6 +147,11 @@ impl AudioMixer {
             }
             policy::set_default_roles(device_id, &policy::ROLES)
         })
+    }
+
+    /// Apps with an open sound stream on the default playback device, plus muted ones.
+    pub fn playing(&self) -> Result<Vec<AppSound>, String> {
+        win::with_enumerator(|en| sessions::playing(&default_device(en, AudioFlow::Render)?))
     }
 
     /// Sets a session's volume, matched by exact id, else by `pid` / `pid:idx`.

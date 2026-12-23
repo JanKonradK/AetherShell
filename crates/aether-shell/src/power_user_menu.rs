@@ -135,9 +135,9 @@ pub fn run(cmd: Cmd) {
         Cmd::Terminal => crate::app::open_terminal(false),
         Cmd::TaskManager => open_target("taskmgr.exe".into()),
         Cmd::DeviceManager => open_target("devmgmt.msc".into()),
-        Cmd::Network => open_target("ms-settings:network".into()),
+        Cmd::Network => crate::control_center::toggle_at(&crate::app::cursor_anchor(), aether_types::CcPage::Main),
         Cmd::DiskManagement => open_target("diskmgmt.msc".into()),
-        Cmd::Settings => open_target("ms-settings:".into()),
+        Cmd::Settings => crate::settings_window::open_system(),
         Cmd::Power(a) if a.needs_confirm() => show(confirm_entries(a), &crate::app::cursor_anchor()),
         Cmd::Power(a) | Cmd::Confirm(a) => crate::power_ui::run(a),
         Cmd::Cancel => {}

@@ -1,9 +1,9 @@
-//! Appearance section: first-run banner, live mini top bar, theme swatches and the Keep/Revert
-//! guard.
+//! Appearance section: first-run banner, live mini top bar, theme swatches, accent chips and the
+//! Keep/Revert guard.
 
 use std::time::{Duration, Instant};
 
-use aether_types::{BarDisplayMode, BarZone, Config, DesignTokens, TaskbarMode, ThemeName, ThemePalette};
+use aether_types::{AccentChoice, BarDisplayMode, BarZone, Config, TaskbarMode, ThemeName, ThemePalette};
 use aether_ui::scene::{Align, FontRole, Rect};
 use aether_ui::widgets::{Button, ButtonStyle, GLYPH_REMOVE};
 
@@ -36,13 +36,45 @@ struct Armed {
     /// A layout switch (Layout control, migration notice) is pending too: revert restores the
     /// whole `bar_layout`.
     layout: bool,
+    /// "Reset appearance" is pending: revert restores the whole look (theme, accent, surfaces).
+    look: bool,
 }
 
-/// `restore_guarded`, plus the bar layout when a layout switch is pending.
+/// What "Reset appearance" returns to defaults (the bar layout belongs to the Top bar section).
+fn look(cfg: &Config) -> (ThemeName, f32, i32, &aether_types::TypographyConfig, &aether_types::AppearanceConfig) {
+    (cfg.theme, cfg.opacity, cfg.bar_height, &cfg.typography, &cfg.appearance)
+}
+
+fn restore_look(from: &Config, to: &mut Config) {
+    to.theme = from.theme;
+    to.opacity = from.opacity;
+    to.bar_height = from.bar_height;
+    to.typography = from.typography.clone();
+    to.appearance = from.appearance.clone();
+}
+
+/// Whether the look already matches the defaults (then "Reset appearance" has no effect).
+pub fn look_is_default(cfg: &Config) -> bool {
+    look(cfg) == look(&Config::default())
+}
+
+/// Returns theme, accent, sizes and surfaces to their defaults; whether anything changed.
+pub fn reset_look(cfg: &mut Config) -> bool {
+    if look_is_default(cfg) {
+        return false;
+    }
+    restore_look(&Config::default(), cfg);
+    true
+}
+
+/// `restore_guarded`, plus the bar layout / whole look when such a switch is pending.
 fn restore_armed(a: &Armed, to: &mut Config) {
     restore_guarded(&a.snapshot, to);
     if a.layout {
         to.bar_layout = a.snapshot.bar_layout.clone();
+    }
+    if a.look {
+        restore_look(&a.snapshot, to);
     }
 }
 
@@ -63,7 +95,7 @@ impl RevertGuard {
         let deadline = now + REVERT_AFTER;
         match &mut self.armed {
             Some(a) => a.deadline = deadline,
-            None => self.armed = Some(Armed { snapshot: Box::new(before.clone()), deadline, layout: false }),
+            None => self.armed = Some(Armed { snapshot: Box::new(before.clone()), deadline, layout: false, look: false }),
         }
     }
 
@@ -74,6 +106,17 @@ impl RevertGuard {
             if !a.layout {
                 a.layout = true;
                 a.snapshot.bar_layout = before.bar_layout.clone();
+            }
+        }
+    }
+
+    /// Like [`Self::arm_or_refresh`] for "Reset appearance": Revert restores the whole look.
+    pub fn arm_look(&mut self, before: &Config, now: Instant) {
+        self.arm_or_refresh(before, now);
+        if let Some(a) = &mut self.armed {
+            if !a.look {
+                a.look = true;
+                restore_look(before, &mut a.snapshot);
             }
         }
     }
@@ -116,7 +159,11 @@ impl RevertGuard {
 
     /// Ends the countdown when the user returned to the original values by hand.
     pub fn settle(&mut self, live: &Config) {
-        let same = |a: &Armed| !guarded_differs(&a.snapshot, live) && (!a.layout || a.snapshot.bar_layout == live.bar_layout);
+        let same = |a: &Armed| {
+            !guarded_differs(&a.snapshot, live)
+                && (!a.layout || a.snapshot.bar_layout == live.bar_layout)
+                && (!a.look || look(&a.snapshot) == look(live))
+        };
         if self.armed.as_ref().is_some_and(same) {
             self.armed = None;
         }
@@ -134,27 +181,7 @@ pub fn tidy(v: f32, step: f32) -> f32 {
 
 /// Assigns an already clamped slider value.
 pub fn set_number(cfg: &mut Config, id: &str, v: f32) -> bool {
-    match id {
-        "opacity" => cfg.opacity = v,
-        "typography.ui_scale" => cfg.typography.ui_scale = v,
-        "typography.base_font_size" => cfg.typography.base_font_size = v,
-        "typography.bar_font_size" => cfg.typography.bar_font_size = v,
-        "typography.weight" => cfg.typography.weight = DesignTokens::snap_weight(v as u16),
-        "appearance.corner_radius" => cfg.appearance.corner_radius = v.clamp(0.0, 16.0),
-        "appearance.pill_radius" => cfg.appearance.pill_radius = v.clamp(0.0, 14.0),
-        "bar_height" => cfg.bar_height = (v as i32).clamp(24, 56),
-        "appearance.bar_padding_h" => cfg.appearance.bar_padding_h = v,
-        "appearance.bar_gap" => cfg.appearance.bar_gap = v,
-        "appearance.border_width" => cfg.appearance.border_width = v,
-        "appearance.shadow_strength" => cfg.appearance.shadow_strength = v,
-        "media.replay_toast_secs" => cfg.media.replay_toast_secs = v as u32,
-        "media.clipboard_max_items" => cfg.media.clipboard_max_items = v as usize,
-        "media.clipboard_max_ram_mb" => cfg.media.clipboard_max_ram_mb = v as usize,
-        "gaming.auto_cap_margin_hz" => cfg.gaming.auto_cap_margin_hz = v as u32,
-        "wm.gap_dip" => cfg.wm.gap_dip = (v.round() as u16).min(32),
-        _ => return false,
-    }
-    true
+    schema::set_number(cfg, id, v)
 }
 
 /// Whether every integration that changes Windows behavior is still off.
@@ -172,6 +199,14 @@ pub(super) fn draw(ui: &mut Ui<'_>) {
     mini_bar(ui);
     ui.group("Theme");
     swatches(ui);
+    ui.group("Accent color");
+    accents(ui);
+    let mut custom = Vec::new();
+    ui.resolve(&[Spec("appearance.custom_accent")], &mut custom);
+    if !custom.is_empty() {
+        ui.y += 8.0 * ui.s();
+        ui.lines(&custom);
+    }
     ui.card(
         "Surface",
         &[
@@ -179,6 +214,7 @@ pub(super) fn draw(ui: &mut Ui<'_>) {
             Spec("opacity"),
             Spec("appearance.corner_radius"),
             Spec("animations_enabled"),
+            Spec("appearance.winter_scene"),
         ],
     );
     ui.card(
@@ -202,6 +238,7 @@ pub(super) fn draw(ui: &mut Ui<'_>) {
                 Spec("appearance.bar_gap"),
                 Spec("appearance.border_width"),
                 Spec("appearance.shadow_strength"),
+                Spec("appearance.reset"),
             ],
         )],
     );
@@ -264,7 +301,9 @@ fn mini_bar(ui: &mut Ui<'_>) {
                 continue;
             }
             let p = Rect::new(x, y, w, pill_h);
-            ui.c.fill(p, pill_r, pal.pill_bg);
+            let clock = ui.cfg.theme == ThemeName::Hearth && text.as_deref() == Some(PREVIEW_CLOCK);
+            let pal = if clock { aether_types::HEARTH_PAPER } else { pal };
+            ui.c.fill(p, pill_r, if clock { pal.panel_bg } else { pal.pill_bg });
             let mut tx = p.x + 5.0 * s;
             if text.is_none() || w > 10.0 * s + (ui.measure)(text.as_deref().unwrap_or(""), FontRole::Small) + 4.0 * s + 0.5 {
                 let g = Rect::new(tx, p.y, icon_w, p.h);
@@ -301,42 +340,88 @@ fn banner(ui: &mut Ui<'_>) {
 }
 
 fn swatches(ui: &mut Ui<'_>) {
-    const COLS: usize = 4;
+    const COLS: usize = 5;
     let s = ui.s();
     let (gap, small) = (8.0 * s, ui.c.tokens.small_size);
     let cell_h = 44.0 * s + small * 1.8;
-    let rows = ThemeName::all().len().div_ceil(COLS);
+    // Give the illustrated theme a full-width preview. When it's already on
+    // screen, the header is its preview and a compact selected row suffices.
+    let hearth = ThemeName::Hearth;
+    let active = ui.cfg.theme == hearth;
+    let t = hearth.resolve(ui.cfg.appearance.accent_rgb(hearth));
+    let p = t.palette;
+    let r = ui.take(if active { 36. * s } else { 56. * s }, gap);
+    let radius = ui.c.tokens.corner_radius;
+    let hot = ui.c.hovered(&r);
+    ui.c.fill(r, radius, if hot { p.pill_hover } else { p.pill_bg });
+    if !active && ui.cfg.appearance.winter_scene {
+        let w = (r.h * 2.7).min(r.w * crate::hearth::MINOR);
+        let sample = Rect::new(r.right() - w, r.y, w, r.h);
+        crate::hearth::wallpaper(&mut ui.c, sample, radius);
+    }
+    let dot = 14. * s;
+    let mut x = r.x + 12. * s;
+    for ink in [p.panel_bg, p.text, p.accent] {
+        ui.c.fill(Rect::new(x, r.y + (r.h - dot) * 0.5, dot, dot), 4. * s, ink);
+        x += dot + 4. * s;
+    }
+    ui.c.text(Rect::new(x + gap, r.y, r.w * 0.4, r.h), hearth.label(), FontRole::BodyBold, p.text, Align::Left);
+    if active {
+        ui.c.text(r.inset(12. * s, 0.), "\u{E73E}", FontRole::Icon, p.accent, Align::Right);
+    }
+    if active || hot { ui.c.stroke(r, radius, p.accent, if active { 2. } else { 1. }); }
+    ui.c.hit(r, Act::Theme(hearth));
+    let themes = ThemeName::all().iter().copied().filter(|&t| t != hearth);
+    let rows = themes.clone().count().div_ceil(COLS);
     let area = ui.take(rows as f32 * (cell_h + gap) - gap, 0.0);
     let cell_w = (area.w - gap * (COLS - 1) as f32) / COLS as f32;
-    for (i, theme) in ThemeName::all().iter().enumerate() {
+    for (i, theme) in themes.enumerate() {
         let r = Rect::new(
             area.x + (i % COLS) as f32 * (cell_w + gap),
             area.y + (i / COLS) as f32 * (cell_h + gap),
             cell_w,
             cell_h,
         );
-        swatch(ui, *theme, r);
+        swatch(ui, theme, r);
     }
 }
 
 fn swatch(ui: &mut Ui<'_>, theme: ThemeName, r: Rect) {
     let s = ui.s();
-    let p = theme.palette();
+    // Previewed with the chosen accent, exactly as the theme would look once picked.
+    let theme_tokens = theme.resolve(ui.cfg.appearance.accent_rgb(theme));
+    let p = theme_tokens.palette;
     let opaque = |c| ThemePalette::with_alpha(c, 0xFF);
     let active = ui.cfg.theme == theme;
     let hovered = ui.c.hovered(&r);
     let radius = ui.c.tokens.corner_radius;
     let small = ui.c.tokens.small_size;
     ui.c.fill(r, radius, opaque(p.panel_bg));
-    let top = Rect::new(r.x + 8.0 * s, r.y + 8.0 * s, r.w - 16.0 * s, 14.0 * s);
-    ui.c.fill(top, 3.0, opaque(p.pill_bg));
-    let chip_w = (top.w - 4.0 * 4.0 * s) / 5.0;
-    for (i, color) in [p.accent, theme.accent2(), p.ok, p.warn, p.crit].into_iter().enumerate() {
-        let chip = Rect::new(top.x + i as f32 * (chip_w + 4.0 * s), top.bottom() + 5.0 * s, chip_w, 8.0 * s);
-        ui.c.fill(chip, 2.0, opaque(color));
-    }
+    // A miniature window shows surface, active navigation, type and action.
+    let top = Rect::new(r.x + 8. * s, r.y + 8. * s, r.w - 16. * s, 27. * s);
+    ui.c.fill(top, 4. * s, opaque(theme_tokens.surface_hi));
+    let inner = top.inset(4. * s, 4. * s);
+    let nav = inner.w * 0.28;
+    ui.c.fill(Rect::new(inner.x, inner.y, nav, inner.h), 2. * s, opaque(p.pill_bg));
+    ui.c.fill(Rect::new(inner.x, inner.y, nav, 5. * s), 2. * s, p.accent);
+    let x = inner.x + nav + 4. * s;
+    let w = (inner.right() - x).max(0.);
+    ui.c.fill(Rect::new(x, inner.y + s, w * 0.62, 2.5 * s), s, p.text);
+    ui.c.fill(Rect::new(x, inner.y + 7. * s, w, 2. * s), 0.8 * s, p.muted);
+    ui.c.fill(Rect::new(x, inner.y + 14. * s, w * 0.48, 5. * s), 2. * s, p.accent);
     let label = Rect::new(top.x, r.bottom() - small * 1.9, top.w, small * 1.6);
-    ui.c.text(label, theme.label(), FontRole::Small, p.text, Align::Left);
+    let name = if (ui.measure)(theme.label(), FontRole::Small) > label.w {
+        match theme {
+            ThemeName::Slate => "Slate",
+            ThemeName::Catppuccin => "Catppuccin",
+            ThemeName::Tourbillon => "Tourbillon",
+            ThemeName::CarbonGlass => "Glass",
+            _ => theme.label(),
+        }
+    } else {
+        theme.label()
+    };
+    ui.c.text(label, name, FontRole::Small, p.text, Align::Left);
     let (color, width) = match (active, hovered) {
         (true, _) => (p.accent, 2.0),
         (_, true) => (ThemePalette::with_alpha(p.accent, 0x90), 1.0),
@@ -344,6 +429,64 @@ fn swatch(ui: &mut Ui<'_>, theme: ThemeName, r: Rect) {
     };
     ui.c.stroke(r, radius, color, width);
     ui.c.hit(r, Act::Theme(theme));
+}
+
+/// Name under the accent chips: what is chosen, with the value for a custom color.
+pub fn accent_caption(cfg: &Config) -> String {
+    match cfg.appearance.accent {
+        AccentChoice::Theme => format!("{} accent", cfg.theme.label()),
+        AccentChoice::Custom => match aether_types::parse_hex_rgb(&cfg.appearance.custom_accent) {
+            Some(rgb) => format!("Custom {}", aether_types::format_hex_rgb(rgb)),
+            None => "Custom (invalid color, using the theme accent)".into(),
+        },
+        a => a.label().to_string(),
+    }
+}
+
+/// One level-1 row of accent chips (squircles, never circles), each drawn in the exact color it
+/// produces on the current theme, then the chosen name.
+fn accents(ui: &mut Ui<'_>) {
+    let s = ui.s();
+    let r = ui.take(ui.row_h(false), 0.0);
+    let (pal, radius) = (ui.c.pal, ui.c.tokens.corner_radius);
+    ui.c.fill(r, radius, pal.pill_bg);
+    let theme = ui.cfg.theme;
+    let chosen = ui.cfg.appearance.accent;
+    let side = (r.h - 16.0 * s).clamp(18.0 * s, 26.0 * s).round();
+    let (gap, pad) = (10.0 * s, super::ROW_PAD * s);
+    let mut x = r.x + pad;
+    let y = r.y + (r.h - side) * 0.5;
+    for a in AccentChoice::ALL {
+        let chip = Rect::new(x, y, side, side);
+        let rgb = match a {
+            AccentChoice::Custom => {
+                aether_types::parse_hex_rgb(&ui.cfg.appearance.custom_accent)
+                    .or_else(|| aether_types::parse_hex_rgb(aether_types::DEFAULT_CUSTOM_ACCENT))
+            }
+            _ => a.rgb(theme, ""),
+        };
+        let resolved = theme.resolve(rgb);
+        let fill = resolved.palette.accent;
+        let chip_r = (side * 0.3).min(8.0 * s);
+        ui.c.fill(chip, chip_r, fill);
+        if a == AccentChoice::Custom {
+            let ink = resolved.on_accent;
+            ui.c.text(chip, "\u{E70F}", FontRole::Small, ink, Align::Center);
+        }
+        let ring = Rect::new(chip.x - 3.0 * s, chip.y - 3.0 * s, side + 6.0 * s, side + 6.0 * s);
+        let hovered = ui.c.hovered(&ring);
+        if a == chosen {
+            ui.c.stroke(ring, chip_r + 3.0 * s, pal.text, 2.0);
+        } else if hovered {
+            ui.c.stroke(ring, chip_r + 3.0 * s, ThemePalette::with_alpha(pal.muted, 0xA0), 1.0);
+        }
+        ui.c.hit(ring, Act::Accent(a));
+        x += side + gap;
+    }
+    let tx = x + 4.0 * s;
+    let label = Rect::new(tx, r.y, (r.right() - pad - tx).max(0.0), r.h);
+    let muted = pal.readable_muted(pal.pill_bg);
+    ui.c.text(label, accent_caption(ui.cfg), FontRole::Small, muted, Align::Right);
 }
 
 #[cfg(test)]
@@ -453,6 +596,104 @@ mod tests {
         g.arm_or_refresh(&before, Instant::now());
         g.settle(&live);
         assert!(!g.is_active());
+    }
+
+    #[test]
+    fn reset_look_reverts_as_one_and_spares_the_bar_layout() {
+        let t0 = Instant::now();
+        let mut before = Config::default();
+        (before.theme, before.opacity) = (ThemeName::Snow, 0.8);
+        (before.appearance.accent, before.appearance.custom_accent) = (AccentChoice::Custom, "#E0457B".into());
+        before.typography.base_font_size = 15.0;
+        schema::apply_layout_preset(&mut before.bar_layout, "telemetry");
+        let mut live = before.clone();
+        assert!(!look_is_default(&live) && reset_look(&mut live) && look_is_default(&live));
+        assert!(!reset_look(&mut live), "second reset is a no-op");
+        assert_eq!(live.bar_layout, before.bar_layout, "layout belongs to the Top bar section");
+        let mut g = RevertGuard::default();
+        g.arm_look(&before, t0);
+        // Disk keeps the old look until Keep; a crash during the countdown keeps it too.
+        assert_eq!(dump(&g.persistable(&live)), dump(&before));
+        g.settle(&live);
+        assert!(g.is_active());
+        // An unrelated edit during the countdown survives the revert.
+        live.show_seconds = !before.show_seconds;
+        assert!(g.auto_revert_if_expired(t0 + REVERT_AFTER, &mut live));
+        assert_eq!((live.theme, live.appearance.accent, live.opacity), (ThemeName::Snow, AccentChoice::Custom, 0.8));
+        assert_eq!(live.typography.base_font_size, 15.0);
+        assert_ne!(live.show_seconds, before.show_seconds);
+        // Keep commits the defaults; restoring the old look by hand settles the guard.
+        let mut live = before.clone();
+        reset_look(&mut live);
+        g.arm_look(&before, t0);
+        assert!(g.keep() && look_is_default(&live));
+        g.arm_look(&before, t0);
+        g.settle(&before);
+        assert!(!g.is_active());
+    }
+
+    /// Native software-D2D render of the Appearance section for the new themes and accents at
+    /// compact / pointer / large sizes; PNGs land in `AETHER_DISPLAY_PROOFS` when it is set.
+    #[test]
+    fn native_appearance_themes_accents_and_hit_targets() {
+        use super::super::{build, Field, SettingsState};
+        use aether_types::DesignTokens;
+        use aether_ui::{gfx::Gfx, present::RetainedSurface, scene::hit_test};
+        let gfx = Gfx::new().unwrap();
+        let mut st = SettingsState::default();
+        st.go(schema::section_index("appearance").unwrap());
+        st.motion.set_animate(false);
+        let custom = schema::index_of("appearance.custom_accent").unwrap();
+        for (theme, accent, tag) in [
+            (ThemeName::Hearth, AccentChoice::Theme, "hearth"),
+            (ThemeName::Snow, AccentChoice::Theme, "snow"),
+            (ThemeName::Snow, AccentChoice::Custom, "snow-custom"),
+            (ThemeName::Glacier, AccentChoice::Ice, "glacier-ice"),
+            (ThemeName::Snow, AccentChoice::Frost, "snow-frost"),
+            (ThemeName::Slate, AccentChoice::Rose, "slate-rose"),
+        ] {
+            let mut cfg = Config { theme, ..Config::default() };
+            cfg.desktop.first_run_banner_dismissed = true;
+            cfg.appearance.accent = accent;
+            for (size, dpi, scale, mode) in [((720., 640.), 96, 0.85, "compact"), ((880., 640.), 144, 1., "pointer"), ((1280., 900.), 192, 1.35, "large")] {
+                cfg.typography.ui_scale = scale;
+                let tokens = DesignTokens::from_config(&cfg);
+                let measure = |t: &str, role| gfx.measure(&tokens, t, role);
+                let f = build(&st, &cfg, tokens.clone(), size, None, &measure, Instant::now());
+                let hits = &f.canvas.hits;
+                for act in AccentChoice::ALL.map(Act::Accent).into_iter().chain(ThemeName::all().iter().map(|t| Act::Theme(*t))) {
+                    let Some(r) = hits.iter().find(|h| h.1 == act).map(|h| h.0) else {
+                        // Swatches below the fold are fine at the compact size; accents never are.
+                        assert!(matches!(act, Act::Theme(_)), "{tag} {mode}: {act:?} missing");
+                        continue;
+                    };
+                    assert!(r.x >= 0.0 && r.right() <= size.0 && r.w >= 24.0 && r.h >= 24.0, "{tag} {mode}: {act:?} {r:?}");
+                    if r.bottom() < f.area.viewport.bottom() && r.y > f.area.viewport.y {
+                        assert_eq!(hit_test(hits, (r.x + r.w * 0.5, r.y + r.h * 0.5)), Some(act), "{tag} {mode}");
+                    }
+                }
+                assert_eq!(hits.iter().any(|h| h.1 == Act::Focus(Field::Spec(custom))), accent == AccentChoice::Custom, "{tag} {mode}");
+                let k = dpi as f32 / 96.0;
+                let px = ((size.0 * k) as i32, (size.1 * k) as i32);
+                let mut surf = RetainedSurface::default();
+                surf.render(&gfx, px, dpi, &tokens, tokens.palette.panel_bg, &f.canvas.cmds, None).unwrap();
+                if let Some(dir) = std::env::var_os("AETHER_DISPLAY_PROOFS") {
+                    crate::d2d::save_review_image(&surf, px, std::path::Path::new(&dir).join(format!("appearance-{tag}-{mode}.png")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accent_caption_names_the_choice() {
+        let mut c = Config::default();
+        assert_eq!(accent_caption(&c), "Hearth accent");
+        c.appearance.accent = AccentChoice::Ice;
+        assert_eq!(accent_caption(&c), "Ice");
+        c.appearance.accent = AccentChoice::Custom;
+        assert_eq!(accent_caption(&c), "Custom #6FA8DC");
+        c.appearance.custom_accent = "zz".into();
+        assert!(accent_caption(&c).contains("theme accent"));
     }
 
     #[test]

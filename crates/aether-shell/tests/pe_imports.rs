@@ -1,9 +1,8 @@
 //! PE-import gate (v6.0 §2.3): `aether-shell.exe` may load only the DLLs listed here at startup.
 //!
 //! Std-only parser of the import and delay-import directories. `windows` 0.61 links Win32 with
-//! `raw-dylib`, so one call to a Media Foundation, DXGI/D3D, DirectComposition or flat WIC function
-//! anywhere in the binary (role crates included) adds a load-time import to the main shell. MF and
-//! AVRT go through `aether-video::mf_dyn` (`LoadLibraryExW` + `GetProcAddress`); WIC and
+//! `raw-dylib`, so one call to a Media Foundation, AVRT, DXGI/D3D, DirectComposition or flat WIC
+//! function anywhere in the binary adds a load-time import to the shell. None is allowed; WIC and
 //! `IDesktopWallpaper` go through `CoCreateInstance` and add no import.
 //!
 //! A DLL missing from [`ALLOW`] fails this test until it is added here with its reason documented

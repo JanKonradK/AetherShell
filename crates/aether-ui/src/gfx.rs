@@ -19,9 +19,9 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::scene::{Align, BitmapData, Cmd, FontRole, Rect};
 
-const MAX_FORMATS: usize = 64;
-const MAX_GRADIENTS: usize = 128;
-const MAX_BITMAPS: usize = 192;
+const MAX_FORMATS: usize = 32;
+const MAX_GRADIENTS: usize = 32;
+const MAX_BITMAPS: usize = 48;
 /// Live (`Cmd::BitmapLive`) slots kept per target before unreferenced ones are dropped.
 const MAX_LIVE_SLOTS: usize = 32;
 

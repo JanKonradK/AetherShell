@@ -266,7 +266,7 @@ pub(crate) fn notify(code: usize) {
 /// `WM_APP_GUARD_EVENT` on the bar: the toast for a guard event.
 pub fn event_text(code: usize) -> Option<(&'static str, bool)> {
     match code {
-        EVENT_STORM => Some(("Windows keeps showing its taskbar \u{2014} AetherShell is holding it back", false)),
+        EVENT_STORM => Some(("Windows keeps showing its taskbar \u{2014} Snow is holding it back", false)),
         EVENT_WATCHDOG => Some(("Windows Start needed attention, unfrozen", false)),
         EVENT_FREEZE_FAILED => Some(("Couldn't pause Windows Start or Search; they keep running", false)),
         _ => None,

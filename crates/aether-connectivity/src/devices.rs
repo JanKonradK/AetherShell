@@ -5,9 +5,8 @@ use std::collections::{HashMap, HashSet};
 use aether_types::{AudioDeviceItem, AudioFlow, ConnectedDevice, DeviceKind, DevicesSnapshot};
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES, DIGCF_PRESENT,
-    GUID_DEVCLASS_BLUETOOTH, GUID_DEVCLASS_WPD, HDEVINFO, SP_DEVINFO_DATA,
+    SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDevicePropertyW, DIGCF_ALLCLASSES,
+    DIGCF_PRESENT, GUID_DEVCLASS_BLUETOOTH, GUID_DEVCLASS_WPD, SP_DEVINFO_DATA,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_FriendlyName, DEVPROPTYPE, DEVPROP_TYPE_BOOLEAN,
@@ -81,29 +80,6 @@ fn is_protocol_noise(name: &str) -> bool {
     ];
     let n = normalize(name);
     n.is_empty() || n.ends_with("rfcomm") || NOISE.iter().any(|p| has_phrase(&n, p))
-}
-
-/// Bluetooth MAC embedded in an instance id (GUID groups excluded).
-pub(crate) fn bluetooth_address(instance_id: &str) -> Option<String> {
-    let mut in_guid = false;
-    let stripped: String = instance_id
-        .chars()
-        .map(|c| {
-            match c {
-                '{' => in_guid = true,
-                '}' => in_guid = false,
-                _ if !in_guid => return c.to_ascii_uppercase(),
-                _ => {}
-            }
-            '_'
-        })
-        .collect();
-    stripped
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .rfind(|t| {
-            t.len() == 12 && t.chars().all(|c| c.is_ascii_hexdigit()) && t.chars().any(|c| c != '0')
-        })
-        .map(str::to_string)
 }
 
 /// A paired remote device (`BTHENUM\DEV_*` / `BTHLE\DEV_*`), as opposed to one of its services.
@@ -230,7 +206,7 @@ fn merge_bluetooth(nodes: &[Node]) -> Vec<Merged> {
     let mut batteries: HashMap<String, u8> = HashMap::new();
     let mut roots: Vec<Merged> = Vec::new();
     for node in nodes.iter().filter(|n| n.source == Source::Bluetooth) {
-        let Some(addr) = bluetooth_address(&node.instance_id) else {
+        let Some(addr) = win::bluetooth_mac(&node.instance_id) else {
             continue;
         };
         if let Some(b) = node.battery {
@@ -335,21 +311,9 @@ fn build_devices(nodes: &[Node], outputs: &[AudioDeviceItem]) -> DevicesSnapshot
     DevicesSnapshot { devices }
 }
 
-/// Destroys the device information set on drop.
-struct DevInfo(HDEVINFO);
-
-impl Drop for DevInfo {
-    fn drop(&mut self) {
-        // SAFETY: the set was created by SetupDiGetClassDevsW and is freed exactly once.
-        unsafe {
-            let _ = SetupDiDestroyDeviceInfoList(self.0);
-        }
-    }
-}
-
 /// Read a property of the expected type as raw bytes.
 fn property(
-    set: &DevInfo,
+    set: &win::DevInfo,
     data: &SP_DEVINFO_DATA,
     key: &DEVPROPKEY,
     want: DEVPROPTYPE,
@@ -374,7 +338,7 @@ fn property(
     (ty == want).then_some(buf)
 }
 
-fn prop_string(set: &DevInfo, data: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<String> {
+fn prop_string(set: &win::DevInfo, data: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<String> {
     let bytes = property(set, data, key, DEVPROP_TYPE_STRING)?;
     let wide: Vec<u16> = bytes
         .as_chunks::<2>()
@@ -385,14 +349,12 @@ fn prop_string(set: &DevInfo, data: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Optio
     Some(win::from_wide(&wide)).filter(|s| !s.trim().is_empty())
 }
 
-fn read_node(set: &DevInfo, data: &SP_DEVINFO_DATA, source: Source) -> Option<Node> {
-    let mut id = [0u16; 512];
-    // SAFETY: the set and element are live; the buffer length is passed by the slice.
-    unsafe { SetupDiGetDeviceInstanceIdW(set.0, data, Some(&mut id), None).ok()? };
+fn read_node(set: &win::DevInfo, data: &SP_DEVINFO_DATA, source: Source) -> Option<Node> {
+    let instance_id = win::device_instance_id(set, data)?;
     let byte = |key, want| property(set, data, key, want).and_then(|b| b.first().copied());
     Some(Node {
         source,
-        instance_id: win::from_wide(&id),
+        instance_id,
         name: prop_string(set, data, &DEVPKEY_Device_FriendlyName)
             .or_else(|| prop_string(set, data, &DEVPKEY_Device_DeviceDesc))
             .unwrap_or_default(),
@@ -418,11 +380,11 @@ fn enumerate(class: Option<&GUID>, enumerator: Option<&str>, source: Source, out
     if class.is_none() {
         flags |= DIGCF_ALLCLASSES;
     }
-    // SAFETY: the strings and GUID outlive the call; the set is owned by `DevInfo`.
+    // SAFETY: the strings and GUID outlive the call; the set is owned by `win::DevInfo`.
     let set =
         match unsafe { SetupDiGetClassDevsW(class.map(std::ptr::from_ref), enum_ptr, None, flags) }
         {
-            Ok(h) => DevInfo(h),
+            Ok(h) => win::DevInfo(h),
             Err(_) => return,
         };
     for index in 0.. {
@@ -465,7 +427,7 @@ pub(crate) fn bluetooth_batteries() -> HashMap<String, u8> {
     enumerate(None, Some("BTHLE"), Source::Bluetooth, &mut nodes);
     let mut out = HashMap::new();
     for n in &nodes {
-        if let (Some(addr), Some(b)) = (bluetooth_address(&n.instance_id), n.battery) {
+        if let (Some(addr), Some(b)) = (win::bluetooth_mac(&n.instance_id), n.battery) {
             out.entry(addr).or_insert(b);
         }
     }
@@ -532,16 +494,16 @@ mod tests {
 
     #[test]
     fn extracts_addresses() {
-        assert_eq!(bluetooth_address(ROOT).as_deref(), Some("AABBCC112233"));
-        assert_eq!(bluetooth_address(HFP).as_deref(), Some("AABBCC112233"));
+        assert_eq!(win::bluetooth_mac(ROOT).as_deref(), Some("AABBCC112233"));
+        assert_eq!(win::bluetooth_mac(HFP).as_deref(), Some("AABBCC112233"));
         assert_eq!(
-            bluetooth_address(
+            win::bluetooth_mac(
                 r"BTHLEDEVICE\{00001849-0000-1000-8000-00805F9B34FB}_AABBCC445566\C&1AB61A14&0&0028"
             )
             .as_deref(),
             Some("AABBCC445566")
         );
-        assert_eq!(bluetooth_address(r"BTH\MS_BTHLE\A&2103EDA8&0&3"), None);
+        assert_eq!(win::bluetooth_mac(r"BTH\MS_BTHLE\A&2103EDA8&0&3"), None);
     }
 
     #[test]

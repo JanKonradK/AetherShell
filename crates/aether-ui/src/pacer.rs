@@ -146,7 +146,7 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static POSTED: AtomicU64 = AtomicU64::new(0);
 static DISPLAY_HZ_C: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<State> = Mutex::new(State { subs: Vec::new() });
-static THREAD: OnceLock<Option<Handles>> = OnceLock::new();
+static THREAD: Mutex<Option<Handles>> = Mutex::new(None);
 
 struct State {
     subs: Vec<Sub>,
@@ -348,44 +348,52 @@ fn monitor_hz(hwnd: HWND) -> f32 {
 }
 
 fn handles() -> Option<Handles> {
-    *THREAD.get_or_init(|| {
-        // SAFETY: creates two process-lifetime kernel objects owned by the pacing thread.
-        let h = unsafe {
-            let wake = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-            if wake == 0 {
-                return None;
-            }
-            let timer = CreateWaitableTimerExW(
-                std::ptr::null(),
-                std::ptr::null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS.0,
-            );
-            if timer == 0 {
-                let _ = CloseHandle(HANDLE(wake as *mut _));
-                return None;
-            }
-            Handles { wake, timer }
-        };
-        std::thread::Builder::new().name("aether-pacer".into()).spawn(move || run(h)).ok()?;
-        Some(h)
-    })
+    let mut guard = THREAD.lock();
+    if let Some(h) = *guard {
+        return Some(h);
+    }
+    // SAFETY: creates two kernel objects owned by the pacing thread until it exits idle.
+    let h = unsafe {
+        let wake = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        if wake == 0 {
+            return None;
+        }
+        let timer = CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        );
+        if timer == 0 {
+            let _ = CloseHandle(HANDLE(wake as *mut _));
+            return None;
+        }
+        Handles { wake, timer }
+    };
+    if std::thread::Builder::new().name("aether-pacer".into()).stack_size(256 * 1024).spawn(move || run(h)).is_err() {
+        unsafe {
+            let _ = CloseHandle(HANDLE(h.wake as *mut _));
+            let _ = CloseHandle(HANDLE(h.timer as *mut _));
+        }
+        return None;
+    }
+    *guard = Some(h);
+    Some(h)
 }
 
 fn wake() {
-    if let Some(Some(h)) = THREAD.get() {
-        // SAFETY: process-lifetime event created in `handles`.
+    let h = *THREAD.lock();
+    if let Some(h) = h {
+        // SAFETY: event stays valid while `THREAD` holds `Some(h)`.
         unsafe {
             let _ = SetEvent(HANDLE(h.wake as *mut _));
         }
     }
 }
 
-/// Pacing thread: deliver due frames, then sleep until the next vblank a subscriber needs, or
-/// park on the wake event when nothing is subscribed or frames are paused.
+/// Pacing thread: deliver due frames, sleep until next vblank, or auto-exit after 5 s idle.
 fn run(h: Handles) {
     let (wake_ev, timer) = (HANDLE(h.wake as *mut _), HANDLE(h.timer as *mut _));
-    // SAFETY: raises our own thread's priority; failure only costs precision.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
@@ -396,16 +404,25 @@ fn run(h: Handles) {
         match next {
             None => {
                 vsync = None;
-                // SAFETY: our own event; parks with zero wakeups until (un)subscribe / resume.
-                unsafe {
-                    WaitForSingleObject(wake_ev, INFINITE);
+                // Park for up to 5 s; if still idle, tear down the thread & handles cleanly.
+                let wait = unsafe { WaitForSingleObject(wake_ev, 5_000) };
+                if wait.0 == 258 {
+                    let mut tg = THREAD.lock();
+                    let idle = paused() || STATE.lock().subs.is_empty();
+                    if idle {
+                        *tg = None;
+                        drop(tg);
+                        unsafe {
+                            let _ = CloseHandle(wake_ev);
+                            let _ = CloseHandle(timer);
+                        }
+                        return;
+                    }
                 }
             }
             Some(at) => {
-                // Relative due time in 100 ns units (negative = relative).
                 let ticks = (at - qpc()).max(0) as i128 * 10_000_000 / freq as i128;
                 let due = -(ticks.max(1) as i64);
-                // SAFETY: our own timer and event handles; the wait returns on either.
                 unsafe {
                     if SetWaitableTimer(timer, &due, 0, None, None, false).is_err() {
                         WaitForSingleObject(wake_ev, 1);

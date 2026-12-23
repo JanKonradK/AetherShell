@@ -2,7 +2,7 @@
 //! `aether_ui::bar_layout::solve`, and live status expands as one more center module only
 //! when no visible pill already shows it.
 //!
-//! v5: the Launcher pill carries the vector Aether mark, the foreground app's name sits next to it,
+//! v5: the Launcher pill carries the Snow crystal, the foreground app's name sits next to it,
 //! contextual pills (Focus, Gaming, OBS, Captures, AI usage, Tray peek) hide while idle
 //! ([`BarContext`]), and Wi-Fi · sound · battery read as one `StatusCluster` hit target that opens
 //! the Control Center. The clock opens the Today popover.
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use aether_types::{
     AiAccountUsage, AiUsageSnapshot, BarDisplayMode, BarLayoutConfig, BarModuleConfig, BarModuleId, BarZone,
     Config, ControlCenterSnapshot, DesignTokens, DevicesSnapshot, ForegroundApp, FramePacingStats, GameStatus, HubTab,
-    LocalSendSnapshot, ObsSnapshot, PomodoroPhase, PomodoroSnapshot, QuickActionKind, RadioState, ScheduleSnapshot,
+    LocalSendSnapshot, PomodoroPhase, PomodoroSnapshot, QuickActionKind, RadioState,
     SystemSnapshot, TaskbarMode, ThemePalette, VpnSnapshot,
 };
 use aether_ui::bar_layout::{self, BarContext, BarContextV51, ModuleMeasure, SolvedPill};
@@ -31,16 +31,24 @@ use crate::scene::{fmt_bytes, icon, left_color, load_color, mix, Align, Canvas, 
 const ISLAND_ID: &str = "\u{1}island";
 /// Narrowest status strip that is still readable.
 const ISLAND_MIN_W: f32 = 80.0;
-/// Horizontal padding inside a module.
-const PAD: f32 = 7.0;
+/// Horizontal padding inside a module (4-grid).
+const PAD: f32 = 8.0;
 /// Space between a module's glyph and its text.
-const INNER_GAP: f32 = 5.0;
+const INNER_GAP: f32 = 6.0;
+/// Hover intent: a pointer in the gap between two pills (or anywhere above / below one) still
+/// targets the nearest pill within this many DIPs, so the backdrop never blinks off mid-glide.
+pub const HIT_SLOP: f32 = 6.0;
+/// The outermost pills reach the bar's side edges from this far away (Fitts: throw to the corner).
+pub const EDGE_REACH: f32 = 32.0;
+/// After a bar tooltip was visible, the next pill's tip shows without the delay for this long.
+pub const TIP_WARM: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Width and height of the accent mark under a pill whose surface is open.
+const ACTIVE_MARK_W: f32 = 14.0;
+const ACTIVE_MARK_H: f32 = 2.0;
 /// Width of one AI account micro-bar including its gap.
 const MICRO_BAR_W: f32 = 5.0;
 const MAX_MICRO_BARS: usize = 8;
-/// Recording square: a rounded rect, never a circle (`2 <= 0.4 * 8`).
-const DOT: f32 = 8.0;
-const DOT_R: f32 = 2.0;
 /// Latest-capture thumbnail of the Shots pill.
 pub const THUMB_W: f32 = 28.0;
 pub const THUMB_H: f32 = 18.0;
@@ -54,18 +62,17 @@ const BADGE: f32 = 16.0;
 const BADGE_R: f32 = 5.0;
 /// Content entrance travel on bar show / fullscreen exit, in DIPs.
 pub const ENTRANCE_DIP: f32 = 6.0;
-/// An event this close (or in progress) makes the Schedule pill contextual-visible.
-const SCHEDULE_SOON_SECS: i64 = 12 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitAction {
     Launcher,
+    Spotlight,
+    WindowPicker,
+    QuickNote,
+    ShowDesktop,
     Lens,
     Hub(HubTab),
     IslandPrimary,
-    ObsRecord,
-    ObsSaveReplay,
-    Overlay,
     PauseResume,
     ResetTimer,
     /// Sound (`91%`) pill: opens the dedicated Sound & Media flyout.
@@ -109,13 +116,11 @@ impl BarLive {
     }
 }
 
-/// Which contextual pills carry information right now (v5.1: QuickAction dedupes Captures, an
-/// idle Schedule hides).
+/// Which contextual pills carry information right now (v5.1: QuickAction dedupes Captures).
 pub fn bar_context(d: &View<'_, '_>, live: &BarLive) -> BarContextV51 {
     let base = BarContext {
         focus_active: d.pomo.phase != PomodoroPhase::Idle || live.control.aether_quiet,
         game_active: d.game.active_game.as_deref().is_some_and(|g| !g.is_empty()),
-        obs_running: d.obs.running,
         unseen_captures: d.shots.unseen,
         ai_accounts: d.ai.accounts.len() as u32,
         tray_peek: (d.cfg.desktop.tray_uia || d.cfg.desktop.taskbar_mode == TaskbarMode::Replace)
@@ -124,53 +129,13 @@ pub fn bar_context(d: &View<'_, '_>, live: &BarLive) -> BarContextV51 {
     BarContextV51 {
         base,
         quick_owns_captures: d.fx.quick == Some(QuickActionKind::Captures),
-        schedule_soon: schedule_soon(d.schedule, d.now),
     }
-}
-
-/// An event is in progress or starts within 12 hours.
-pub fn schedule_soon(s: &ScheduleSnapshot, now: i64) -> bool {
-    s.current_event.is_some() || s.next_event.as_ref().is_some_and(|e| e.start_epoch - now <= SCHEDULE_SOON_SECS)
 }
 
 impl HitAction {
     /// Whether this action belongs to the center active-status strip.
     pub fn is_island(self) -> bool {
-        matches!(
-            self,
-            Self::IslandPrimary
-                | Self::ObsRecord
-                | Self::ObsSaveReplay
-                | Self::Overlay
-                | Self::PauseResume
-                | Self::ResetTimer
-        )
-    }
-}
-
-/// Breathing alpha of the recording square: 4 levels over 2 s. Only the alpha changes, never
-/// the layout, so each step repaints the same geometry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RecPulse {
-    step: u8,
-}
-
-impl RecPulse {
-    /// One-shot timer period between steps.
-    pub const STEP_MS: u32 = 500;
-    const LEVELS: [u8; 4] = [0xFF, 0xB0, 0x70, 0xB0];
-
-    pub fn alpha(self) -> u8 {
-        Self::LEVELS[usize::from(self.step % 4)]
-    }
-
-    pub fn advance(&mut self) {
-        self.step = (self.step + 1) % 4;
-    }
-
-    /// Back to solid, e.g. when animations are off or recording stops.
-    pub fn reset(&mut self) {
-        self.step = 0;
+        matches!(self, Self::IslandPrimary | Self::PauseResume | Self::ResetTimer)
     }
 }
 
@@ -213,22 +178,17 @@ pub struct BarData<'a> {
     pub cfg: &'a Config,
     pub snap: &'a SystemSnapshot,
     pub ai: &'a AiUsageSnapshot,
-    pub schedule: &'a ScheduleSnapshot,
     pub vpn: &'a VpnSnapshot,
     pub devices: &'a DevicesSnapshot,
     pub localsend: &'a LocalSendSnapshot,
-    pub obs: &'a ObsSnapshot,
     pub game: &'a GameStatus,
     pub pacing: &'a FramePacingStats,
     pub pomo: &'a PomodoroSnapshot,
     pub island: &'a IslandState,
     /// Longest recent hitch in ms while it is still worth showing (5 s after it happened).
     pub hitch_ms: Option<f32>,
-    /// Current [`RecPulse::alpha`].
-    pub rec_alpha: u8,
     pub shots: ShotsPill<'a>,
     pub win_key_active: bool,
-    pub overlay_on: bool,
     pub now: i64,
     pub hover: Option<HitAction>,
     /// Active state per pill (its hub or popover is open): `0..=1`.
@@ -397,17 +357,6 @@ fn ai_tooltip(ai: &AiUsageSnapshot, now: i64) -> Option<String> {
     Some(if all_err { "AI · Check failed".into() } else { "AI · Needs refresh".into() })
 }
 
-/// `"00:04:12.400"` → `"04:12"`; hours are kept once they count.
-fn short_timecode(tc: &str) -> String {
-    let whole = tc.split('.').next().unwrap_or("").trim();
-    let parts: Vec<&str> = whole.split(':').collect();
-    match parts.as_slice() {
-        [h, m, s] if h.trim_start_matches('0').is_empty() => format!("{m}:{s}"),
-        [h, m, s] => format!("{}:{m}:{s}", h.trim_start_matches('0')),
-        _ => whole.to_string(),
-    }
-}
-
 /// Caps every corner radius at the shared [`aether_ui::scene::Rect::clamped_radius`] limit, so no
 /// rectangle can degenerate into a circle or capsule. Transforms only scale about a centre, so
 /// clamping at rest geometry stays valid inside `PushTransform`/`PopTransform`.
@@ -435,8 +384,6 @@ struct Content {
     tint: u32,
     glyph_tint: u32,
     action: Option<HitAction>,
-    /// Recording square drawn instead of the glyph (colour including the breathing alpha).
-    dot: Option<u32>,
     /// Latest capture drawn instead of the glyph.
     thumb: Option<String>,
     /// Count drawn after the glyph even when the pill shows its icon only.
@@ -444,7 +391,7 @@ struct Content {
     /// Widest text the label can take, so a ticking value never resizes the pill.
     reserve: Option<&'static str>,
     tip: Option<String>,
-    /// Vector Aether mark drawn instead of the glyph (Launcher).
+    /// Snow crystal drawn instead of the glyph (Launcher).
     mark: bool,
     /// Glyph row drawn instead of glyph + label (StatusCluster): one hit target.
     glyphs: Vec<(&'static str, u32)>,
@@ -464,7 +411,6 @@ impl Content {
             tint,
             glyph_tint,
             action,
-            dot: None,
             thumb: None,
             badge: None,
             reserve: None,
@@ -552,6 +498,10 @@ fn content(d: &View<'_, '_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleI
     let game_active = d.game.active_game.as_deref().is_some_and(|g| !g.is_empty());
     Some(match id {
         BarModuleId::Launcher => Content { glyph_tint: pal.accent, mark: true, ..named("", "Start", HitAction::Launcher) },
+        BarModuleId::Spotlight => named("\u{E721}", "Spotlight", HitAction::Spotlight),
+        BarModuleId::WindowPicker => named("\u{E7C4}", "Windows", HitAction::WindowPicker),
+        BarModuleId::QuickNote => named("\u{E70B}", "Quick note", HitAction::QuickNote),
+        BarModuleId::ShowDesktop => named("\u{E7F4}", "Desktop", HitAction::ShowDesktop),
         BarModuleId::Lens => named("\u{E721}", "Lens", HitAction::Lens),
         BarModuleId::Files => named("\u{E8B7}", "Files", HitAction::Hub(HubTab::Files)),
         BarModuleId::Captures => shots_content(d, pal),
@@ -559,7 +509,6 @@ fn content(d: &View<'_, '_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleI
         BarModuleId::Notifications => named("\u{EA8F}", "Alerts", HitAction::Notifications),
         BarModuleId::Focus => focus_content(d, pal),
         BarModuleId::Gaming => gaming_content(d, pal),
-        BarModuleId::Obs => obs_content(d, pal),
         BarModuleId::Cpu => {
             let pct = snap.cpu.usage_pct;
             value("\u{EEA1}", "CPU", format!("{pct:.0}%"), load_tint(pal, pct), HubTab::Metrics)
@@ -630,18 +579,11 @@ fn content(d: &View<'_, '_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleI
                 )
             }
         }
-        BarModuleId::Schedule => {
-            let label = schedule_whisper(d).unwrap_or_default();
-            let text_only = if label.is_empty() { "Schedule".into() } else { label.clone() };
-            let soon = matches!(d.island.activity.kind, IslandKind::ImminentShift { in_progress: false, .. });
-            let glyph_tint = if soon { pal.warn } else { pal.muted };
-            Content { label, text_only, glyph_tint, ..named("\u{E787}", "", HitAction::Hub(HubTab::Schedule)) }
-        }
         BarModuleId::Clock => {
-            let (time, date) = format_clock(d.now, d.cfg.show_seconds, with_date);
+            let (time, date) = format_clock(d.now, d.cfg.show_seconds, with_date, d.cfg.twelve_hour_clock);
             let label = if date.is_empty() { time } else { format!("{date} · {time}") };
             let base = named("\u{E823}", &label, CLOCK_ACTION);
-            Content { font: Font::UiBold, reserve: Some(clock_reserve(d.cfg.show_seconds, with_date)), centered: true, ..base }
+            Content { font: Font::UiBold, reserve: Some(clock_reserve(d.cfg.show_seconds, with_date, d.cfg.twelve_hour_clock)), centered: true, ..base }
         }
         // The foreground app's name: a label, not a button.
         BarModuleId::AppTitle => {
@@ -660,35 +602,6 @@ fn content(d: &View<'_, '_>, live: &BarLive, pal: &ThemePalette, id: &BarModuleI
         BarModuleId::Custom(name) if !known_custom(name) || name == ISLAND_ID => return None,
         BarModuleId::Custom(name) => named("\u{E734}", name, HitAction::Dock),
     })
-}
-
-/// One OBS pill for every OBS state; the island never repeats it while this pill is visible.
-fn obs_content(d: &View<'_, '_>, pal: &ThemePalette) -> Content {
-    let obs = d.obs;
-    let base = |label: String, glyph_tint| Content {
-        font: Font::Mono,
-        ..Content::plain("\u{E714}", label.clone(), label, Font::Mono, pal.text, glyph_tint, Some(HitAction::Hub(HubTab::Obs)))
-    };
-    let error = obs.ws_error.as_deref().map(str::trim).filter(|e| obs.running && !e.is_empty());
-    if let Some(err) = error {
-        return Content { font: Font::Small, tip: Some(format!("OBS: {err}")), ..base("OBS".into(), pal.warn) };
-    }
-    let tc = short_timecode(&obs.record_timecode);
-    let join = |tag: &str| if tc.is_empty() { tag.to_string() } else { format!("{tag} {tc}") };
-    let dot = Some(ThemePalette::with_alpha(pal.crit, d.rec_alpha));
-    let ct = match (obs.recording, obs.streaming) {
-        (true, true) => Content { dot, reserve: Some("Live · Rec 00:00:00"), ..base(join("Live · Rec"), pal.crit) },
-        (true, false) => Content { dot, reserve: Some("Rec 00:00:00"), ..base(join("Rec"), pal.crit) },
-        (false, true) => Content { reserve: Some("Live 00:00:00"), ..base(join("Live"), pal.crit) },
-        _ if obs.replay_active => Content { font: Font::Small, ..base("Replay".into(), pal.ok) },
-        _ => Content { font: Font::Small, ..base("OBS".into(), pal.muted) },
-    };
-    // The input overlay has no pill of its own; its state rides on the OBS tooltip.
-    if d.overlay_on {
-        Content { tip: Some("Input overlay on".into()), ..ct }
-    } else {
-        ct
-    }
 }
 
 /// `118 fps · 1% 96` while a game runs, `Hitch 512 ms` for 5 s after a hitch, else `Gaming`.
@@ -792,8 +705,8 @@ fn quick_content(d: &View<'_, '_>, pal: &ThemePalette) -> Option<Content> {
 pub fn tooltips(d: &BarData<'_>) -> Vec<(HitAction, String)> {
     let fx = BarFx::default();
     let d = &View { d, fx: &fx };
-    let pal = d.cfg.theme.palette();
-    [BarModuleId::Obs, BarModuleId::AiUsage, BarModuleId::QuickAction]
+    let pal = d.cfg.theme_palette();
+    [BarModuleId::AiUsage, BarModuleId::QuickAction]
         .iter()
         .filter_map(|id| content(d, &BarLive::default(), &pal, id, false))
         .filter_map(|ct| Some((ct.action?, ct.tip?)))
@@ -804,14 +717,18 @@ pub fn tooltips(d: &BarData<'_>) -> Vec<(HitAction, String)> {
 pub fn tooltip_for(d: &BarData<'_>, fx: &BarFx<'_>, action: HitAction) -> Option<String> {
     let d = &View { d, fx };
     let id = match action {
-        HitAction::Hub(HubTab::Obs) => BarModuleId::Obs,
+        HitAction::Spotlight => return Some(format!("Spotlight · {}", d.cfg.launcher_hotkey)),
+        HitAction::WindowPicker => return Some("Switch windows".into()),
+        HitAction::QuickNote => return Some("New quick note".into()),
+        HitAction::ShowDesktop => return Some("Show or restore the desktop".into()),
+        CLOCK_ACTION => return Some("Calendar, focus and notes · Right-click for notifications".into()),
         HitAction::Hub(HubTab::AiUsage) => BarModuleId::AiUsage,
         HitAction::QuickAction(_) => BarModuleId::QuickAction,
         HitAction::Sound => BarModuleId::Audio,
         HitAction::KeyboardLayout => BarModuleId::Keyboard,
         _ => return None,
     };
-    let pal = d.cfg.theme.palette();
+    let pal = d.cfg.theme_palette();
     content(d, &BarLive::default(), &pal, &id, false).and_then(|ct| ct.tip)
 }
 
@@ -906,9 +823,7 @@ fn text_only_content(ct: &Content) -> bool {
 /// Visible pill that already shows what the status strip would say.
 fn absorbing_module(kind: &IslandKind) -> Option<BarModuleId> {
     match kind {
-        IslandKind::Recording { .. } | IslandKind::Alert { .. } => Some(BarModuleId::Obs),
         IslandKind::GameArmed { .. } => Some(BarModuleId::Gaming),
-        IslandKind::ImminentShift { .. } => Some(BarModuleId::Schedule),
         IslandKind::Pomodoro { .. } => Some(BarModuleId::Focus),
         _ => None,
     }
@@ -976,7 +891,7 @@ pub struct Segment {
 /// A built bar frame: the display list plus what a retained, dirty-rect surface needs.
 pub struct BarFrame {
     pub canvas: C,
-    /// Static background (fill + hairline) command range.
+    /// Static background (continuous fill) command range.
     pub background: std::ops::Range<usize>,
     /// The hover backdrop command range and bounds.
     pub backdrop: Option<(Rect, std::ops::Range<usize>)>,
@@ -1015,26 +930,24 @@ pub fn build_frame(
     c.pal = tokens.palette;
     let pal = c.pal;
 
-    // Flat matte bar surface + a soft 1px bottom hairline.
+    // Flat matte bar surface (negative space) continuous with the side Dock.
     c.fill(Rect::new(0.0, 0.0, w, h), 0.0, pal.bar_bg | 0xFF);
-    c.push(Cmd::Line {
-        a: (0.0, h - 0.5),
-        b: (w, h - 0.5),
-        color: ThemePalette::with_alpha(pal.border, 0x50),
-        width: 1.0,
-    });
     let background = 0..c.cmds.len();
     let mut live_cmds = Vec::new();
 
-    let item_h = (h - 6.0).clamp(20.0, 28.0);
+    let item_h = (h - 8.0).clamp(20.0, 28.0);
     let py = ((h - item_h) * 0.5).round();
-    let with_date = w >= 1000.0;
+    let with_date = match d.cfg.clock_date {
+        aether_types::ClockDate::Auto => w >= 1000.0,
+        aether_types::ClockDate::Always => true,
+        aether_types::ClockDate::Never => false,
+    };
 
     // One gliding hover backdrop under every pill (replaces per-pill glows).
     let backdrop = d.fx.backdrop.filter(|b| b.alpha > 0.004 && b.rect.w > 0.5).map(|b| {
         let start = c.cmds.len();
         let r = Rect::new(b.rect.x, py, b.rect.w, item_h);
-        let a = (b.alpha.min(1.0) * 220.0 * d.fx.entrance.clamp(0.0, 1.0)) as u8;
+        let a = (b.alpha.min(1.0) * 200.0 * d.fx.entrance.clamp(0.0, 1.0)) as u8;
         c.fill(r, tokens.pill_radius, ThemePalette::with_alpha(pal.pill_hover, a));
         if b.live {
             live_cmds.push(start);
@@ -1164,21 +1077,21 @@ pub fn cmds_signature(cmds: &[Cmd]) -> u64 {
     h.finish()
 }
 
-/// Glyph, recording square or thumbnail in `cell`.
+/// Glyph or thumbnail in `cell`.
 fn draw_cell(c: &mut C, ct: &Content, glyph: &str, custom: bool, cell: Rect, tint: u32) {
-    if let (false, Some(color)) = (custom, ct.dot) {
-        let sq = Rect::new((cell.x + (cell.w - DOT) * 0.5).round(), (cell.y + (cell.h - DOT) * 0.5).round(), DOT, DOT);
-        c.fill(sq, DOT_R, color);
-    } else if let (false, Some(path)) = (custom, &ct.thumb) {
+    if let (false, Some(path)) = (custom, &ct.thumb) {
         let tr = Rect::new(cell.x + (cell.w - THUMB_W) * 0.5, (cell.y + (cell.h - THUMB_H) * 0.5).round(), THUMB_W, THUMB_H);
         // Placeholder under the image, so a missing thumbnail still reads as a capture.
         c.fill(tr, THUMB_R, c.pal.pill_bg);
         c.push(Cmd::BitmapRounded { rect: tr, radius: THUMB_R, path: path.clone() });
     } else if !custom && ct.mark {
-        // Vector Aether mark: a square glyph box centred in the cell, never a text diamond.
+        // Snow crystal: a square glyph box centred in the cell, never a text diamond.
         let side = (cell.w.min(cell.h) * 0.62).round().max(8.0);
         let glyph_rect = Rect::new((cell.x + (cell.w - side) * 0.5).round(), (cell.y + (cell.h - side) * 0.5).round(), side, side);
-        c.aether_mark(glyph_rect, tint);
+        let radius = glyph_rect.w * 0.5;
+        crate::hearth::crystal(glyph_rect.x + radius, glyph_rect.y + radius, radius, |a,b| {
+            c.push(Cmd::Line { a,b,color:tint,width:(side * 0.09).max(1.35) });
+        });
     } else {
         c.text(cell, glyph, glyph_font(glyph), tint, Align::Center);
     }
@@ -1204,14 +1117,24 @@ fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &Solved
     let active = level(d.glow).clamp(0.0, 1.0);
     let press = level(d.fx.press).clamp(0.0, 1.0);
     let hover = level(&|a| d.hover_alpha(a));
-    let wash = (active * 220.0).max(press * 255.0);
+    let wash = (active * 150.0).max(press * 255.0);
     if wash > 2.0 {
         c.fill(r, tokens.pill_radius, ThemePalette::with_alpha(pal.pill_hover, wash.min(255.0) as u8));
     }
     let g = active.max(hover).max(press);
+    let winter = tokens.theme == aether_types::ThemeName::Hearth;
+    let paper = winter && pill.id == BarModuleId::Clock;
+    let ink = if paper {
+        let p = aether_types::HEARTH_PAPER;
+        c.fill(r, tokens.pill_radius, mix(p.panel_bg, p.pill_hover, g));
+        p.text
+    } else { ct.tint };
 
     if !ct.glyphs.is_empty() {
         draw_cluster(c, d, tokens, ct, r, g);
+        if active > 0.01 {
+            active_mark(c, r, active);
+        }
         if let Some(action) = ct.action {
             c.hit(r, action);
         }
@@ -1219,7 +1142,7 @@ fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &Solved
     }
     if text_only_content(ct) {
         let text = Rect::new(r.x + PAD, r.y, (r.w - 2.0 * PAD).max(0.0) + 2.0, r.h);
-        c.text(text, &*pill.text, ct.font, ct.tint, if ct.centered { Align::Center } else { Align::Left });
+        c.text(text, &*pill.text, ct.font, ink, if ct.centered { Align::Center } else { Align::Left });
         if let Some(action) = ct.action {
             c.hit(r, action);
         }
@@ -1227,7 +1150,11 @@ fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &Solved
     }
     let custom = pill.icon.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let glyph = custom.unwrap_or(ct.glyph);
-    let glyph_tint = mix(ct.glyph_tint, pal.text, g * 0.6);
+    let glyph_tint = if paper {
+        aether_types::HEARTH_PAPER.accent
+    } else if winter && ct.mark {
+        mix(pal.accent, pal.text, g)
+    } else { mix(ct.glyph_tint, pal.text, g * 0.6) };
     let column = match (custom, &ct.thumb) {
         (None, Some(_)) => THUMB_W,
         _ => ((d.measure)(glyph, glyph_font(glyph)).ceil()).max(glyph_w(tokens)),
@@ -1267,10 +1194,10 @@ fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &Solved
             x += extra;
         }
         let text = Rect::new(x, r.y, (r.right() - PAD - x).max(0.0) + 2.0, r.h);
-        c.text(text, &*pill.text, ct.font, ct.tint, if ct.centered && pill.mode == BarDisplayMode::TextOnly { Align::Center } else { Align::Left });
+        c.text(text, &*pill.text, ct.font, ink, if ct.centered && pill.mode == BarDisplayMode::TextOnly { Align::Center } else { Align::Left });
     }
-    if pill.id == BarModuleId::Launcher && d.win_key_active {
-        c.fill(Rect::new(r.x + r.w * 0.5 - 8.0, r.bottom() - 2.0, 16.0_f32.min(r.w), 2.0), 0.5, pal.ok);
+    if active > 0.01 || (pill.id == BarModuleId::Launcher && d.win_key_active) {
+        active_mark(c, r, active.max(if d.win_key_active { 1.0 } else { 0.0 }));
     }
     if pill.id == BarModuleId::Focus && pill.mode != BarDisplayMode::IconOnly && d.pomo.phase != PomodoroPhase::Idle {
         if let Some(total) = (d.pomo.total_secs > 0).then_some(d.pomo.total_secs as f32) {
@@ -1283,6 +1210,41 @@ fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &Solved
     if let Some(action) = ct.action {
         c.hit(r, action);
     }
+}
+
+/// Restrained accent (apricot in Aether palettes): a short bar under a pill whose surface is open.
+/// The only accent fill on the bar at rest besides the Launcher mark.
+fn active_mark(c: &mut C, r: Rect, a: f32) {
+    let w = ACTIVE_MARK_W.min((r.w - 2.0 * PAD).max(4.0));
+    let mark = Rect::new((r.x + (r.w - w) * 0.5).round(), r.bottom() - ACTIVE_MARK_H, w, ACTIVE_MARK_H);
+    let accent = c.pal.accent;
+    c.fill(mark, 1.0, ThemePalette::with_alpha(accent, ((accent & 0xFF) as f32 * a.clamp(0.0, 1.0)) as u8));
+}
+
+/// Bar hit test with hover intent: an exact pill hit wins; otherwise the nearest pill whose
+/// horizontal span is within [`HIT_SLOP`] (any `y` inside the bar), and finally the outermost pill
+/// when the pointer sits in the [`EDGE_REACH`] margin next to it. Pills never overlap, so the
+/// nearest one is unambiguous; hit rects themselves stay visual (backdrop, anchors, tooltips).
+pub fn hit_test(hits: &[(Rect, HitAction)], p: (f32, f32), bar_w: f32) -> Option<HitAction> {
+    if let Some(a) = crate::scene::hit_test(hits, p) {
+        return Some(a);
+    }
+    let (x, _) = p;
+    let gap = |r: &Rect| if x < r.x { r.x - x } else { (x - r.right()).max(0.0) };
+    let near = hits
+        .iter()
+        .map(|(r, a)| (gap(r), *a))
+        .filter(|(g, _)| *g <= HIT_SLOP)
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some((_, a)) = near {
+        return Some(a);
+    }
+    let first = hits.iter().min_by(|a, b| a.0.x.total_cmp(&b.0.x))?;
+    if x < first.0.x && first.0.x <= EDGE_REACH {
+        return Some(first.1);
+    }
+    let last = hits.iter().max_by(|a, b| a.0.right().total_cmp(&b.0.right()))?;
+    (x > last.0.right() && bar_w - last.0.right() <= EDGE_REACH).then_some(last.1)
 }
 
 /// Remaining quota per AI account: height and colour both mean "left".
@@ -1329,14 +1291,8 @@ fn build_active_strip(c: &mut C, d: &View<'_, '_>, r: Rect, pal: &ThemePalette) 
     }
     let start = c.cmds.len();
 
-    // Recording breathes with the same alpha as the OBS square.
-    let accent = if matches!(act.kind, IslandKind::Recording { .. }) {
-        ThemePalette::with_alpha(act.accent, d.rec_alpha)
-    } else {
-        act.accent
-    };
-    // State square (not a tick): the same 8 DIP mark as the OBS pill.
-    c.fill(Rect::new(r.x + 6.0, r.y + (r.h - 8.0) * 0.5, 8.0, 8.0), 2.0, accent);
+    // State square (not a tick).
+    c.fill(Rect::new(r.x + 6.0, r.y + (r.h - 8.0) * 0.5, 8.0, 8.0), 2.0, act.accent);
 
     if let IslandKind::Pomodoro { progress, .. } = &act.kind {
         let fw = ((r.w - 16.0) * progress.clamp(0.0, 1.0)).max(2.0);
@@ -1359,29 +1315,6 @@ fn build_active_strip(c: &mut C, d: &View<'_, '_>, r: Rect, pal: &ThemePalette) 
     c.hit(r, HitAction::IslandPrimary);
     d.island.live.then_some(capsule)
 }
-fn schedule_whisper(d: &View<'_, '_>) -> Option<String> {
-    if let Some(ev) = d.schedule.current_event.as_ref().or(d.schedule.next_event.as_ref()) {
-        let title: String = ev.title.chars().take(16).collect();
-        let when = if ev.all_day {
-            "Today".into()
-        } else if let Some(dt) = Local.timestamp_opt(ev.start_epoch, 0).single() {
-            let diff = ev.start_epoch - d.now;
-            if diff <= 0 {
-                "Now".into()
-            } else if diff < 3600 {
-                format!("In {}m", (diff + 59) / 60)
-            } else {
-                dt.format("%H:%M").to_string()
-            }
-        } else {
-            String::new()
-        };
-        let s = if when.is_empty() { title } else { format!("{when} · {title}") };
-        return Some(s.chars().take(24).collect());
-    }
-    None
-}
-
 fn bt_or_vpn_summary(d: &View<'_, '_>, pal: &ThemePalette) -> Option<(String, u32)> {
     if let Some(dev) = d.devices.devices.iter().find(|x| x.connected && x.battery_pct.is_some()) {
         let bat = dev.battery_pct.unwrap_or(0);
@@ -1401,15 +1334,29 @@ fn bt_or_vpn_summary(d: &View<'_, '_>, pal: &ThemePalette) -> Option<(String, u3
 
 /// `("11:37", "Thu 3 Dec")`: 24-hour time (`:SS` with `show_seconds`) and, when there is room,
 /// the weekday, day and month.
-fn format_clock(now: i64, show_seconds: bool, with_date: bool) -> (String, String) {
+fn format_clock(now: i64, show_seconds: bool, with_date: bool, twelve_hour: bool) -> (String, String) {
     let dt = Local.timestamp_opt(now, 0).single().unwrap_or_else(Local::now);
-    let time = dt.format(if show_seconds { "%H:%M:%S" } else { "%H:%M" }).to_string();
+    let pattern = match (show_seconds, twelve_hour) {
+        (false, false) => "%H:%M",
+        (true, false) => "%H:%M:%S",
+        (false, true) => "%-I:%M %p",
+        (true, true) => "%-I:%M:%S %p",
+    };
+    let time = dt.format(pattern).to_string();
     let date = if with_date { dt.format("%a %-d %b").to_string() } else { String::new() };
     (time, date)
 }
 
 /// Widest clock text for its mode, so ticking digits and dates never move the center.
-const fn clock_reserve(show_seconds: bool, with_date: bool) -> &'static str {
+const fn clock_reserve(show_seconds: bool, with_date: bool, twelve_hour: bool) -> &'static str {
+    if twelve_hour {
+        return match (with_date, show_seconds) {
+            (true, false) => "Wed 30 Sep · 00:00 AM",
+            (true, true) => "Wed 30 Sep · 00:00:00 AM",
+            (false, false) => "00:00 AM",
+            (false, true) => "00:00:00 AM",
+        };
+    }
     match (with_date, show_seconds) {
         (true, false) => "Wed 30 Sep · 00:00",
         (true, true) => "Wed 30 Sep · 00:00:00",
@@ -1421,7 +1368,7 @@ const fn clock_reserve(show_seconds: bool, with_date: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aether_types::{AiAccountUsage, AiWindowLimit, CalendarEvent, CalendarKind, GpuTelemetry};
+    use aether_types::{AiAccountUsage, AiWindowLimit, GpuTelemetry};
 
     fn measure(s: &str, _: Font) -> f32 {
         s.chars().count() as f32 * 6.5
@@ -1431,17 +1378,14 @@ mod tests {
         cfg: Config,
         snap: SystemSnapshot,
         ai: AiUsageSnapshot,
-        sched: ScheduleSnapshot,
         vpn: VpnSnapshot,
         dev: DevicesSnapshot,
         ls: LocalSendSnapshot,
-        obs: ObsSnapshot,
         game: GameStatus,
         pacing: FramePacingStats,
         pomo: PomodoroSnapshot,
         island: IslandState,
         hitch_ms: Option<f32>,
-        rec_alpha: u8,
         latest: Option<String>,
         unseen: u32,
         shots_scale: f32,
@@ -1460,16 +1404,6 @@ mod tests {
             let cfg = Config {
                 theme: aether_types::ThemeName::Slate,
                 bar_layout: BarLayoutConfig::v4_default(),
-                ..Default::default()
-            };
-            let sched = ScheduleSnapshot {
-                next_event: Some(CalendarEvent {
-                    title: "Engineering Review".into(),
-                    start_epoch: 1_796_005_400,
-                    end_epoch: 1_796_009_000,
-                    kind: CalendarKind::Custom,
-                    ..Default::default()
-                }),
                 ..Default::default()
             };
             let mut snap = SystemSnapshot::default();
@@ -1494,17 +1428,14 @@ mod tests {
                 cfg,
                 snap,
                 ai,
-                sched,
                 vpn: VpnSnapshot::default(),
                 dev: DevicesSnapshot::default(),
                 ls: LocalSendSnapshot::default(),
-                obs: ObsSnapshot::default(),
                 game: GameStatus::default(),
                 pacing: FramePacingStats::default(),
                 pomo: PomodoroSnapshot::default(),
                 island: IslandState::default(),
                 hitch_ms: None,
-                rec_alpha: 0xFF,
                 latest: None,
                 unseen: 0,
                 shots_scale: 1.0,
@@ -1532,17 +1463,6 @@ mod tests {
             self
         }
 
-        fn recording(mut self) -> Self {
-            self.obs = ObsSnapshot {
-                running: true,
-                ws_connected: true,
-                recording: true,
-                record_timecode: "00:04:12.400".into(),
-                ..Default::default()
-            };
-            self.live(recording(), "Rec 04:12", 400.0, 1.0)
-        }
-
         fn gaming(mut self) -> Self {
             self.game.active_game = Some("GenshinImpact.exe".into());
             self.pacing = FramePacingStats { live_fps: 118.4, avg_fps: 117.0, one_percent_low_fps: 96.2, ..Default::default() };
@@ -1554,20 +1474,16 @@ mod tests {
                 cfg: &self.cfg,
                 snap: &self.snap,
                 ai: &self.ai,
-                schedule: &self.sched,
                 vpn: &self.vpn,
                 devices: &self.dev,
                 localsend: &self.ls,
-                obs: &self.obs,
                 game: &self.game,
                 pacing: &self.pacing,
                 pomo: &self.pomo,
                 island: &self.island,
                 hitch_ms: self.hitch_ms,
-                rec_alpha: self.rec_alpha,
                 shots: ShotsPill { latest: self.latest.as_deref(), unseen: self.unseen, scale: self.shots_scale },
                 win_key_active: true,
-                overlay_on: false,
                 now: 1_796_000_000,
                 hover: None,
                 glow: &|_| 1.0,
@@ -1620,10 +1536,6 @@ mod tests {
         IslandKind::Pomodoro { label: "Focus".into(), remaining_secs: 60, progress: 0.5, is_break: false, paused: false }
     }
 
-    fn recording() -> IslandKind {
-        IslandKind::Recording { timecode: "00:04:12".into(), scene: "Game".into(), streaming: false }
-    }
-
     fn pal() -> ThemePalette {
         DesignTokens::from_config(&Config { theme: aether_types::ThemeName::Slate, ..Default::default() }).palette
     }
@@ -1645,11 +1557,11 @@ mod tests {
     #[test]
     fn layout_is_disjoint_and_circle_free_at_every_width() {
         use BarDisplayMode::*;
-        let mut scenes = vec![Fix::new(), Fix::new().recording(), Fix::new().recording().hide(BarModuleId::Obs)];
+        let mut scenes = vec![Fix::new(), Fix::new().live(pomo_kind(), "Focus 01:00", 160.0, 0.0)];
         for expand in [0.0, 0.5, 1.0] {
             scenes.push(Fix::new().gaming().hide(BarModuleId::Gaming).live(
-                IslandKind::GameArmed { game: "ZZZ".into(), replay_armed: true, overlay_on: true },
-                "ZZZ · Replay",
+                IslandKind::GameArmed { game: "ZZZ".into() },
+                "ZZZ",
                 170.0 + 120.0 * expand,
                 expand,
             ));
@@ -1661,7 +1573,7 @@ mod tests {
         shots.shots_scale = 1.08;
         scenes.push(shots);
         for mode in [IconAndText, IconOnly, TextOnly] {
-            let mut f = Fix::new().recording().gaming();
+            let mut f = Fix::new().gaming();
             f.latest = Some("C:\\s.png".into());
             f.unseen = 12;
             f.cfg.bar_layout.modules.iter_mut().for_each(|m| {
@@ -1703,7 +1615,6 @@ mod tests {
             HitAction::KeyboardLayout,
             HitAction::Hub(HubTab::Metrics),
             HitAction::Hub(HubTab::AiUsage),
-            HitAction::Hub(HubTab::Schedule),
             HitAction::Hub(HubTab::Network),
             HitAction::Hub(HubTab::Files),
             HitAction::Hub(HubTab::Productivity),
@@ -1711,29 +1622,28 @@ mod tests {
             assert!(has(&c, a), "{a:?}");
         }
         assert!(!has(&c, HitAction::Notifications), "hidden by default");
-        // Contextual modules stay hidden at rest: no game, OBS closed, no unseen capture, timer idle.
-        for a in [HitAction::Hub(HubTab::Gaming), HitAction::Hub(HubTab::Obs), HitAction::Hub(HubTab::Captures)] {
+        // Contextual modules stay hidden at rest: no game, no unseen capture, timer idle.
+        for a in [HitAction::Hub(HubTab::Gaming), HitAction::Hub(HubTab::Captures)] {
             assert!(!has(&c, a), "{a:?} hidden at rest");
         }
         let t = texts(&c);
         for want in ["144 FPS · 6.9ms · 68%", "AI 76%", "PL", "0%"] {
             assert!(t.iter().any(|x| x == want), "missing {want}: {t:?}");
         }
-        for gone in ["Gaming", "OBS", "Focus"] {
+        for gone in ["Gaming", "Focus"] {
             assert!(!t.iter().any(|x| x == gone), "{gone} at rest: {t:?}");
         }
         // ...and appear with their context.
         let mut busy = Fix::new().gaming();
-        busy.obs.running = true;
         busy.unseen = 1;
         busy.pomo = PomodoroSnapshot { phase: PomodoroPhase::Focus, remaining_secs: 60, total_secs: 120, running: true };
         let c = busy.build(2560.0);
-        for a in [HitAction::Hub(HubTab::Gaming), HitAction::Hub(HubTab::Obs), HitAction::Hub(HubTab::Captures)] {
+        for a in [HitAction::Hub(HubTab::Gaming), HitAction::Hub(HubTab::Captures)] {
             assert!(has(&c, a), "{a:?} shown in context");
         }
         let count = |w| Fix::new().build(w).hits.len();
-        assert!(count(500.0) < count(1280.0), "overflow drops modules");
-        let time = format_clock(1_796_000_000, Config::default().show_seconds, false).0;
+        assert!(count(320.0) < count(1280.0), "overflow drops modules");
+        let time = format_clock(1_796_000_000, Config::default().show_seconds, false, false).0;
         for w in [1280.0, 900.0, 500.0, 260.0] {
             // Wide bars prefix the date ("Wed 30 Sep · 12:00").
             assert!(texts(&Fix::new().build(w)).iter().any(|x| x.ends_with(&time)), "clock is never dropped ({w})");
@@ -1810,130 +1720,25 @@ mod tests {
     }
 
     #[test]
-    fn single_obs_pill_absorbs_recording_without_a_duplicate_strip() {
-        let f = Fix::new().recording();
-        let c = f.build(2560.0);
-        assert!(!has(&c, HitAction::IslandPrimary), "the OBS pill already shows recording");
-        assert!(!has(&c, HitAction::ObsRecord));
-        let t = texts(&c);
-        assert_eq!(t.iter().filter(|x| x.contains("04:12")).count(), 1, "one timecode: {t:?}");
-        assert!(t.iter().any(|x| x == "Rec 04:12"), "{t:?}");
-        assert!(!t.iter().any(|x| x.contains("REC")), "sentence case: {t:?}");
-        // The glyph cell becomes the 8×8 square with r=2 in crit.
-        let pal = pal();
-        let dot = c.cmds.iter().find_map(|cmd| match cmd {
-            Cmd::Fill { rect, radius, color } if rect.w == DOT && rect.h == DOT => Some((*radius, *color)),
-            _ => None,
-        });
-        assert_eq!(dot, Some((DOT_R, ThemePalette::with_alpha(pal.crit, 0xFF))));
-        assert!(!texts(&c).iter().any(|x| x == "\u{E714}"), "no glyph while recording");
-
-        // Narrow bars keep the absorbing pill (at least its breathing square) instead of dropping it.
-        for w in [900.0, 500.0, 360.0] {
-            let c = Fix::new().recording().build(w);
-            assert!(has(&c, HitAction::Hub(HubTab::Obs)), "{w}: recording never vanishes");
-            assert!(!has(&c, HitAction::IslandPrimary), "{w}");
-        }
-
-        // Hidden OBS pill: the borderless strip is the fallback; its actions live in the island
-        // popover, so the strip carries one hit and never grows.
-        let c = Fix::new().recording().hide(BarModuleId::Obs).build(2560.0);
+    fn hidden_pill_falls_back_to_a_borderless_single_hit_strip() {
+        let pomo = || Fix::new().hide(BarModuleId::Focus).live(pomo_kind(), "Focus 01:00", 160.0, 0.0);
+        let c = pomo().build(2560.0);
         assert!(has(&c, HitAction::IslandPrimary));
-        for a in [HitAction::ObsRecord, HitAction::ObsSaveReplay, HitAction::Overlay] {
-            assert!(!has(&c, a), "{a:?} moved to the island popover");
-        }
+        assert!(!has(&c, HitAction::PauseResume), "actions live in the island popover");
         // The launcher mark glyph is a stroked outline; the strip itself must not be.
         let strokes: Vec<_> =
             c.cmds.iter().filter(|cmd| matches!(cmd, Cmd::Stroke { rect, .. } if rect.w.max(rect.h) > 24.0)).collect();
         assert!(strokes.is_empty(), "borderless strip: {strokes:?}");
-        let strip = hit(&c, HitAction::IslandPrimary);
-        assert!(hit(&c, HitAction::Hub(HubTab::Schedule)).right() < strip.x);
-        assert!(c.hits.iter().any(|(r, a)| *a == HitAction::Hub(HubTab::Productivity) && r.x > strip.right()));
         for w in [2560.0, 1280.0, 900.0, 500.0] {
-            let c = Fix::new().recording().hide(BarModuleId::Obs).build(w);
-            assert!(hit(&c, HitAction::IslandPrimary).w >= 30.0, "{w}");
+            assert!(hit(&pomo().build(w), HitAction::IslandPrimary).w >= 30.0, "{w}");
         }
-    }
-
-    #[test]
-    fn rec_pulse_breathes_alpha_only_and_never_moves_layout() {
-        let mut p = RecPulse::default();
-        let mut seen = Vec::new();
-        for _ in 0..8 {
-            seen.push(p.alpha());
-            p.advance();
-        }
-        assert_eq!(seen, [0xFF, 0xB0, 0x70, 0xB0, 0xFF, 0xB0, 0x70, 0xB0]);
-        p.reset();
-        assert_eq!(p.alpha(), 0xFF);
-        let geometry = |alpha| {
-            let mut f = Fix::new().recording();
-            f.rec_alpha = alpha;
-            let c = f.build(1600.0);
-            let rects: Vec<Rect> = c.cmds.iter().filter_map(|cmd| match cmd {
-                Cmd::Fill { rect, .. } | Cmd::Text { rect, .. } => Some(*rect),
-                _ => None,
-            }).collect();
-            (rects, c.hits.iter().map(|h| h.0).collect::<Vec<_>>())
-        };
-        let solid = geometry(0xFF);
-        for a in [0xB0, 0x70] {
-            assert_eq!(geometry(a), solid, "alpha {a:#x} changes layout");
-        }
-        // The ticking timecode keeps the pill width: it reserves "Rec 00:00:00".
-        let width = |tc: &str| {
-            let mut f = Fix::new().recording();
-            f.obs.record_timecode = tc.into();
-            hit(&f.build(2560.0), HitAction::Hub(HubTab::Obs)).w
-        };
-        assert_eq!(width("00:00:01.000"), width("01:59:59.000"));
-    }
-
-    #[test]
-    fn obs_pill_states_use_sentence_case() {
-        let pal = pal();
-        let label = |obs: ObsSnapshot| {
-            let mut f = Fix::new();
-            f.obs = obs;
-            let c = f.build(2560.0);
-            let r = hit(&c, HitAction::Hub(HubTab::Obs));
-            let t: Vec<(String, u32)> = c
-                .cmds
-                .iter()
-                .filter_map(|cmd| match cmd {
-                    Cmd::Text { rect, text, color, .. } if rect.x >= r.x && rect.right() <= r.right() + 3.0 => {
-                        Some((text.to_string(), *color))
-                    }
-                    _ => None,
-                })
-                .collect();
-            (t, tooltips(&f.data()))
-        };
-        let tc = "00:04:12.000".to_string();
-        let (t, _) = label(ObsSnapshot { running: true, streaming: true, record_timecode: tc.clone(), ..Default::default() });
-        assert!(t.iter().any(|(x, _)| x == "Live 04:12"), "{t:?}");
-        let (t, _) = label(ObsSnapshot { running: true, streaming: true, recording: true, record_timecode: tc, ..Default::default() });
-        assert!(t.iter().any(|(x, _)| x == "Live · Rec 04:12"), "{t:?}");
-        let (t, _) = label(ObsSnapshot { running: true, replay_active: true, ..Default::default() });
-        assert!(t.iter().any(|(x, _)| x == "Replay"), "{t:?}");
-        assert!(t.iter().any(|(x, c)| x == "\u{E714}" && *c == mix(pal.ok, pal.text, 0.6)), "ok glyph: {t:?}");
-        let (t, tips) = label(ObsSnapshot { running: true, ws_error: Some("Auth failed".into()), ..Default::default() });
-        assert!(t.iter().any(|(x, _)| x == "OBS"), "{t:?}");
-        assert!(t.iter().any(|(x, c)| x == "\u{E714}" && *c == mix(pal.warn, pal.text, 0.6)), "warn glyph: {t:?}");
-        assert!(tips.contains(&(HitAction::Hub(HubTab::Obs), "OBS: Auth failed".into())), "{tips:?}");
-        // An OBS error is absorbed too: one OBS element.
-        let mut f = Fix::new().live(IslandKind::Alert { label: "Auth failed".into(), critical: true }, "OBS: Auth failed", 200.0, 0.0);
-        f.obs = ObsSnapshot { running: true, ws_error: Some("Auth failed".into()), ..Default::default() };
-        assert!(!has(&f.build(2560.0), HitAction::IslandPrimary));
-        assert_eq!(short_timecode("01:02:03.5"), "1:02:03");
-        assert_eq!(short_timecode(""), "");
     }
 
     #[test]
     fn gaming_pill_shows_fps_lows_and_hitches_and_absorbs_the_island() {
         let pal = pal();
-        let armed = IslandKind::GameArmed { game: "Genshin".into(), replay_armed: true, overlay_on: false };
-        let f = Fix::new().gaming().live(armed.clone(), "Genshin · Replay", 200.0, 0.0);
+        let armed = IslandKind::GameArmed { game: "Genshin".into() };
+        let f = Fix::new().gaming().live(armed.clone(), "Genshin", 200.0, 0.0);
         let c = f.build(2560.0);
         assert!(!has(&c, HitAction::IslandPrimary), "Gaming pill absorbs the game strip");
         let t = texts(&c);
@@ -1957,18 +1762,13 @@ mod tests {
         assert!(texts(&hitch.build(2560.0)).iter().any(|x| x == "118 fps · 1% 96"), "below the hitch threshold");
 
         // Hidden Gaming pill: the strip falls back.
-        let c = Fix::new().gaming().hide(BarModuleId::Gaming).live(armed, "Genshin · Replay", 200.0, 0.0).build(2560.0);
+        let c = Fix::new().gaming().hide(BarModuleId::Gaming).live(armed, "Genshin", 200.0, 0.0).build(2560.0);
         assert!(has(&c, HitAction::IslandPrimary));
         assert!(!texts(&Fix::new().build(2560.0)).iter().any(|x| x == "Gaming"), "Gaming hides without a game");
     }
 
     #[test]
-    fn schedule_and_focus_absorb_their_island_kinds() {
-        let shift = IslandKind::ImminentShift { title: "Sync".into(), mins_left: 7, in_progress: false };
-        assert!(!has(&Fix::new().live(shift.clone(), "In 7m · Sync", 160.0, 0.0).build(2560.0), HitAction::IslandPrimary));
-        let c = Fix::new().hide(BarModuleId::Schedule).live(shift, "In 7m · Sync", 160.0, 0.0).build(2560.0);
-        assert!(has(&c, HitAction::IslandPrimary));
-
+    fn focus_absorbs_its_island_kind() {
         let pomo = IslandKind::Pomodoro { label: "Focus".into(), remaining_secs: 60, progress: 0.5, is_break: false, paused: false };
         let mut f = Fix::new().live(pomo.clone(), "Focus 01:00", 260.0, 1.0);
         f.pomo = PomodoroSnapshot { phase: PomodoroPhase::Focus, remaining_secs: 60, total_secs: 120, running: true };
@@ -1978,7 +1778,7 @@ mod tests {
         let c = Fix::new().hide(BarModuleId::Focus).live(pomo, "Focus 01:00", 260.0, 1.0).build(2560.0);
         assert!(has(&c, HitAction::IslandPrimary));
         assert!(!has(&c, HitAction::PauseResume) && !has(&c, HitAction::ResetTimer), "actions live in the popover");
-        let acts = crate::island::actions(&pomo_kind(), false);
+        let acts = crate::island::actions(&pomo_kind());
         assert!(acts.iter().any(|(l, _)| *l == "Pause"), "sentence case popover actions: {acts:?}");
     }
 
@@ -2103,13 +1903,13 @@ mod tests {
 
     #[test]
     fn copy_is_sentence_case_everywhere() {
-        let mut f = Fix::new().recording();
+        let mut f = Fix::new().gaming();
         f.snap.audio.muted = true;
         f.vpn.entries = vec![aether_types::VpnEntry::default()];
         let t = texts(&f.build(2560.0));
         assert!(t.iter().any(|x| x == "Muted"), "{t:?}");
         assert!(t.iter().any(|x| x == "VPN off"), "{t:?}");
-        for caps in ["MUTE", "NO VPN", "REC", "LIVE", "ARMED", "FOCUS", "Ovl"] {
+        for caps in ["MUTE", "NO VPN", "ARMED", "FOCUS"] {
             assert!(!t.iter().any(|x| x.contains(caps)), "{caps}: {t:?}");
         }
     }
@@ -2122,8 +1922,54 @@ mod tests {
     }
 
     #[test]
+    fn native_workspace_bar_shortcuts_and_clock_modes() {
+        use aether_types::{ClockDate, ThemeName};
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let mut f = Fix::new();
+        f.cfg.bar_layout = BarLayoutConfig::workspace();
+        let now = Local.with_ymd_and_hms(2026, 12, 18, 14, 30, 0).single().unwrap().timestamp();
+        assert_eq!(format_clock(now, true, true, true), ("2:30:00 PM".into(), "Fri 18 Dec".into()));
+        assert_eq!(format_clock(now, false, false, false), ("14:30".into(), String::new()));
+        for (theme, name, scale, dpi, w, date) in [
+            (ThemeName::Hearth, "hearth", 1., 96, 1120., ClockDate::Always),
+            (ThemeName::Snow, "compact", 0.85, 96, 720., ClockDate::Always),
+            (ThemeName::Glacier, "standard", 1., 96, 1120., ClockDate::Auto),
+            (ThemeName::Snow, "large", 1.35, 192, 1440., ClockDate::Never),
+        ] {
+            f.cfg.theme = theme;
+            f.cfg.typography.ui_scale = scale;
+            f.cfg.clock_date = date;
+            f.cfg.twelve_hour_clock = dpi == 96;
+            let tokens = DesignTokens::from_config(&f.cfg);
+            let mut data = f.data();
+            let measure = |s: &str, font| gfx.measure(&tokens, s, crate::d2d::map_font(font)).ceil();
+            data.now = now;
+            data.glow = &|_| 0.;
+            data.measure = &measure;
+            let fx = BarFx { quick: Some(QuickActionKind::Captures), ..BarFx::default() };
+            let live = BarLive {
+                foreground: Some(Arc::new(ForegroundApp {
+                    pid: 1, create_time: 0, exe: "explorer.exe".into(), display_name: "File Explorer".into(), aumid: None, is_game: false,
+                })),
+                ..BarLive::default()
+            };
+            let c = build_frame(&data, &fx, &live, &tokens, w, 32., None).canvas;
+            assert_circle_free(&c, name);
+            assert!(has(&c, CLOCK_ACTION), "{name}");
+            assert_eq!(texts(&c).iter().any(|t| t.contains("Fri 18 Dec")), date != ClockDate::Never, "{name} {:?}", texts(&c));
+            if w > 1000. {
+                for action in [HitAction::WindowPicker, HitAction::Spotlight, HitAction::QuickNote, HitAction::ShowDesktop] {
+                    assert!(has(&c, action), "{name}: {action:?}");
+                    assert!(tooltip_for(&data, &fx, action).is_some());
+                }
+            }
+            crate::d2d::review_scene(&gfx, &tokens, &crate::d2d::to_ui_cmds(&c.cmds, &[]), (w, 32.), dpi, &format!("bar-{name}"));
+        }
+    }
+
+    #[test]
     fn wide_clocks_show_the_date_inside_a_fixed_reserve() {
-        let (time, date) = format_clock(1_796_000_000, false, true);
+        let (time, date) = format_clock(1_796_000_000, false, true, false);
         assert_eq!(date.split(' ').count(), 3, "{date}");
         let wide = texts(&Fix::new().build(1280.0));
         assert!(wide.contains(&format!("{date} \u{b7} {time}")), "{wide:?}");
@@ -2131,10 +1977,10 @@ mod tests {
         assert!(narrow.contains(&time), "{narrow:?}");
         for t in [0, 1_796_000_000, 1_801_000_000, 1_790_000_000] {
             for secs in [false, true] {
-                let (time, date) = format_clock(t, secs, true);
+                let (time, date) = format_clock(t, secs, true, false);
                 let shown = format!("{date} \u{b7} {time}").chars().count();
-                assert!(shown <= clock_reserve(secs, true).chars().count(), "{date} {time}");
-                assert!(time.chars().count() <= clock_reserve(secs, false).chars().count());
+                assert!(shown <= clock_reserve(secs, true, false).chars().count(), "{date} {time}");
+                assert!(time.chars().count() <= clock_reserve(secs, false, false).chars().count());
             }
         }
     }
@@ -2195,5 +2041,149 @@ mod tests {
         // Entrance: content starts transparent and offset, settles at rest.
         let start = build_frame(&f.data(), &BarFx { entrance: 0.0, ..BarFx::default() }, &BarLive::default(), &tokens, 1280.0, 32.0, None);
         assert!(start.canvas.cmds.iter().any(|c| matches!(c, Cmd::PushTransform { dy, .. } if (dy.abs() - ENTRANCE_DIP).abs() < 0.01)));
+    }
+
+    #[test]
+    fn hover_intent_bridges_gaps_and_reaches_the_bar_edges() {
+        let a = Rect::new(8.0, 4.0, 40.0, 24.0);
+        let b = Rect::new(54.0, 4.0, 40.0, 24.0);
+        let z = Rect::new(1392.0, 4.0, 40.0, 24.0);
+        let hits = vec![(a, HitAction::Launcher), (b, HitAction::Spotlight), (z, CLOCK_ACTION)];
+        let at = |x: f32, y: f32| hit_test(&hits, (x, y), 1440.0);
+        assert_eq!(at(20.0, 16.0), Some(HitAction::Launcher), "exact");
+        assert_eq!(at(20.0, 0.0), Some(HitAction::Launcher), "top edge row still targets the pill");
+        assert_eq!(at(49.0, 16.0), Some(HitAction::Launcher), "gap: nearer pill");
+        assert_eq!(at(53.0, 31.0), Some(HitAction::Spotlight), "gap: nearer pill");
+        assert_eq!(at(0.0, 0.0), Some(HitAction::Launcher), "corner throw");
+        assert_eq!(at(1439.0, 0.0), Some(CLOCK_ACTION), "corner throw");
+        assert_eq!(at(700.0, 16.0), None, "open negative space stays inert");
+        assert_eq!(hit_test(&[], (0.0, 0.0), 1440.0), None);
+        // A far-inset outermost pill does not steal the corner.
+        let inset = vec![(Rect::new(200.0, 4.0, 40.0, 24.0), HitAction::Launcher)];
+        assert_eq!(hit_test(&inset, (2.0, 2.0), 1440.0), None);
+        // Real frames: every hit is reachable and slop never crosses into a neighbour.
+        let c = Fix::new().build(1600.0);
+        for (r, act) in &c.hits {
+            assert_eq!(hit_test(&c.hits, (r.x + r.w * 0.5, 0.0), 1600.0), Some(*act));
+        }
+    }
+
+    #[test]
+    fn open_surfaces_get_one_restrained_accent_mark_and_the_hairline_stays_quiet() {
+        let f = Fix::new();
+        let pal = DesignTokens::from_config(&f.cfg).palette;
+        let only_clock = |a: HitAction| if a == CLOCK_ACTION { 1.0 } else { 0.0 };
+        let data = BarData { glow: &only_clock, win_key_active: false, ..f.data() };
+        let c = build_frame(&data, &BarFx::default(), &BarLive::default(), &DesignTokens::from_config(&f.cfg), 1600.0, 32.0, None).canvas;
+        let clock = hit(&c, CLOCK_ACTION);
+        let marks: Vec<Rect> = c
+            .cmds
+            .iter()
+            .filter_map(|cmd| match cmd {
+                Cmd::Fill { rect, color, .. } if *color == pal.accent && rect.h <= ACTIVE_MARK_H => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marks.len(), 1, "exactly one accent mark: {marks:?}");
+        let m = marks[0];
+        assert!(m.x >= clock.x && m.right() <= clock.right() && (m.bottom() - clock.bottom()).abs() < 0.01, "{m:?} in {clock:?}");
+        assert!(((m.x + m.w * 0.5) - (clock.x + clock.w * 0.5)).abs() <= 0.5, "centred");
+        // Nothing open: no accent bars at all.
+        let rest = BarData { glow: &|_| 0.0, win_key_active: false, ..f.data() };
+        let c = build_frame(&rest, &BarFx::default(), &BarLive::default(), &DesignTokens::from_config(&f.cfg), 1600.0, 32.0, None).canvas;
+        assert!(!c.cmds.iter().any(|cmd| matches!(cmd, Cmd::Fill { rect, color, .. } if *color == pal.accent && rect.h <= ACTIVE_MARK_H)));
+        assert!(!c.cmds.iter().any(|cmd| matches!(cmd, Cmd::Line { a,b,.. } if a.0 == 0. && b.0 == 1600.)));
+    }
+
+    #[test]
+    fn module_geometry_sits_on_the_four_grid() {
+        assert_eq!(PAD % 4.0, 0.0);
+        assert_eq!(INNER_GAP % 2.0, 0.0);
+        let c = Fix::new().build(1600.0);
+        for (r, act) in &c.hits {
+            assert_eq!(r.h, 24.0, "{act:?}: 24 DIP pills in a 32 DIP bar");
+            assert_eq!(r.y, 4.0, "{act:?}");
+        }
+    }
+
+    /// Native software-D2D renders of the bar (`AETHER_BAR_RENDER_DIR=<dir>` writes PNGs).
+    #[test]
+    fn native_render_keeps_negative_space_and_the_accent_mark() {
+        use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+        use windows::Win32::Graphics::Direct2D::{ID2D1RenderTarget, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::Foundation::RECT;
+        use windows::core::Interface;
+
+        let Ok(gfx) = crate::d2d::Gfx::new() else { return };
+        let out = std::env::var_os("AETHER_BAR_RENDER_DIR").map(std::path::PathBuf::from);
+        for theme in [aether_types::ThemeName::Hearth, aether_types::ThemeName::PureOled, aether_types::ThemeName::Snow] {
+            for (w, h, dpi) in [(1440.0f32, 32.0f32, 96u32), (1440.0, 32.0, 192)] {
+                let mut f = Fix::new();
+                f.cfg.theme = theme;
+                f.cfg.bar_layout = BarLayoutConfig::default();
+                let tokens = DesignTokens::from_config(&f.cfg);
+                let pal = tokens.palette;
+                let meas = |s: &str, font: Font| gfx.measure_with(&tokens, s, font);
+                let only_clock = |a: HitAction| if a == CLOCK_ACTION { 1.0 } else { 0.0 };
+                let data = BarData { glow: &only_clock, win_key_active: false, measure: &meas, ..f.data() };
+                let hover_r = Rect::new(8.0, 0.0, 44.0, h);
+                let fx = BarFx { backdrop: Some(Backdrop { rect: hover_r, alpha: 1.0, live: false }), ..BarFx::default() };
+                let frame = build_frame(&data, &fx, &BarLive::default(), &tokens, w, h, None);
+                let cmds = crate::d2d::to_ui_cmds(&frame.canvas.cmds, &[]);
+                let s = dpi as f32 / 96.0;
+                let (pw, ph) = ((w * s) as i32, (h * s) as i32);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: pw,
+                        biHeight: -ph,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                // SAFETY: test-local memory DC + DIB, released before the next iteration.
+                let px: Vec<u32> = unsafe {
+                    let dc = CreateCompatibleDC(None);
+                    let mut bits = std::ptr::null_mut();
+                    let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+                    let old = SelectObject(dc, bmp.into());
+                    let props = D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                        dpiX: dpi as f32,
+                        dpiY: dpi as f32,
+                        ..Default::default()
+                    };
+                    let rt = gfx.ui().factory.CreateDCRenderTarget(&props).unwrap();
+                    rt.BindDC(dc, &RECT { left: 0, top: 0, right: pw, bottom: ph }).unwrap();
+                    let rt: ID2D1RenderTarget = rt.cast().unwrap();
+                    aether_ui::gfx::render_cmds(gfx.ui(), &rt, &mut Default::default(), &tokens, pal.bar_bg | 0xFF, &cmds).unwrap();
+                    let v = std::slice::from_raw_parts(bits as *const u32, (pw * ph) as usize).to_vec();
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(dc);
+                    v
+                };
+                let at = |x: f32, y: f32| px[((y * s) as i32 * pw + (x * s) as i32) as usize] & 0x00FF_FFFF;
+                let rgb = |c: u32| c >> 8;
+                let name = format!("{theme:?}@{dpi}");
+                // Empty center-left space is exactly the bar fill.
+                assert_eq!(at(w * 0.3, h * 0.5), rgb(pal.bar_bg), "{name}: negative space");
+                let clock = frame.canvas.hits.iter().find(|(_, a)| *a == CLOCK_ACTION).map(|(r, _)| *r).expect("clock");
+                let mark = at(clock.x + clock.w * 0.5, clock.bottom() - 1.0);
+                let near = |a: u32, b: u32| (0..3).all(|k| (((a >> (k * 8)) & 0xFF) as i32 - ((b >> (k * 8)) & 0xFF) as i32).abs() <= 24);
+                assert!(near(mark, rgb(pal.accent)), "{name}: accent mark {mark:06X} vs {:06X}", rgb(pal.accent));
+                if let Some(dir) = &out {
+                    let _ = std::fs::create_dir_all(dir);
+                    let rgba: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 0xFF]).collect();
+                    image::save_buffer(dir.join(format!("bar-{theme:?}-{dpi}.png")), &rgba, pw as u32, ph as u32, image::ColorType::Rgba8).unwrap();
+                }
+            }
+        }
     }
 }

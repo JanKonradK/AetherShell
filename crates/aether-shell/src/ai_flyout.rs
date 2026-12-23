@@ -255,17 +255,10 @@ pub fn toggle_at(anchor: &BarAnchor) {
 }
 
 fn open_at(anchor: aether_ui::Anchor) {
-    let shared = crate::app::shared();
-    if shared.game_focus() != crate::worker::GAME_FOCUS_NONE {
+    if crate::app::game_on_panel_monitor(anchor) {
         return;
     }
-    crate::control_center::hide();
-    crate::sound_flyout::hide();
-    crate::keyboard_flyout::hide();
-    crate::today::hide();
-    crate::quick_captures::hide();
-    crate::background_apps::hide();
-    crate::gaming_flyout::hide();
+    pop::hide_all_except("ai_flyout");
 
     with_state(|s| {
         s.focused = None;
@@ -310,17 +303,14 @@ fn render() {
         }
         let max_h = p.max_height_dip().unwrap_or(620.0).max(240.0);
         let view = AiView { ai: &ai, busy, now, focused: s.focused, scroll: s.scroll };
-        let (canvas, total_h) = build(&view, &tokens, p.mouse);
+        let (mut canvas, total_h) = build(&view, &tokens, p.mouse);
         s.content_h = total_h;
         let max_scroll = (total_h - max_h).max(0.0);
         if s.scroll > max_scroll {
             s.scroll = max_scroll;
-            let view = AiView { scroll: s.scroll, ..view };
-            let (canvas, _) = build(&view, &tokens, p.mouse);
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
-        } else {
-            p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
+            canvas = build(&AiView { scroll: s.scroll, ..view }, &tokens, p.mouse).0;
         }
+        p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
     });
 }
 
@@ -355,44 +345,28 @@ pub fn pump() {
             Input::Wheel(delta) => {
                 redraw |= with_state(|s| {
                     let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(620.0);
-                    let max_scroll = (s.content_h - max_h).max(0.0);
-                    if max_scroll <= 0.0 {
-                        return false;
-                    }
-                    let next = (s.scroll - (delta as f32 / 120.0) * ROW_H).clamp(0.0, max_scroll);
-                    let changed = (next - s.scroll).abs() > 0.5;
-                    s.scroll = next;
-                    changed
+                    pop::wheel_scroll(&mut s.scroll, delta, ROW_H, s.content_h, max_h)
                 })
                 .unwrap_or(false);
             }
-            Input::Key(vk) => {
-                const VK_UP: u16 = 0x26;
-                const VK_DOWN: u16 = 0x28;
-                const VK_RETURN: u16 = 0x0D;
-                const VK_SPACE: u16 = 0x20;
-                match vk {
-                    VK_UP | VK_DOWN => {
-                        redraw |= with_state(|s| {
-                            s.focused = Some(match s.focused {
-                                Some(0) => 1,
-                                _ => 0,
-                            });
-                            true
-                        })
-                        .unwrap_or(false);
-                    }
-                    VK_RETURN | VK_SPACE => {
-                        run = with_state(|s| match s.focused {
-                            Some(0) => Some(AiAction::Refresh),
-                            Some(1) => Some(AiAction::EditAccounts),
-                            _ => None,
-                        })
-                        .flatten();
-                    }
-                    _ => {}
+            Input::Key(vk) => match vk {
+                pop::VK_UP | pop::VK_DOWN => {
+                    redraw |= with_state(|s| {
+                        s.focused = Some(if s.focused == Some(0) { 1 } else { 0 });
+                        true
+                    })
+                    .unwrap_or(false);
                 }
-            }
+                pop::VK_RETURN | pop::VK_SPACE => {
+                    run = with_state(|s| match s.focused {
+                        Some(0) => Some(AiAction::Refresh),
+                        Some(1) => Some(AiAction::EditAccounts),
+                        _ => None,
+                    })
+                    .flatten();
+                }
+                _ => {}
+            },
             Input::Down(..) | Input::RightUp(..) | Input::Frame(_) | Input::Back => {}
         }
     }

@@ -191,6 +191,7 @@ impl ShadowHost {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
+        self.clear_cache();
     }
 
     fn clear_cache(&mut self) {

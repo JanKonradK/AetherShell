@@ -10,7 +10,7 @@ use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
     ISimpleAudioVolume,
 };
 use windows::Win32::System::Com::CLSCTX_ALL;
@@ -60,6 +60,27 @@ fn enumerate(dev: &IMMDevice) -> Result<Vec<Session>, String> {
 
 pub(crate) fn list(dev: &IMMDevice) -> Result<Vec<AudioSessionItem>, String> {
     Ok(finalize_sessions(enumerate(dev)?.into_iter().map(read).collect()))
+}
+
+/// Active or muted app sessions; system sounds are left out.
+pub(crate) fn playing(dev: &IMMDevice) -> Result<Vec<crate::AppSound>, String> {
+    Ok(enumerate(dev)?
+        .into_iter()
+        .filter(|s| s.pid != 0)
+        .filter_map(|s| {
+            // SAFETY: live interfaces on a COM-initialised thread.
+            let (active, muted, pct) = unsafe {
+                let vol = s.ctl.cast::<ISimpleAudioVolume>().ok()?;
+                let active = s.ctl.GetState().is_ok_and(|st| st == AudioSessionStateActive);
+                (active, vol.GetMute().is_ok_and(|m| m.as_bool()), vol.GetMasterVolume().map_or(0, scalar_to_pct))
+            };
+            if !active && !muted {
+                return None;
+            }
+            let exe = process_exe(s.pid).or_else(|| exe_from_session_id(&s.id))?;
+            Some(crate::AppSound { id: s.id, pid: s.pid, exe, muted, volume_pct: pct })
+        })
+        .collect())
 }
 
 fn read(s: Session) -> AudioSessionItem {

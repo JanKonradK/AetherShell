@@ -25,7 +25,6 @@ Use that space only while the user has no query.
 | Settings | Existing Launcher section, tokens and config store | One Widgets group, preview and reversible edits | The preview and launcher return the same rectangles. |
 | Hub, Today and Control Center | Existing source data, detailed views and commands | Share command availability and labels with the row | A timer or media change appears in both places. |
 | Bar and desktop Dock | Existing sizes, auto-hide, lock and opt-in behavior | Apply shared state and tooltip rules when these controls change | No new global shortcut, additional permanent band or idle animation. |
-| Files, Photos and Video | Content area, platform actions and current render limits | Check one toolbar and one context menu at a time after the launcher pilot | Compare selection, focus return and errors across apps. |
 
 Keep all Windows replacements off by default. The portable phone dock rule has no effect on the Windows Dock.
 Keep the launcher size, the user font, all themes and existing shortcut ownership. A broad visual rewrite would make regressions hard to isolate.
@@ -97,11 +96,10 @@ If necessary, increase the row height and remove trailing suggestions within the
 
 ## Widget catalog
 
-Start with two sources. Add the other two after the keyboard path and update behavior pass.
+Start with two sources. Add the third after the keyboard path and update behavior pass. (A Schedule card was dropped with the schedule feature.)
 
 | Widget | Small example | Primary action | Other states and commands |
 | --- | --- | --- | --- |
-| Schedule | Design review · 14:30 | Open `HubTab::Schedule` | Prefer a current event, then the next event. Show “All day” for an all-day event. Show “No upcoming events” for a valid empty result. |
 | Now playing | Night train · Pause | Send `ControlCommand::Media(MediaCmd::PlayPause)` if available | Check `NowPlaying::can`. Offer only supported Previous and Next actions. Without a session or playback control, show “Open Control Center” as the action. |
 | Focus | Focus · 18:42 | Start, pause or resume the existing timer | Reuse the [Today timer](../../crates/aether-shell/src/today.rs) operations. Show the phase. Keep Reset in the menu with confirmation. |
 | AI usage | 2 of 3 ready | Open `HubTab::AiUsage` | Reuse the same account counts as the bar. Distinguish stale data, a failed check and exhausted capacity. Require the existing opt-in. |
@@ -158,7 +156,7 @@ Proposed additive keys for `config.v3.toml` follow. This sample describes a conf
 ```toml
 [launcher_widgets]
 enabled = true
-items = [{ id = "schedule", weight = 1 }, { id = "now_playing", weight = 1 }]
+items = [{ id = "now_playing", weight = 1 }, { id = "focus", weight = 1 }]
 ```
 
 Keep unknown IDs on disk. Ignore unknown and duplicate entries in the view. Validate count and ratios on read.
@@ -172,12 +170,12 @@ Persist layout only. Keep titles, artwork, account details and other live data o
    Use `idle_entries` as the ordinary input. Keep the widget layout separate from the pin count.
    Give `current`, `current_menu`, `step_grid`, `execute_selected`, pointer dispatch and paint the same model.
    Prevent the admin shortcut from reaching widget commands.
-3. **Prove two cards.** Add Schedule and Now playing behind the off switch. Test with fixtures and live snapshots.
+3. **Prove two cards.** Add Now playing and Focus behind the off switch. Test with fixtures and live snapshots.
    Use [Control Center](../../crates/aether-shell/src/control_center.rs) for media capabilities and artwork.
    Extract a shared typed action for playback. Do not encode media commands as executable strings.
 4. **Deliver management with the pilot.** Add the searchable command, preview, keyboard operations, hide, undo and persistence.
    Check focus recovery and screen reader names, roles, state and actions. With no visible row, the baseline must still pass.
-5. **Add Focus and AI usage.** Reuse the timer and account state. Test four cards, large type, source shutdown and stale data.
+5. **Add AI usage.** Reuse the account state. Test three cards, large type, source shutdown and stale data.
    Extend the shared display rules to one related shell surface at a time. Record each difference in the component tests.
 6. **Release only after verification.** Update the user guide and shortcut list with shipped behavior. Keep the feature opt-in.
    For rollback, hide the row and stop widget updates. Preserve the layout for a later enable.

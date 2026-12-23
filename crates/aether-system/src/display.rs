@@ -460,18 +460,12 @@ pub struct HardwareSummary {
     pub device_name: String,
 }
 
-/// One-shot `sysinfo` read (no background refresh).
+/// One-shot Win32 hardware summary (zero `sysinfo` overhead).
 pub fn hardware_summary() -> HardwareSummary {
-    use sysinfo::{CpuRefreshKind, MemoryRefreshKind, RefreshKind, System};
-    let sys = System::new_with_specifics(
-        RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing()).with_memory(MemoryRefreshKind::nothing().with_ram()),
-    );
-    HardwareSummary {
-        cpu: sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
-        logical_cores: sys.cpus().len(),
-        ram_bytes: sys.total_memory(),
-        device_name: System::host_name().unwrap_or_default(),
-    }
+    let (cpu, _, _, logical_cores) = crate::metrics::cpu_static_info();
+    let ram_bytes = crate::metrics::read_memory_status().total_bytes;
+    let device_name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    HardwareSummary { cpu, logical_cores, ram_bytes, device_name }
 }
 
 #[cfg(test)]

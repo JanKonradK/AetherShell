@@ -127,10 +127,8 @@ const DISMISS_TRIES: u8 = 40;
 
 /// Preset buttons shown for one control.
 const MAX_PRESETS: usize = 5;
-/// Bitmap key spaces sharing one render target: store icons (small sequential ids) and media
-/// thumbnails (hashes with the top bit set) can never collide.
+/// Bitmap key space of store icons (small sequential ids) on the shared render target.
 const ICON_KEY: u64 = 0x4C49_0000_0000_0000;
-const THUMB_KEY: u64 = 1 << 63;
 /// `GetDriveTypeW` result for mapped network drives.
 const DRIVE_REMOTE: u32 = 4;
 /// Toast when Windows refuses to hand over the keyboard twice.
@@ -139,6 +137,7 @@ const FOCUS_REFUSED: &str = "Windows kept the keyboard in another app. Press the
 #[derive(Debug, Clone, PartialEq)]
 pub enum LaunchHit {
     InputBox,
+    Actions,
     Lock,
     Segment(AppsTab),
     Row(usize),
@@ -675,6 +674,9 @@ fn read_live(action: &LauncherAction) -> LiveControl {
 }
 
 pub fn shell_owned(action: &LauncherAction) -> bool {
+    if let LauncherAction::OpenSystemSetting(uri) = action {
+        return crate::settings_window::system_page(uri).is_some();
+    }
     matches!(
         action,
         LauncherAction::OpenHub(_)
@@ -684,19 +686,14 @@ pub fn shell_owned(action: &LauncherAction) -> bool {
             | LauncherAction::OpenTerminal { .. }
             | LauncherAction::OpenFileManager { .. }
             | LauncherAction::StartEverything
-            | LauncherAction::ObsToggleReplay
-            | LauncherAction::ObsSaveReplay
-            | LauncherAction::ObsToggleRecord
-            | LauncherAction::ObsToggleOverlay
-            | LauncherAction::ObsLaunch(_)
             | LauncherAction::VpnToggle(_)
             | LauncherAction::LaunchLocalSend
             | LauncherAction::RefreshAiUsage
-            | LauncherAction::RefreshCalendars
             | LauncherAction::SwitchAudioOutput(_)
             | LauncherAction::ToggleWinKey
             | LauncherAction::LensCapture
             | LauncherAction::LensColorPick
+            | LauncherAction::DisplaySettings
             | LauncherAction::OpenSettings
             | LauncherAction::ManageWidgets
             | LauncherAction::ToggleDock
@@ -728,19 +725,16 @@ fn primary_verb(action: &LauncherAction) -> &'static str {
     use LauncherAction as A;
     match action {
         A::FocusWindow(_) => "Switch to",
-        A::CopyText(_) | A::CopyMediaFile(_) => "Copy",
-        A::ConvertMedia { .. } => "Convert",
+        A::CopyText(_) => "Copy",
         A::KillProcess(_) => "End process",
+        A::RunCommand(cmd) if aether_launcher::GameCommand::parse(cmd).is_some() => "Open",
         A::RunCommand(_) | A::RunDebloat => "Run",
         A::AdjustMouseScroll(_) | A::AdjustMouseSpeed(_) | A::SetDisplayRefresh { .. } => "Apply",
         A::ToggleEnhancePointerPrecision
         | A::ToggleWindowsTheme
         | A::ToggleDock
         | A::ToggleWinKey
-        | A::VpnToggle(_)
-        | A::ObsToggleReplay
-        | A::ObsToggleRecord
-        | A::ObsToggleOverlay => "Toggle",
+        | A::VpnToggle(_) => "Toggle",
         _ => "Open",
     }
 }
@@ -934,7 +928,13 @@ fn build_full(v: &LauncherView<'_>, mouse: Option<(f32, f32)>) -> (Canvas<Launch
 
 /// Glyph, borderless input, mode chip and the trailing 28 DIP lock. Returns the text area.
 fn draw_search_bar(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) -> Rect {
-    let (pal, t) = (c.pal, v.tokens);
+    let t = v.tokens;
+    let pal = if t.theme == aether_types::ThemeName::Hearth {
+        let paper = aether_types::HEARTH_PAPER;
+        let field = Rect::new(8., 7., WIDTH - 16., SEARCH_H - 14.);
+        c.fill(field, clamp_radius(t.corner_radius, field), paper.panel_bg);
+        paper
+    } else { c.pal };
     c.text(Rect::new(18.0, 0.0, 20.0, SEARCH_H), "\u{E721}", Font::Icon, pal.muted, Align::Center);
 
     let lock = Rect::new(676.0, 14.0, 28.0, 28.0);
@@ -946,6 +946,23 @@ fn draw_search_bar(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) -> Rect {
     c.hit(lock, LaunchHit::Lock);
 
     let mut right = lock.x - 8.0;
+    if v.view() == View::Results && v.fresh && v.items.get(v.selected).is_some() {
+        let key_w = (v.measure)("Ctrl K", Font::Tiny).ceil() + 14.0;
+        let name_w = (v.measure)("Actions", Font::Small).ceil() + 2.0;
+        let w = name_w + key_w + 26.0;
+        let button = Rect::new(right - w, 12.0, w, 32.0);
+        let hot = c.hovered(&button);
+        if hot {
+            c.fill(button, 8.0, pal.pill_hover);
+        }
+        let label = Rect::new(button.x + 8.0, button.y, name_w, button.h);
+        c.text(label, "Actions", Font::Small, if hot { pal.text } else { pal.muted }, Align::Left);
+        let key = Rect::new(label.right() + 8.0, button.y + 6.0, key_w, 20.0);
+        c.fill(key, 5.0, if hot { pal.bar_bg } else { pal.pill_bg });
+        c.text(key, "Ctrl K", Font::Tiny, pal.text, Align::Center);
+        c.hit(button, LaunchHit::Actions);
+        right = button.x - 8.0;
+    }
     if let Some(label) = spotlight::mode_chip(v.query, v.clip_mode, v.cfg) {
         let w = ((v.measure)(&label, Font::Small).ceil() + 16.0).clamp(28.0, 120.0);
         let chip = Rect::new(right - w, 17.0, w, 22.0);
@@ -1167,65 +1184,28 @@ fn file_rows(path: &str) -> Vec<(&'static str, String)> {
     rows
 }
 
-/// Conversions offered for an image, as `(label, worker format)`.
-fn media_formats(path: &str) -> Vec<(&'static str, &'static str)> {
-    let mut out: Vec<_> = aether_launcher::media::convert_formats(path)
-        .map(|f| match f {
-            "png" => ("PNG", f),
-            "jpg" => ("JPG", f),
-            _ => ("WebP", f),
-        })
-        .collect();
-    // Only formats with transparency have a background to flatten.
-    let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if matches!(ext.as_str(), "png" | "webp") {
-        let at = out.len().min(1);
-        out.insert(at, ("White-BG", "white_jpg"));
-    }
-    out
-}
-
-fn format_label(format: &str) -> &str {
-    match format {
-        "png" => "PNG",
-        "jpg" | "jpeg" => "JPG",
-        "white_jpg" => "JPG on white background (White-BG)",
-        "webp" => "WebP (lossless)",
-        other => other,
-    }
-}
-
-fn media_presets(path: &str) -> Vec<Preset> {
-    media_formats(path)
-        .into_iter()
-        .map(|(label, format)| Preset {
-            label: label.into(),
-            action: LauncherAction::ConvertMedia { path: path.into(), format: format.into() },
-            current: false,
-        })
-        .collect()
-}
-
 /// `None` for actions without a dedicated preview.
 fn preview_spec(item: &LauncherItem, live: &LiveControl, cfg: &Config) -> Option<PreviewSpec> {
     use LauncherAction as A;
     let on_off = |on: bool| if on { "On" } else { "Off" };
     let spec = match &item.action {
         A::OpenSettings => PreviewSpec {
-            rows: vec![("Target", "AetherShell Settings".into()), ("Scope", "Appearance, bar, dock, media".into())],
+            rows: vec![("Target", "Snow Settings".into()), ("Scope", "Appearance, bar, dock, media".into())],
             note: "Opens the Settings window",
             enter: "Open",
             presets: Vec::new(),
         },
         A::OpenSystemSetting(uri) => {
+            let snow = crate::settings_window::system_page(uri).is_some();
             let kind = match uri.rsplit_once('.') {
+                _ if snow => "Snow Settings",
                 Some((_, "cpl")) => "Control Panel applet",
                 Some((_, "msc")) => "Management console",
                 _ => "Windows Settings page",
             };
             PreviewSpec {
                 rows: vec![("Target", uri.clone()), ("Type", kind.into())],
-                note: "Opens in Windows, changes nothing",
+                note: if snow { "Opens in Snow" } else { "Opens in Windows, changes nothing" },
                 enter: "Open",
                 presets: Vec::new(),
             }
@@ -1328,18 +1308,6 @@ fn preview_spec(item: &LauncherItem, live: &LiveControl, cfg: &Config) -> Option
             let rows = if target.contains("://") { vec![("Launch URI", target.clone())] } else { file_rows(target) };
             PreviewSpec { rows, note: "Starts the game", enter: "Launch", presets: Vec::new() }
         }
-        A::CopyMediaFile(path) => PreviewSpec {
-            rows: [file_rows(path), vec![("Action", "Copy file to clipboard".into())]].concat(),
-            note: "Ready to paste anywhere",
-            enter: "Copy",
-            presets: media_presets(path),
-        },
-        A::ConvertMedia { path, format } => PreviewSpec {
-            rows: [file_rows(path), vec![("Convert to", format_label(format).into())]].concat(),
-            note: "The original file is kept",
-            enter: "Convert",
-            presets: media_presets(path),
-        },
         A::ToggleDock => PreviewSpec {
             rows: vec![
                 ("Hotkey", cfg.dock.hotkey.clone()),
@@ -1397,19 +1365,6 @@ fn draw_spec(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>, r: Rect, item: &La
         for (i, p) in presets.iter().enumerate() {
             let br = Rect::new(r.x + i as f32 * (bw + gap), y, bw, 30.0);
             button(c, t, br, &p.label, Font::Small, pal.text, p.current, LaunchHit::Preset(p.action.clone()));
-        }
-        y += 30.0 + 12.0;
-    }
-
-    // Thumbnail in whatever room is left, aspect preserved and never upscaled.
-    let thumb = media_path(&item.action).map(thumb_id);
-    if let Some((id, bmp)) = thumb.and_then(|id| v.icons.get(&id).map(|b| (id, b))) {
-        let (bw, bh) = (bmp.width as f32, bmp.height as f32);
-        let scale = (r.w / bw).min((r.bottom() - y) / bh).min(1.0);
-        if bh * scale >= 24.0 {
-            let (dw, dh) = (bw * scale, bh * scale);
-            let rect = Rect::new(r.x + (r.w - dw) * 0.5, y, dw, dh);
-            c.push(Cmd::BitmapRounded { rect, radius: clamp_radius(t.pill_radius, rect), path: id });
         }
     }
 }
@@ -1566,6 +1521,12 @@ impl MenuModel {
         self.push(label, shortcut, glyph, danger, MenuCmd::Run { title: title.into(), action });
     }
 
+    fn game_rows(&mut self, title: &str, rows: &[(String, LauncherAction)]) {
+        for (label, action) in rows {
+            self.run(label.as_str(), None, title, action.clone());
+        }
+    }
+
     /// Pin or Unpin `action` (hidden when the grid is full or the item cannot be pinned).
     fn pin_row(&mut self, action: &LauncherAction, cfg: &Config) {
         if start_deck::is_pinned(cfg, action) {
@@ -1601,13 +1562,27 @@ impl MenuModel {
     }
 }
 
+/// Other ways to start the game `item` stands for; empty for everything else.
+fn game_rows(item: &LauncherItem) -> Vec<(String, LauncherAction)> {
+    let target = match &item.action {
+        LauncherAction::LaunchGame(target) => {
+            // Spotlight names a game by its executable or store link.
+            return crate::worker::game_choices_of_target(app::shared(), target);
+        }
+        LauncherAction::LaunchApp { path, args: None } => path,
+        _ => return Vec::new(),
+    };
+    crate::worker::game_choices(app::shared(), Some(target), &[])
+}
+
 /// App context menu: Open · Run as administrator · Pin · Dock · Open file location · Uninstall.
 /// Rows with no effect on packaged (Store / MSIX) apps are hidden.
-fn app_menu(title: &str, path: &str, cfg: &Config) -> MenuModel {
+fn app_menu(title: &str, path: &str, cfg: &Config, game: &[(String, LauncherAction)]) -> MenuModel {
     let mut m = MenuModel::default();
     let win32 = !aether_launcher::is_packaged_target(path);
     let launch = LauncherAction::LaunchApp { path: path.into(), args: None };
     m.run("Open", Some("Enter"), title, launch.clone());
+    m.game_rows(title, game);
     if win32 {
         let admin = LauncherAction::LaunchAppAdmin { path: path.into() };
         m.run("Run as administrator", Some("Ctrl+Shift+Enter"), title, admin);
@@ -1631,9 +1606,10 @@ fn app_menu(title: &str, path: &str, cfg: &Config) -> MenuModel {
 
 /// Apps get [`app_menu`]; everything else: primary and secondary actions, pinning, then anything
 /// destructive.
-fn row_menu(item: &LauncherItem, cfg: &Config) -> MenuModel {
+/// `game`: rows of [`game_rows`], placed right below Open.
+fn row_menu(item: &LauncherItem, cfg: &Config, game: &[(String, LauncherAction)]) -> MenuModel {
     if let LauncherAction::LaunchApp { path, args: None } = &item.action {
-        return app_menu(&item.title, path, cfg);
+        return app_menu(&item.title, path, cfg, game);
     }
     let mut m = MenuModel::default();
     let mut danger = Vec::new();
@@ -1647,6 +1623,9 @@ fn row_menu(item: &LauncherItem, cfg: &Config) -> MenuModel {
             danger.push((label, shortcut, action));
         } else {
             m.run(label, shortcut, &item.title, action);
+        }
+        if i == 0 {
+            m.game_rows(&item.title, game);
         }
     }
     m.separator();
@@ -1752,7 +1731,7 @@ fn shell_menu(cfg: &Config) -> MenuModel {
 pub fn create() -> windows::core::Result<HWND> {
     let hwnd = app::create_window(
         w!("AetherShellLauncher"),
-        w!("AetherShell Launcher"),
+        w!("Snow Launcher"),
         WS_EX_LAYERED | WS_EX_TOOLWINDOW,
         Some(wndproc),
     )?;
@@ -1856,16 +1835,8 @@ pub fn window_items(windows: &[PickerWindow], query: &str) -> Vec<LauncherItem> 
 /// Brings the picked window forward: it becomes the window the launcher yields focus to.
 fn focus_window(raw: isize) {
     let target = HWND(raw as *mut _);
-    // SAFETY: liveness / show-state queries of a user window; restoring while we still hold the
-    // foreground (a minimized window must come back before it can take the focus).
-    let alive = unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, SW_RESTORE};
-        let alive = IsWindow(Some(target)).as_bool();
-        if alive && IsIconic(target).as_bool() {
-            let _ = ShowWindow(target, SW_RESTORE);
-        }
-        alive
-    };
+    // SAFETY: query only. The shared Dock path restores asynchronously after dismissal.
+    let alive = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(target)).as_bool() };
     if !alive {
         // Closed since the picker opened: refresh the list instead.
         open_windows_picker();
@@ -2016,7 +1987,7 @@ fn show_mode(mode: LauncherMode, prefix: &str) {
     let foreground = unsafe { GetForegroundWindow() };
     let w_all = app::windows();
     let hwnd = w_all.launcher;
-    let is_own = [w_all.bar, hwnd, w_all.overlay].contains(&foreground)
+    let is_own = [w_all.bar, hwnd].contains(&foreground)
         || app::fg_class(foreground, hwnd).class == FgClass::OwnMenu;
     let animate = app::animations();
     let phys_w = appbar::scale_px(WIDTH, mon.dpi);
@@ -2461,7 +2432,7 @@ fn current_menu(cfg: &Config) -> Option<(MenuModel, Rect)> {
                 Rect::new(list.x, y, list.w, ROW_H)
             }
         };
-        Some((row_menu(&item, cfg), rect))
+        Some((row_menu(&item, cfg, &game_rows(&item)), rect))
     })
     .flatten()
 }
@@ -2743,7 +2714,7 @@ pub fn launched() {
         with_app(|a| {
             // Whatever ran may have changed the previewed OS value.
             a.launcher.live_for = None;
-            a.launcher.toast = Some(Toast::new(if ok { Ok(msg.clone()) } else { Err(msg.clone()) }));
+            a.launcher.toast = (!msg.is_empty()).then(|| Toast::new(if ok { Ok(msg.clone()) } else { Err(msg.clone()) }));
         });
         paint();
     } else if !msg.is_empty() {
@@ -2877,25 +2848,6 @@ fn icon_bitmap(icon: &CachedIcon) -> BitmapData {
     BitmapData { key: ICON_KEY | icon.id, width: icon.width, height: icon.height, bgra: icon.bgra.clone() }
 }
 
-fn media_path(action: &LauncherAction) -> Option<&str> {
-    match action {
-        LauncherAction::CopyMediaFile(path) | LauncherAction::ConvertMedia { path, .. } => Some(path),
-        _ => None,
-    }
-}
-
-/// Key of a media thumbnail inside an [`IconMap`]; `|` cannot occur in a path.
-fn thumb_id(path: &str) -> String {
-    format!("thumb|{path}")
-}
-
-fn thumb_bitmap_key(path: &str, mtime: u64) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (path, mtime).hash(&mut h);
-    h.finish() | THUMB_KEY
-}
-
 /// Translates the scene, splicing icon bitmaps in at their draw position so clips still apply and
 /// overlays stay on top. Pixels are shared, never copied.
 fn compose_ui_cmds(cmds: &[Cmd], icons: &HashMap<String, BitmapData>) -> Vec<UiCmd> {
@@ -2955,11 +2907,8 @@ pub fn paint() {
         let (idle, glance) = if let (Some(row), Some(d)) = (&row, &data) {
             (row.fit(l.idle_cached(&cfg).to_vec()).into(), d.glance(row))
         } else if view_kind == View::Deck {
-            let sh = app::shared();
-            let now = chrono::Utc::now().timestamp();
-            // One lock at a time (never both held).
-            let (sched, ai) = (sh.schedule.lock().clone(), sh.ai.lock().clone());
-            let glance = start_deck::glance(&sched, &ai, now);
+            let ai = app::shared().ai.lock().clone();
+            let glance = start_deck::glance(&ai);
             (l.idle_cached(&cfg), glance)
         } else {
             (std::sync::Arc::from(Vec::new()), None)
@@ -2980,16 +2929,6 @@ pub fn paint() {
                 icons.insert(path, icon_bitmap(&icon));
             }
         }
-        let media = l.items.get(l.selected).filter(|_| view_kind == View::Results).and_then(|i| media_path(&i.action));
-        if let Some(path) = media {
-            let library = app::shared().media.lock().clone();
-            if let Some(m) = library.iter().find(|m| m.path == path && m.thumb_width > 0 && m.thumb_height > 0) {
-                let key = thumb_bitmap_key(&m.path, m.modified_epoch);
-                let bgra = m.thumb_bgra.clone();
-                icons.insert(thumb_id(path), BitmapData { key, width: m.thumb_width, height: m.thumb_height, bgra });
-            }
-        }
-
         let cursor = l.input.cursor();
         let prefix_w = measure_prefix(l.input.text(), cursor, Font::Input);
         let box_w = l.input_rect.w.max(300.0);
@@ -3310,7 +3249,9 @@ pub fn run_shell_action(action: LauncherAction) {
     match action {
         LauncherAction::OpenHub(tab) => crate::app::open_hub_tab(tab),
         LauncherAction::OpenConfig => app::open_config(),
+        LauncherAction::OpenSystemSetting(uri) => { crate::settings_window::open_page(&uri); }
         LauncherAction::OpenSettings => crate::settings_window::open(),
+        LauncherAction::DisplaySettings => crate::settings_window::open_section("displays"),
         LauncherAction::ManageWidgets => crate::settings_window::open_section("launcher"),
         LauncherAction::ReloadConfig => app::reload_config(),
         LauncherAction::RunDebloat => app::run_debloat_preview(),
@@ -3321,11 +3262,6 @@ pub fn run_shell_action(action: LauncherAction) {
             app::shared().run_shell(move || {
                 aether_files::open_terminal(&term, cwd.as_deref(), admin).map(|_| "Terminal opened".into())
             });
-        }
-        // v6.0-M2: folder results open in Aether Files when `apps.files_internal` (an explicit
-        // manager still wins).
-        LauncherAction::OpenFileManager { manager: None, path } if app::config().apps.files_internal => {
-            app::open_folder_or_files(std::path::Path::new(&path));
         }
         LauncherAction::OpenFileManager { manager, path } => {
             if let Some(m) = &manager {
@@ -3344,14 +3280,6 @@ pub fn run_shell_action(action: LauncherAction) {
         }
         LauncherAction::LensCapture => app::launch_lens("--lens"),
         LauncherAction::LensColorPick => app::launch_lens("--pick"),
-        LauncherAction::ObsToggleOverlay => crate::overlay_window::toggle(),
-        LauncherAction::ObsToggleRecord => app::obs_toggle_record(true),
-        LauncherAction::ObsToggleReplay => app::obs_toggle_replay(true),
-        LauncherAction::ObsSaveReplay => app::obs_save_replay(true),
-        LauncherAction::ObsLaunch(prof) => {
-            app::shared().record_app_use("obs64.exe".into(), 2);
-            app::obs_launch(prof, None, true);
-        }
         LauncherAction::VpnToggle(id) => app::toggle_vpn(id, true),
         LauncherAction::LaunchLocalSend => {
             let exe = app::config().localsend_exe.clone();
@@ -3359,7 +3287,6 @@ pub fn run_shell_action(action: LauncherAction) {
             app::shared().run_shell(move || aether_connectivity::launch_localsend(&exe).map(|_| "LocalSend opened".into()));
         }
         LauncherAction::RefreshAiUsage => app::shared().refresh_ai(),
-        LauncherAction::RefreshCalendars => app::shared().sync_calendars(true),
         LauncherAction::SwitchAudioOutput(id) => app::switch_audio(id, true),
         LauncherAction::StartEverything => {
             app::shared().request_file_reindex();
@@ -3799,6 +3726,7 @@ fn dispatch_click(hwnd: HWND, hit: LaunchHit, x: f32, _y: f32, double_click: boo
             start_caret(hwnd);
             paint();
         }
+        LaunchHit::Actions => open_actions(),
         LaunchHit::Lock => toggle_lock(),
         LaunchHit::Segment(tab) => set_tab(tab),
         hit @ (LaunchHit::Row(_)
@@ -3926,6 +3854,7 @@ fn rbutton_down(x: f32, y: f32) {
             paint();
             current_menu(&cfg).map(|(model, _)| model)
         }
+        Some(LaunchHit::Actions) => return open_actions(),
         Some(LaunchHit::FooterPower) => Some(footer::power_menu(power_ui::caps())),
         Some(LaunchHit::FooterWindows) => Some(footer::windows_menu()),
         Some(LaunchHit::InputBox) => None,
@@ -4390,6 +4319,14 @@ mod tests {
         }
 
         fn build(&self) -> (Canvas<LaunchHit>, Rect) {
+            self.build_measured(&measure, &measure_prefix)
+        }
+
+        fn build_measured(
+            &self,
+            measure: &dyn Fn(&str, Font) -> f32,
+            measure_prefix: &dyn Fn(&str, usize, Font) -> f32,
+        ) -> (Canvas<LaunchHit>, Rect) {
             let tokens = DesignTokens::from_config(&self.cfg);
             let row = self.row();
             let entries = idle_entries(&self.cfg, &self.items);
@@ -4432,8 +4369,8 @@ mod tests {
                 confirm: self.confirm.as_ref(),
                 toast: self.toast,
                 user: USER,
-                measure: &measure,
-                measure_prefix: &measure_prefix,
+                measure,
+                measure_prefix,
                 tokens: &tokens,
                 icons: &self.icons,
                 live: &self.live,
@@ -4611,7 +4548,7 @@ mod tests {
         let game = window_actions(true);
         assert!(game.iter().all(|(_, _, a)| matches!(a, W::ToggleTopmost | W::Center)), "{game:?}");
         let item = window_items(&[PickerWindow { hwnd: 77, app: "notes".into(), title: "Notes".into() }], "")[0].clone();
-        let m = row_menu(&item, &Config::default());
+        let m = row_menu(&item, &Config::default(), &[]);
         assert!(m.cmds.iter().any(|c| matches!(c, MenuCmd::Window(77, W::Center))));
         assert!(m.cmds.iter().any(|c| matches!(c, MenuCmd::Window(77, W::ToggleTopmost))));
     }
@@ -4666,6 +4603,7 @@ mod tests {
         matches!(
             h,
             LaunchHit::InputBox
+                | LaunchHit::Actions
                 | LaunchHit::Lock
                 | LaunchHit::Segment(_)
                 | LaunchHit::Glance(_)
@@ -4988,6 +4926,39 @@ mod tests {
     }
 
     #[test]
+    fn native_display_search_actions() {
+        let mut items = aether_launcher::commands::search_with_home("displays", false, "");
+        items.sort_by_key(|i| std::cmp::Reverse(i.score));
+        assert_eq!(items[0].action, LauncherAction::DisplaySettings);
+        let f = Fixture { query: "displays", ..Fixture::selecting(items, 0) };
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let tokens = DesignTokens::from_config(&f.cfg);
+        let (c, _) = f.build_measured(
+            &|s, font| gfx.measure(&tokens, s, d2d::map_font(font)),
+            &|s, idx, font| gfx.measure_prefix(&tokens, s, idx, d2d::map_font(font)),
+        );
+        assert_clean_hits(&c);
+        assert!(texts(&c).contains(&"Actions"));
+        assert!(texts(&c).contains(&"Open"));
+        if let Some(dir) = std::env::var_os("AETHER_DISPLAY_PROOFS") {
+            let mut surf = aether_ui::present::RetainedSurface::default();
+            let cmds = compose_ui_cmds(&c.cmds, &f.icons);
+            let px = (WIDTH as i32, HEIGHT as i32);
+            surf.render(&gfx, px, 96, &tokens, tokens.palette.panel_bg, &cmds, None).unwrap();
+            d2d::save_review_image(&surf, px, std::path::Path::new(&dir).join("spotlight.png"));
+        }
+    }
+
+    #[test]
+    fn search_offers_the_same_actions_as_the_keyboard() {
+        let (c, _) = Fixture::selecting(apps(8), 0).build();
+        assert_clean_hits(&c);
+        assert!(texts(&c).contains(&"Ctrl K"));
+        assert!(c.hits.iter().any(|h| h.1 == LaunchHit::Actions));
+        assert!(!Fixture::default().build().0.hits.iter().any(|h| h.1 == LaunchHit::Actions));
+    }
+
+    #[test]
     fn selection_is_a_fill_never_bold() {
         for selected in [0, 3, 7] {
             let (c, _) = Fixture::selecting(apps(12), selected).build();
@@ -5043,9 +5014,10 @@ mod tests {
         assert!(shell_owned(&LauncherAction::ToggleWinKey));
         assert!(shell_owned(&LauncherAction::OpenHub(HubTab::Metrics)));
         assert!(shell_owned(&LauncherAction::OpenSettings));
+        assert!(shell_owned(&LauncherAction::DisplaySettings));
         assert!(shell_owned(&LauncherAction::ToggleDock));
         assert!(!shell_owned(&LauncherAction::OpenUrl("https://example.com".into())));
-        for item in control_items().iter().chain(&media_items()) {
+        for item in control_items().iter() {
             assert!(!shell_owned(&item.action), "{:?}", item.action);
             assert!(!needs_confirmation(&item.action), "{:?}", item.action);
         }
@@ -5065,18 +5037,9 @@ mod tests {
         .into()
     }
 
-    fn media_items() -> Vec<LauncherItem> {
-        let path = r"D:\Shots\boss.png".to_string();
-        vec![
-            make_item("boss.png", LauncherCategory::Media, LauncherAction::CopyMediaFile(path.clone())),
-            make_item("Convert", LauncherCategory::Media, LauncherAction::ConvertMedia { path, format: "webp".into() }),
-        ]
-    }
-
     /// One item per dedicated preview plus generic ones.
     fn all_items() -> Vec<LauncherItem> {
         let mut items = control_items();
-        items.extend(media_items());
         items.extend([
             make_item("Settings", LauncherCategory::Settings, LauncherAction::OpenSettings),
             make_item("Wi-Fi", LauncherCategory::Settings, LauncherAction::OpenSystemSetting("ms-settings:network-wifi".into())),
@@ -5149,13 +5112,17 @@ mod tests {
 
     #[test]
     fn lock_is_muted_at_rest_and_accent_when_locked() {
-        for locked in [false, true] {
-            let f = Fixture { locked, ..Fixture::selecting(apps(1), 0) };
-            let (c, _) = f.build();
-            let (glyph, ink) = if locked { ("\u{E840}", c.pal.accent) } else { ("\u{E718}", c.pal.muted) };
-            let (rect, _, color) = text_cmd(&c, glyph);
-            assert_eq!((rect, color), (Rect::new(676.0, 14.0, 28.0, 28.0), ink));
-            assert!(c.hits.iter().any(|(r, h)| *h == LaunchHit::Lock && *r == rect));
+        for &theme in aether_types::ThemeName::all() {
+            for locked in [false, true] {
+                let mut f = Fixture { locked, ..Fixture::selecting(apps(1), 0) };
+                f.cfg.theme = theme;
+                let (c, _) = f.build();
+                let p = if theme == aether_types::ThemeName::Hearth { aether_types::HEARTH_PAPER } else { c.pal };
+                let (glyph, ink) = if locked { ("\u{E840}", p.accent) } else { ("\u{E718}", p.muted) };
+                let (rect, _, color) = text_cmd(&c, glyph);
+                assert_eq!((rect, color), (Rect::new(676.0, 14.0, 28.0, 28.0), ink));
+                assert!(c.hits.iter().any(|(r, h)| *h == LaunchHit::Lock && *r == rect));
+            }
         }
     }
 
@@ -5304,7 +5271,7 @@ mod tests {
         let (c, _) = f.build();
         let all = texts(&c);
         assert!(all.contains(&"SD") && all.contains(&USER));
-        assert!(all.contains(&"Windows") && all.contains(&"Aether") && all.contains(&"Power"));
+        assert!(all.contains(&"System") && all.contains(&"Snow") && all.contains(&"Power"));
         for want in [LaunchHit::FooterWindows, LaunchHit::FooterAether, LaunchHit::FooterPower] {
             assert!(c.hits.iter().any(|(r, h)| *h == want && r.y >= FOOTER_Y), "{want:?}");
         }
@@ -5420,18 +5387,15 @@ mod tests {
         assert!(row(&spec(&controls[5]), "Parameter").is_some_and(|p| p.ends_with("DISPLAY2")));
 
         for (item, enter, label, value) in [
-            (9, "Open", "Target", "ms-settings:network-wifi"),
-            (10, "Launch", "Launch URI", "steam://rungameid/1"),
-            (7, "Convert", "Convert to", "WebP (lossless)"),
-            (6, "Copy", "File", "boss.png"),
-            (6, "Copy", "Folder", r"…\Shots"),
-            (11, "Toggle", "Hotkey", "Win+Alt+D"),
+            (7, "Open", "Target", "ms-settings:network-wifi"),
+            (8, "Launch", "Launch URI", "steam://rungameid/1"),
+            (9, "Toggle", "Hotkey", "Win+Alt+D"),
         ] {
             let s = spec(&all_items()[item]);
             assert_eq!(s.enter, enter);
             assert_eq!(row(&s, label).as_deref(), Some(value));
         }
-        assert!(preview_spec(&all_items()[12], &LiveControl::Unknown, &cfg).is_none());
+        assert!(preview_spec(&all_items()[10], &LiveControl::Unknown, &cfg).is_none());
     }
 
     #[test]
@@ -5461,20 +5425,6 @@ mod tests {
         assert_eq!(s.presets.len(), MAX_PRESETS);
         for p in &s.presets {
             assert!(matches!(&p.action, LauncherAction::SetDisplayRefresh { device, .. } if device == r"\\.\DISPLAY2"));
-        }
-    }
-
-    #[test]
-    fn media_presets_use_formats_the_converter_accepts() {
-        let formats = |p: &str| media_formats(p).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
-        assert_eq!(formats(r"D:\a.png"), ["JPG", "White-BG", "WebP"]);
-        assert_eq!(formats(r"D:\a.webp"), ["PNG", "White-BG", "JPG"]);
-        assert_eq!(formats(r"D:\a.JPEG"), ["PNG", "WebP"]);
-        assert!(formats(r"D:\a.mkv").is_empty());
-        for (_, f) in media_formats(r"D:\a.png") {
-            // Names understood by `aether_media`.
-            assert!(["png", "jpg", "white_jpg", "webp"].contains(&f), "{f}");
-            assert_ne!(format_label(f), f);
         }
     }
 
@@ -5543,7 +5493,7 @@ mod tests {
 
     #[test]
     fn widget_row_shows_only_for_a_raw_empty_query_without_composition() {
-        let ids = [WidgetId::Schedule, WidgetId::Focus];
+        let ids = [WidgetId::NowPlaying, WidgetId::Focus];
         let mut f = Fixture { cfg: widget_cfg(&ids), items: apps(9), ..Default::default() };
         assert_eq!(widget_hits(&f.build().0), ids);
         // What the plain deck draws, with no trace of the row.
@@ -5596,7 +5546,7 @@ mod tests {
 
     #[test]
     fn a_selected_widget_is_the_only_highlight() {
-        let ids = [WidgetId::Schedule, WidgetId::Focus];
+        let ids = [WidgetId::NowPlaying, WidgetId::Focus];
         let mut f = Fixture { cfg: widget_cfg(&ids), items: apps(9), ..Default::default() };
         assert!(strokes(&f.build().0).is_empty(), "no outline at rest");
         f.widget_sel = Some(WidgetId::Focus);
@@ -5606,7 +5556,7 @@ mod tests {
         assert_eq!(strokes(&c).len(), 1, "keyboard outline");
         assert_eq!(fills(&c, c.pal.pill_hover), [rect], "the card and no ordinary entry");
         // Between two cards the outline moves with the pill.
-        let from = row.rect_of(WidgetId::Schedule).unwrap();
+        let from = row.rect_of(WidgetId::NowPlaying).unwrap();
         f.pill = Some(Rect { x: (from.x + rect.x) * 0.5, ..rect });
         let (c, _) = f.build();
         assert_eq!(strokes(&c).len(), 1);
@@ -5615,17 +5565,16 @@ mod tests {
 
     #[test]
     fn glance_never_repeats_a_visible_card() {
-        let now = 1_700_000_000;
-        let event = aether_types::CalendarEvent { title: "Standup".into(), start_epoch: now + 600, end_epoch: now + 1200, ..Default::default() };
-        let schedule = aether_types::ScheduleSnapshot { next_event: Some(event), ..Default::default() };
-        let data = WidgetData { schedule: schedule.into(), now, has_calendars: true, ..Default::default() };
+        let spent = aether_types::AiAccountUsage { error: Some("limit".into()), ..Default::default() };
+        let ai = aether_types::AiUsageSnapshot { accounts: vec![spent], ..Default::default() };
+        let data = WidgetData { ai: ai.into(), now: 1_700_000_000, has_ai_accounts: true, ..Default::default() };
         let footer = |ids: &[WidgetId]| {
             let mut f = Fixture { cfg: widget_cfg(ids), items: apps(9), widgets: data.clone(), ..Default::default() };
             f.glance = data.glance(&f.row().unwrap());
-            f.build().0.hits.iter().any(|(_, h)| matches!(h, LaunchHit::Glance(HubTab::Schedule)))
+            f.build().0.hits.iter().any(|(_, h)| matches!(h, LaunchHit::Glance(HubTab::AiUsage)))
         };
-        assert!(!footer(&[WidgetId::Schedule, WidgetId::Focus]));
-        assert!(footer(&[WidgetId::Focus]), "kept while no card shows the event");
+        assert!(!footer(&[WidgetId::AiUsage, WidgetId::Focus]));
+        assert!(footer(&[WidgetId::Focus]), "kept while no card shows the fleet");
     }
 
     #[test]
@@ -5673,7 +5622,7 @@ mod tests {
     #[test]
     fn a_flipped_page_never_leaves_the_selection_off_screen() {
         let mut cfg = widget_cfg(&WidgetId::ALL);
-        cfg.typography.base_font_size = 20.0;
+        (cfg.typography.base_font_size, cfg.typography.ui_scale) = (18.0, 1.35);
         let mut l = widget_launcher(&cfg);
         let row = l.widget_row(&cfg).unwrap();
         assert!(row.layout.page_count > 1, "large text pages the row: {:?}", row.layout);
@@ -5732,7 +5681,7 @@ mod tests {
         // 1 Hz only while the countdown runs on screen.
         let row = |ids: &[WidgetId]| Fixture { cfg: widget_cfg(ids), ..Default::default() }.row().unwrap();
         assert!(focus(true).ticks(&row(&[WidgetId::Focus])));
-        assert!(!focus(false).ticks(&row(&[WidgetId::Focus])) && !focus(true).ticks(&row(&[WidgetId::Schedule])));
+        assert!(!focus(false).ticks(&row(&[WidgetId::Focus])) && !focus(true).ticks(&row(&[WidgetId::AiUsage])));
     }
 
     #[test]
@@ -5820,9 +5769,9 @@ mod tests {
 
     #[test]
     fn app_menu_offers_the_full_win32_set() {
-        let mut cfg = Config::default();
+        let mut cfg = Config { preferred_file_manager: "explorer.exe".into(), ..Config::default() };
         let item = app_item("Foo", r"C:\Start\Foo.lnk");
-        let m = row_menu(&item, &cfg);
+        let m = row_menu(&item, &cfg, &[]);
         assert_menu_ids(&m);
         assert_eq!(labels(&m), ["Open", "Run as administrator", "Pin", "Add to Dock", "Open file location", "-", "Uninstall"]);
         let admin = LauncherAction::LaunchAppAdmin { path: r"C:\Start\Foo.lnk".into() };
@@ -5833,19 +5782,37 @@ mod tests {
         cfg.app_menu.pinned.push(start_deck::key_ref(r"C:\Start\Foo.lnk"));
         cfg.dock.pin_apps.push(r"c:\start\foo.LNK".into());
         cfg.preferred_file_manager = r"C:\Tools\Files.exe".into();
-        let l = labels(&row_menu(&item, &cfg));
+        let l = labels(&row_menu(&item, &cfg, &[]));
         assert_eq!(l[2..5], ["Unpin", "Remove from Dock", "Open in Files"]);
 
         // A full grid has no room, so pinning would have no visible effect.
         cfg.app_menu.pinned = (0..apps::MAX_PINS).map(|i| start_deck::key_ref(&format!("aether:{i}"))).collect();
-        assert!(!labels(&row_menu(&item, &cfg)).contains(&"Pin".to_string()));
+        assert!(!labels(&row_menu(&item, &cfg, &[])).contains(&"Pin".to_string()));
+    }
+
+    #[test]
+    fn games_offer_their_launcher_right_below_open() {
+        let game = aether_types::DiscoveredGame {
+            id: "kuro:wuwa".into(), name: "Quest".into(), exe_path: r"C:\Q\q.exe".into(), launcher_exe: r"C:\Q\launcher.exe".into(),
+            prefer_direct_exe: true, ..Default::default()
+        };
+        let cfg = Config::default();
+        let rows = aether_launcher::game_choices(&game, &cfg.gaming);
+        let spotlight = make_item("Quest", LauncherCategory::Game, LauncherAction::LaunchGame(game.exe_path.clone()));
+        for item in [spotlight, app_item("Quest", &game.exe_path)] {
+            let m = row_menu(&item, &cfg, &rows);
+            assert_menu_ids(&m);
+            assert_eq!(labels(&m)[..3], ["Open", "Open launcher", "Always open launcher"]);
+        }
+        // The launcher row carries the launcher's icon.
+        assert_eq!(start_deck::icon_path(&rows[0].1), Some(r"C:\Q\launcher.exe"));
     }
 
     #[test]
     fn packaged_apps_hide_rows_without_effect() {
         let cfg = Config::default();
         let item = app_item("Calculator", r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
-        let m = row_menu(&item, &cfg);
+        let m = row_menu(&item, &cfg, &[]);
         assert_menu_ids(&m);
         assert_eq!(labels(&m), ["Open", "Pin", "-", "Uninstall"]);
     }
@@ -5853,7 +5820,7 @@ mod tests {
     #[test]
     fn destructive_rows_come_last_in_danger_ink() {
         let item = make_item("chrome.exe", LauncherCategory::Command, LauncherAction::KillProcess(7));
-        let m = row_menu(&item, &Config::default());
+        let m = row_menu(&item, &Config::default(), &[]);
         assert_menu_ids(&m);
         let Some(MenuEntry::Action { label, danger, .. }) = m.entries.last() else { panic!() };
         assert!(*danger && label == "End process");
@@ -5970,31 +5937,9 @@ mod tests {
     }
 
     #[test]
-    fn media_thumbnail_fits_the_pane_with_round_corners() {
-        let mut f = Fixture::selecting(media_items(), 0);
-        let id = thumb_id(r"D:\Shots\boss.png");
-        let bgra = vec![0u8; 320 * 180 * 4].into();
-        f.icons.insert(id.clone(), BitmapData { key: THUMB_KEY, width: 320, height: 180, bgra });
-        let (c, _) = f.build();
-        let r = c
-            .cmds
-            .iter()
-            .find_map(|cmd| match cmd {
-                Cmd::BitmapRounded { rect, path, .. } if *path == id => Some(*rect),
-                _ => None,
-            })
-            .unwrap();
-        assert!((r.w / r.h - 320.0 / 180.0).abs() < 0.01);
-        assert!(r.x >= DETAIL.x && r.bottom() <= FOOTER_Y);
-        assert!(compose_ui_cmds(&c.cmds, &f.icons).iter().any(|u| matches!(u, UiCmd::BitmapRounded { .. })));
-    }
-
-    #[test]
     fn bitmap_key_spaces_are_disjoint() {
         let icon = CachedIcon { id: 0x000A_0001, width: 1, height: 1, bgra: vec![0u8; 4].into() };
-        assert_eq!(icon_bitmap(&icon).key & THUMB_KEY, 0);
-        assert_ne!(thumb_bitmap_key(r"D:\a.png", 1) & THUMB_KEY, 0);
-        assert_ne!(thumb_bitmap_key(r"D:\a.png", 1), thumb_bitmap_key(r"D:\a.png", 2));
+        assert_eq!(icon_bitmap(&icon).key & ICON_KEY, ICON_KEY);
     }
 
     #[test]

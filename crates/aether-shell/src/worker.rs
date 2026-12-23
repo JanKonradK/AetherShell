@@ -2,7 +2,7 @@
 //!
 //! Workers never touch windows: they publish data and post `WM_APP` wakeups to the bar window.
 //!
-//! Every slow subsystem (audio, OBS, AI usage, calendars, connectivity, files, launcher search)
+//! Every slow subsystem (audio, AI usage, connectivity, files, launcher search)
 //! owns a [`Lane`]: one thread holding that subsystem's state, fed with closures. The UI thread
 //! only ever sends to a lane and later reads the snapshot it published.
 
@@ -21,8 +21,6 @@ use aether_connectivity::{scan_devices, scan_vpns, scan_vpns_with, EthernetInfo,
 use aether_launcher::fx::{self, FxTable};
 use aether_launcher::translate::{self, TranslateLru, TranslateRequest};
 use aether_launcher::{score_match, LauncherEngine};
-use aether_obs::ObsController;
-use aether_schedule::ScheduleManager;
 use aether_games::pacing::{FramePacerMonitor, NativeStats};
 use aether_system::census::Census;
 use aether_system::folder_watch::{CaptureEvent, DropKind, FolderWatcher};
@@ -35,8 +33,8 @@ use aether_types::{
     AiUsageSnapshot, AudioMixerSnapshot, BarModuleId, ClipboardEntry, Config, ControlCenterSnapshot, ControlCommand,
     DevicesSnapshot, DiscoveredGame, ForegroundApp, RadioKind,
     FilesHubSnapshot, FpsSource, FramePacingStats, GameState, GameStatus, GpuTelemetry, HelperState, HubTab,
-    LauncherAction, LauncherAnswer, LauncherCategory, LauncherItem, LocalSendSnapshot, MediaItem, ObsOutputEvent,
-    ObsSnapshot, PomodoroPhase, PomodoroSnapshot, RtssLive, ScheduleSnapshot, ScreenshotItem, SystemSnapshot,
+    LauncherAction, LauncherAnswer, LauncherCategory, LauncherItem, LocalSendSnapshot,
+    PomodoroPhase, PomodoroSnapshot, RtssLive, ScreenshotItem, SystemSnapshot,
     VpnSnapshot,
 };
 use aether_types::{BtDevice, CcPage, PowerMode, PowerPlan, QuickActionKind, TrayState, WifiListState, WifiNetwork};
@@ -61,23 +59,22 @@ const METRICS_EVERY: Duration = Duration::from_secs(2);
 const METRICS_GAME_EVERY: Duration = Duration::from_secs(5);
 /// Metrics cadence when nothing visible shows CPU / RAM / GPU / network (audio and the keyboard
 /// layout still refresh), and while the session is locked or the display is off.
-const METRICS_IDLE_EVERY: Duration = Duration::from_secs(10);
-/// Process census cadence: idle, Metrics hub visible, game in focus (names only), paused.
-/// A foreground change samples right away, so the idle cadence only bounds detection latency.
-const CENSUS_EVERY: Duration = Duration::from_secs(5);
+const METRICS_IDLE_EVERY: Duration = Duration::from_secs(15);
+/// Process census cadence: idle (60 s safety net; foreground changes trigger immediately), Metrics hub visible, game in focus, paused.
+const CENSUS_EVERY: Duration = Duration::from_secs(60);
 const CENSUS_METRICS_EVERY: Duration = Duration::from_secs(2);
 const CENSUS_GAME_EVERY: Duration = Duration::from_secs(5);
-const CENSUS_PAUSED_EVERY: Duration = Duration::from_secs(10);
+const CENSUS_PAUSED_EVERY: Duration = Duration::from_secs(60);
 /// RTSS frame-time feed while a game runs.
 const FEED_EVERY: Duration = Duration::from_secs(1);
 /// Slow loop cadence while a game runs or the Gaming hub is open, and otherwise.
 const SLOW_GAME_EVERY: Duration = Duration::from_secs(3);
-const SLOW_IDLE_EVERY: Duration = Duration::from_secs(10);
-/// Media rescan debounce after a watcher event, and the safety resync.
-const MEDIA_DEBOUNCE: Duration = Duration::from_millis(500);
-const MEDIA_RESYNC: Duration = Duration::from_secs(120);
-/// OBS output folders are re-read this often (they change only in OBS settings).
-const OBS_DIRS_EVERY: Duration = Duration::from_secs(60);
+const SLOW_IDLE_EVERY: Duration = Duration::from_secs(30);
+/// Idle duration after which a lane thread with `tick() == None` exits cleanly (re-spawns on demand).
+const LANE_IDLE_EXIT: Duration = Duration::from_secs(20);
+/// Screenshot rescan debounce after a watcher event, and the safety resync.
+const SHOTS_DEBOUNCE: Duration = Duration::from_millis(500);
+const SHOTS_RESYNC: Duration = Duration::from_secs(120);
 /// Game discovery: idle refresh, and the staleness that the launcher may refresh.
 const GAMES_IDLE_EVERY: Duration = Duration::from_secs(15 * 60);
 const GAMES_LAUNCHER_STALE: Duration = Duration::from_secs(10 * 60);
@@ -92,8 +89,6 @@ const CONFIG_FLUSH_AFTER: Duration = Duration::from_millis(425);
 /// Peak sampling while the Audio hub is visible; the UI smooths in between.
 const METER_EVERY: Duration = Duration::from_millis(66);
 const AI_EVERY: Duration = Duration::from_secs(60);
-const SCHEDULE_EVERY: Duration = Duration::from_secs(30);
-const SCHEDULE_SYNC_EVERY: Duration = Duration::from_secs(600);
 
 /// Result of a background action. `loud` outcomes are shown even when no hub is open.
 pub struct Outcome {
@@ -103,32 +98,105 @@ pub struct Outcome {
 
 type Job = Box<dyn FnOnce() -> Result<String, String> + Send>;
 type Task<T> = Box<dyn FnOnce(&mut T, &Arc<Shared>) -> Option<Outcome> + Send>;
+type InitFn<T> = Box<dyn FnOnce(&Arc<Shared>) -> T + Send>;
+type TickFn<T> = Box<dyn FnMut(&mut T, &Arc<Shared>) -> Option<Duration> + Send>;
 
-/// Mailbox of a worker thread that owns a `T`.
-pub struct Lane<T>(Mutex<Option<Sender<Task<T>>>>);
+struct LaneSpec<T> {
+    name: &'static str,
+    shared: Weak<Shared>,
+    init: Option<InitFn<T>>,
+    state: Option<T>,
+    tick: Option<TickFn<T>>,
+}
+
+struct LaneInner<T> {
+    tx: Option<Sender<Task<T>>>,
+    spec: Option<LaneSpec<T>>,
+    closed: bool,
+}
+
+/// Lazy, auto-exiting mailbox of a worker thread that owns a `T`.
+/// Spawns an OS thread only on first task (or explicit `start_lane`) and exits after
+/// `LANE_IDLE_EXIT` with `tick() == None`, preserving `T` for the next wakeup.
+pub struct Lane<T>(Arc<Mutex<LaneInner<T>>>);
 
 impl<T> Default for Lane<T> {
     fn default() -> Self {
-        Self(Mutex::new(None))
+        Self(Arc::new(Mutex::new(LaneInner { tx: None, spec: None, closed: false })))
     }
 }
 
-impl<T: 'static> Lane<T> {
-    fn open(&self) -> Receiver<Task<T>> {
-        let (tx, rx) = channel();
-        *self.0.lock() = Some(tx);
-        rx
+impl<T: Send + 'static> Lane<T> {
+    fn configure(
+        &self,
+        name: &'static str,
+        shared: &Arc<Shared>,
+        init: impl FnOnce(&Arc<Shared>) -> T + Send + 'static,
+        tick: impl FnMut(&mut T, &Arc<Shared>) -> Option<Duration> + Send + 'static,
+    ) {
+        let mut g = self.0.lock();
+        g.closed = false;
+        g.spec = Some(LaneSpec {
+            name,
+            shared: Arc::downgrade(shared),
+            init: Some(Box::new(init)),
+            state: None,
+            tick: Some(Box::new(tick)),
+        });
+    }
+
+    fn ensure_running(&self, initial: Option<Task<T>>) -> bool {
+        let mut g = self.0.lock();
+        if g.closed {
+            return false;
+        }
+        if let Some(tx) = g.tx.as_ref() {
+            return match initial {
+                Some(t) => tx.send(t).is_ok(),
+                None => true,
+            };
+        }
+        let Some(spec) = g.spec.as_mut() else {
+            return false;
+        };
+        let Some(s) = spec.shared.upgrade() else {
+            return false;
+        };
+        if *s.stop.lock() {
+            return false;
+        }
+        let name = spec.name;
+        let init = spec.init.take();
+        let parked_state = spec.state.take();
+        let Some(tick) = spec.tick.take() else {
+            return false;
+        };
+        let (tx, rx) = channel::<Task<T>>();
+        if let Some(t) = initial {
+            let _ = tx.send(t);
+        }
+        g.tx = Some(tx);
+        let inner = Arc::clone(&self.0);
+        let ok = std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(512 * 1024)
+            .spawn(move || run_lane_thread(inner, s, rx, init, parked_state, tick))
+            .is_ok();
+        if !ok {
+            g.tx = None;
+        }
+        ok
     }
 
     fn close(&self) {
-        self.0.lock().take();
+        let mut g = self.0.lock();
+        g.closed = true;
+        g.tx = None;
+        g.spec = None;
     }
 
     fn send(&self, f: impl FnOnce(&mut T, &Arc<Shared>) -> Option<Outcome> + Send + 'static) -> bool {
-        if let Some(tx) = self.0.lock().as_ref() {
-            return tx.send(Box::new(f)).is_ok();
-        }
-        false
+        self.ensure_running(Some(Box::new(f)))
     }
 
     /// Runs `f` on the lane; its result becomes a toast.
@@ -139,6 +207,72 @@ impl<T: 'static> Lane<T> {
     /// Runs `f` without reporting success; failures still surface. Returns `false` if the lane is closed.
     pub fn quiet(&self, f: impl FnOnce(&mut T, &Arc<Shared>) -> Result<(), String> + Send + 'static) -> bool {
         self.send(move |t, s| f(t, s).err().map(|e| Outcome { result: Err(e), loud: false }))
+    }
+}
+
+fn run_lane_thread<T: Send + 'static>(
+    inner: Arc<Mutex<LaneInner<T>>>,
+    s: Arc<Shared>,
+    rx: Receiver<Task<T>>,
+    init: Option<InitFn<T>>,
+    parked: Option<T>,
+    mut tick: TickFn<T>,
+) {
+    let _com = Com::new(COINIT_MULTITHREADED);
+    let mut state = match parked {
+        Some(st) => st,
+        None => match init {
+            Some(f) => f(&s),
+            None => return,
+        },
+    };
+    // Drain any tasks already queued before the first tick (e.g. the task that woke this lane).
+    for task in rx.try_iter() {
+        if *s.stop.lock() {
+            return;
+        }
+        if let Some(outcome) = task(&mut state, &s) {
+            s.finish(outcome);
+        }
+    }
+    loop {
+        if *s.stop.lock() {
+            return;
+        }
+        let next = tick(&mut state, &s);
+        let first = match next {
+            Some(d) => match rx.recv_timeout(d) {
+                Ok(t) => Some(t),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match rx.recv_timeout(LANE_IDLE_EXIT) {
+                Ok(t) => Some(t),
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut g = inner.lock();
+                    if let Ok(t) = rx.try_recv() {
+                        drop(g);
+                        Some(t)
+                    } else {
+                        g.tx = None;
+                        if let Some(spec) = g.spec.as_mut() {
+                            spec.state = Some(state);
+                            spec.tick = Some(tick);
+                        }
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+        };
+        for task in first.into_iter().chain(rx.try_iter()) {
+            if *s.stop.lock() {
+                return;
+            }
+            if let Some(outcome) = task(&mut state, &s) {
+                s.finish(outcome);
+            }
+        }
     }
 }
 
@@ -156,12 +290,6 @@ pub struct Net {
 
 /// VPN safety rescan while the IP change watcher is live and nothing shows VPNs.
 const VPN_SAFETY_EVERY: u64 = 300;
-
-/// Calendar lane state.
-pub struct Calendars {
-    pub manager: ScheduleManager,
-    sync_at: Instant,
-}
 
 /// What a volume slider controls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,7 +442,6 @@ pub struct Shared {
     clip_lane: Lane<()>,
     pub snapshot: Mutex<Arc<SystemSnapshot>>,
     pub shots: Mutex<Arc<Vec<ScreenshotItem>>>,
-    pub media: Mutex<Arc<Vec<MediaItem>>>,
     pub clipboard: Mutex<Arc<Vec<ClipboardEntry>>>,
     pub game: Mutex<Arc<GameStatus>>,
     pub game_state: Mutex<Arc<GameState>>,
@@ -354,8 +481,8 @@ pub struct Shared {
     /// v5.1: QuickAction usage signals raised by popovers (copy / drag of a capture), drained by
     /// the bar's `quick_action::Engine` (the popovers never own the engine).
     quick_signals: Mutex<Vec<(QuickActionKind, f32)>>,
-    /// A watched folder changed: `aether-slow` rescans the media library (debounced).
-    pub media_dirty: AtomicBool,
+    /// The screenshots folder changed: `aether-slow` rescans it (debounced).
+    pub shots_dirty: AtomicBool,
     /// Wakes `aether-slow` before its deadline.
     slow_kick: AtomicBool,
     /// Cached primary refresh rate; `0` = re-read on the next slow tick.
@@ -364,15 +491,8 @@ pub struct Shared {
     helper_stale: AtomicBool,
     /// The launcher searched since the last slow tick (may refresh a stale game list).
     launcher_used: AtomicBool,
-    pub last_replay: Mutex<Option<ObsOutputEvent>>,
     pub ai: Mutex<Arc<AiUsageSnapshot>>,
     pub ai_busy: AtomicBool,
-    pub schedule: Mutex<Arc<ScheduleSnapshot>>,
-    pub schedule_busy: AtomicBool,
-    pub obs: Mutex<Arc<ObsSnapshot>>,
-    pub obs_collections: Mutex<Arc<Vec<String>>>,
-    /// OBS image name the census watches for (set by the OBS lane; empty until its first tick).
-    obs_exe: Mutex<String>,
     pub vpn: Mutex<Arc<VpnSnapshot>>,
     pub devices: Mutex<Arc<DevicesSnapshot>>,
     pub localsend: Mutex<Arc<LocalSendSnapshot>>,
@@ -404,9 +524,7 @@ pub struct Shared {
     /// Latest volume wanted per target; dragging overwrites instead of queueing up.
     pending_volumes: Mutex<Vec<(VolTarget, u8)>>,
     pub audio_lane: Lane<AudioMixer>,
-    pub obs_lane: Lane<ObsController>,
     pub ai_lane: Lane<AiUsageCollector>,
-    pub schedule_lane: Lane<Calendars>,
     pub net_lane: Lane<Net>,
     pub files_lane: Lane<()>,
     search_lane: Lane<()>,
@@ -447,7 +565,6 @@ impl Shared {
             clip_lane: Lane::default(),
             snapshot: Mutex::default(),
             shots: Mutex::default(),
-            media: Mutex::default(),
             clipboard: Mutex::default(),
             game: Mutex::default(),
             game_state: Mutex::default(),
@@ -469,19 +586,13 @@ impl Shared {
             pop_owner: Mutex::new(None),
             quick_thumbs: Mutex::default(),
             quick_signals: Mutex::default(),
-            media_dirty: AtomicBool::new(false),
+            shots_dirty: AtomicBool::new(false),
             slow_kick: AtomicBool::new(false),
             refresh_hz: AtomicU32::new(0),
             helper_stale: AtomicBool::new(false),
             launcher_used: AtomicBool::new(false),
-            last_replay: Mutex::default(),
             ai: Mutex::default(),
             ai_busy: AtomicBool::new(false),
-            schedule: Mutex::default(),
-            schedule_busy: AtomicBool::new(false),
-            obs: Mutex::default(),
-            obs_collections: Mutex::default(),
-            obs_exe: Mutex::default(),
             vpn: Mutex::default(),
             devices: Mutex::default(),
             localsend: Mutex::default(),
@@ -501,9 +612,7 @@ impl Shared {
             results: Mutex::default(),
             pending_volumes: Mutex::default(),
             audio_lane: Lane::default(),
-            obs_lane: Lane::default(),
             ai_lane: Lane::default(),
-            schedule_lane: Lane::default(),
             net_lane: Lane::default(),
             files_lane: Lane::default(),
             search_lane: Lane::default(),
@@ -694,10 +803,10 @@ impl Shared {
         std::mem::take(&mut *self.quick_signals.lock())
     }
 
-    /// v5.1: decodes `ThumbSize::Quick` thumbnails of `items` (`(path, mtime)`) on the files lane
+    /// v5.1: decodes `ThumbSize::Quick` thumbnails of `items` (`(path, mtime)`) on the jobs lane
     /// and wakes the popover owner when they are ready.
     pub fn request_quick_thumbs(&self, items: Vec<(String, u64)>, dpi_scale: f32) {
-        self.files_lane.send(move |_, s| {
+        self.jobs.send(move |_, s| {
             let thumbs = quick_thumbs(&items, dpi_scale);
             // ScreenshotItem has no PartialEq: compare (path, mtime, decoded size) instead.
             let sig = |v: &[ScreenshotItem]| -> Vec<(String, u64, u32)> {
@@ -868,6 +977,12 @@ impl Shared {
                 s.publish_catalog(cat);
                 s.post(WM_APP_ENGINE);
             }
+            // The new window is the confirmation. Keep errors and launcher fallback notices.
+            let result = result.map(|message| match action {
+                LauncherAction::LaunchApp { .. } | LauncherAction::LaunchGame(_)
+                    if !message.contains("opened its launcher") => String::new(),
+                _ => message,
+            });
             *s.launched.lock() = Some(result);
             s.post(WM_APP_LAUNCHED);
         });
@@ -906,14 +1021,14 @@ impl Shared {
 
     /// Queries the native file index snapshot (cloned lock-free before acquiring `engine`).
     fn search_with_native_files(&self, query: &str, cfg: &Config) -> Option<(Vec<LauncherItem>, Option<LauncherAnswer>)> {
-        let snap = self.file_index.get().map(aether_files::FileIndexHandle::snapshot);
-        let ready = snap.as_ref().is_some_and(|s| !s.is_empty());
+        ensure_engine(self);
+        // Live base + watcher overlay; before the first base exists the handle answers from a
+        // bounded direct scan of the user folders, so files are never just missing.
+        let index = self.file_index.get();
         let find = |q: &str, max: u32| -> Vec<aether_types::EverythingResult> {
-            snap.as_ref()
-                .map(|s| s.search(q, None, max as usize).into_iter().map(Into::into).collect())
-                .unwrap_or_default()
+            index.map(|i| i.query(q, max as usize).into_iter().map(Into::into).collect()).unwrap_or_default()
         };
-        let files: Option<aether_launcher::FileQuery> = ready.then_some(&find as aether_launcher::FileQuery);
+        let files: Option<aether_launcher::FileQuery> = index.is_some().then_some(&find as aether_launcher::FileQuery);
         self.engine.lock().as_ref().map(|e| {
             if query.trim().is_empty() {
                 (e.top_apps(32), None)
@@ -929,7 +1044,10 @@ impl Shared {
     /// as a `patch` of the same generation.
     pub fn search(&self, query: String) -> u64 {
         let generation = self.search_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.launcher_used.store(true, Ordering::Release);
+        let first_kick = !self.launcher_used.swap(true, Ordering::AcqRel);
+        if first_kick && self.game_state.lock().discovered.is_empty() {
+            self.kick_slow();
+        }
         let cfg = self.config.lock().clone();
         self.search_lane.send(move |_, s| {
             if s.search_generation.load(Ordering::Acquire) != generation {
@@ -1098,10 +1216,7 @@ impl Shared {
                     loud: true,
                 });
             }
-            Ok(FlushStatus::Written) => {
-                diag::bump(Counter::ConfigFlushes);
-                crate::app::broadcast_role_config_changed();
-            }
+            Ok(FlushStatus::Written) => diag::bump(Counter::ConfigFlushes),
             _ => {}
         }
     }
@@ -1191,16 +1306,7 @@ impl Shared {
             Some(HubTab::Audio) => {
                 self.audio_lane.send(|_, _| None);
             }
-            Some(HubTab::Gaming) => {
-                self.obs_lane.send(|_, _| None);
-                self.kick_slow();
-            }
-            Some(HubTab::Obs) => {
-                self.obs_lane.send(|_, _| None);
-            }
-            Some(HubTab::Schedule) => {
-                self.schedule_lane.send(|_, _| None);
-            }
+            Some(HubTab::Gaming) => self.kick_slow(),
             Some(HubTab::Network) => self.rescan_network(),
             Some(HubTab::Files) => {
                 self.files_lane.send(|_, _| None);
@@ -1215,25 +1321,6 @@ impl Shared {
         self.net_lane.send(|n, _| {
             (n.vpn_at, n.devices_at) = (Instant::now(), Instant::now());
             None
-        });
-    }
-
-    /// Re-reads calendars on the calendar lane.
-    pub fn sync_calendars(&self, force: bool) {
-        self.schedule_busy.store(true, Ordering::Release);
-        self.post(WM_APP_SCHEDULE);
-        self.schedule_lane.run(false, move |c, s| {
-            let feeds = s.config.lock().calendar_feeds.clone();
-            let snap = c.manager.sync(&feeds, force);
-            c.sync_at = Instant::now() + SCHEDULE_SYNC_EVERY;
-            let errors = snap.feed_errors.len();
-            *s.schedule.lock() = Arc::new(snap);
-            s.schedule_busy.store(false, Ordering::Release);
-            s.post(WM_APP_SCHEDULE);
-            match errors {
-                0 => Ok("Calendars refreshed".into()),
-                n => Err(format!("{n} calendar feed(s) failed")),
-            }
         });
     }
 
@@ -1275,9 +1362,7 @@ impl Shared {
         self.v5_lane.close();
         self.clip_lane.close();
         self.audio_lane.close();
-        self.obs_lane.close();
         self.ai_lane.close();
-        self.schedule_lane.close();
         self.net_lane.close();
         self.files_lane.close();
         self.search_lane.close();
@@ -1441,49 +1526,75 @@ impl Drop for Com {
     }
 }
 
-/// Starts all background threads. They end after [`Shared::shutdown`] or with the process.
+/// Lazily constructs `LauncherEngine` on first search / Launcher open instead of at boot.
+fn ensure_engine(s: &Shared) {
+    if s.engine.lock().is_some() {
+        return;
+    }
+    let mut engine = LauncherEngine::new();
+    let games = s.game_state.lock().discovered.clone();
+    if !games.is_empty() {
+        engine.set_games(games);
+    }
+    let cat = engine.catalog();
+    {
+        let mut g = s.engine.lock();
+        if g.is_none() {
+            *g = Some(engine);
+        }
+    }
+    s.publish_catalog(cat);
+    s.post(WM_APP_ENGINE);
+}
+
+/// Starts minimal core background threads; all optional lanes are lazy and auto-exit when idle.
 pub fn start(shared: &Arc<Shared>) {
     let _ = LIVE.set(shared.clone());
-    let favs: Vec<String> = shared.config.lock().favorite_folders.iter().map(|f| f.path.clone()).collect();
-    let _ = shared.file_index.set(aether_files::init_global_index(favs).clone());
+    let cfg = shared.config.lock().clone();
+    let index_opts = aether_files::IndexOptions::from_config(&cfg);
+    let _ = shared.file_index.set(aether_files::init_global_index_with(index_opts).clone());
     spawn("aether-fast", shared, fast_loop);
     spawn("aether-slow", shared, slow_loop);
-    spawn("aether-index", shared, |s| {
-        let mut engine = LauncherEngine::new();
-        let games = s.game_state.lock().discovered.clone();
-        if !games.is_empty() {
-            engine.set_games(games);
+    // All lanes below are lazy (0 threads at boot) and auto-exit after LANE_IDLE_EXIT when idle.
+    configure_lane("aether-jobs", shared, &shared.jobs, |_| (), |_, _| None);
+    configure_lane("aether-clip", shared, &shared.clip_lane, |_| (), |_, _| None);
+    configure_lane("aether-search", shared, &shared.search_lane, |_| (), |_, _| None);
+    configure_lane("aether-web", shared, &shared.web_lane, |_| WebCache::default(), |_, _| None);
+    configure_lane("aether-audio", shared, &shared.audio_lane, |_| AudioMixer::new(), audio_tick);
+    configure_lane("aether-ai", shared, &shared.ai_lane, |_| AiUsageCollector::new(), |c, s| {
+        let cfg = s.config.lock().clone();
+        if cfg.ai_accounts.is_empty() {
+            return None;
         }
-        let media = (*s.media.lock()).as_ref().clone();
-        if !media.is_empty() {
-            engine.set_media(media);
-        }
-        let cat = engine.catalog();
-        *s.engine.lock() = Some(engine);
-        s.publish_catalog(cat);
-        s.post(WM_APP_ENGINE);
-    });
-    start_lane("aether-jobs", shared, &shared.jobs, |_| (), |_, _| None);
-    start_lane("aether-clip", shared, &shared.clip_lane, |_| (), |_, _| None);
-    start_lane("aether-search", shared, &shared.search_lane, |_| (), |_, _| None);
-    start_lane("aether-web", shared, &shared.web_lane, |_| WebCache::default(), |_, _| None);
-    start_lane("aether-audio", shared, &shared.audio_lane, |_| AudioMixer::new(), audio_tick);
-    let obs_config = |s: &Arc<Shared>| ObsController::new(s.config.lock().obs.clone());
-    start_lane("aether-obs", shared, &shared.obs_lane, obs_config, obs_tick);
-    start_lane("aether-ai", shared, &shared.ai_lane, |_| AiUsageCollector::new(), |c, s| {
         collect_ai(c, s);
         Some(AI_EVERY)
     });
-    start_lane("aether-schedule", shared, &shared.schedule_lane, new_calendars, schedule_tick);
-    start_lane("aether-net", shared, &shared.net_lane, new_net, net_tick);
-    start_lane("aether-files", shared, &shared.files_lane, |_| (), files_tick);
-    start_lane("aether-v5", shared, &shared.v5_lane, new_v5, v5_tick);
+    configure_lane("aether-net", shared, &shared.net_lane, new_net, net_tick);
+    configure_lane("aether-files", shared, &shared.files_lane, |_| (), files_tick);
+    configure_lane("aether-v5", shared, &shared.v5_lane, new_v5, v5_tick);
+    // Kick only lanes whose features are actually configured/visible on the bar.
+    if !cfg.ai_accounts.is_empty() {
+        shared.ai_lane.ensure_running(None);
+    }
+    if cfg.desktop.replace_osd || bar_needs_v5(&cfg) {
+        shared.v5_lane.ensure_running(None);
+    }
     start_foreground_watch(shared);
+}
+
+fn bar_needs_v5(cfg: &Config) -> bool {
+    use BarModuleId::{Network, StatusCluster};
+    cfg.bar_layout.modules.iter().any(|m| m.visible && matches!(m.id, Network | StatusCluster))
+}
+
+fn bar_needs_shot_scan(cfg: &Config) -> bool {
+    cfg.bar_layout.modules.iter().any(|m| m.visible && m.id == BarModuleId::Captures)
 }
 
 /// Rescans installed apps without blocking the UI.
 pub fn refresh_apps(shared: &Arc<Shared>) {
-    spawn("aether-index", shared, |s| {
+    shared.jobs.send(|_, s| {
+        ensure_engine(s);
         let cat = {
             let mut g = s.engine.lock();
             if let Some(e) = g.as_mut() {
@@ -1497,51 +1608,37 @@ pub fn refresh_apps(shared: &Arc<Shared>) {
             s.publish_catalog(cat);
         }
         s.post(WM_APP_ENGINE);
+        None
     });
 }
 
 fn spawn(name: &str, shared: &Arc<Shared>, f: impl FnOnce(Arc<Shared>) + Send + 'static) {
     let s = shared.clone();
     // A failed spawn only loses that worker; the UI keeps working.
-    let _ = std::thread::Builder::new().name(name.into()).stack_size(1024 * 1024).spawn(move || f(s));
+    let _ = std::thread::Builder::new().name(name.into()).stack_size(512 * 1024).spawn(move || f(s));
 }
 
-/// Runs `lane` on its own thread: queued tasks first, then `tick`, which returns the delay until
-/// the next unsolicited tick (`None`: sleep until a task arrives).
-fn start_lane<T: 'static>(
-    name: &str,
+fn configure_lane<T: Send + 'static>(
+    name: &'static str,
     shared: &Arc<Shared>,
     lane: &Lane<T>,
     init: impl FnOnce(&Arc<Shared>) -> T + Send + 'static,
-    mut tick: impl FnMut(&mut T, &Arc<Shared>) -> Option<Duration> + Send + 'static,
+    tick: impl FnMut(&mut T, &Arc<Shared>) -> Option<Duration> + Send + 'static,
 ) {
-    let rx = lane.open();
-    spawn(name, shared, move |s| {
-        let _com = Com::new(COINIT_MULTITHREADED);
-        let mut state = init(&s);
-        loop {
-            let next = tick(&mut state, &s);
-            let first = match next {
-                Some(d) => match rx.recv_timeout(d) {
-                    Ok(t) => Some(t),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                },
-                None => match rx.recv() {
-                    Ok(t) => Some(t),
-                    Err(_) => return,
-                },
-            };
-            for task in first.into_iter().chain(rx.try_iter()) {
-                if *s.stop.lock() {
-                    return;
-                }
-                if let Some(outcome) = task(&mut state, &s) {
-                    s.finish(outcome);
-                }
-            }
-        }
-    });
+    lane.configure(name, shared, init, tick);
+}
+
+#[cfg(test)]
+/// Configures and immediately starts `lane` on its own thread (auto-exits after idle).
+fn start_lane<T: Send + 'static>(
+    name: &'static str,
+    shared: &Arc<Shared>,
+    lane: &Lane<T>,
+    init: impl FnOnce(&Arc<Shared>) -> T + Send + 'static,
+    tick: impl FnMut(&mut T, &Arc<Shared>) -> Option<Duration> + Send + 'static,
+) {
+    lane.configure(name, shared, init, tick);
+    lane.ensure_running(None);
 }
 
 fn advance(next: &mut Instant, every: Duration) {
@@ -1605,6 +1702,211 @@ fn audio_tick(mixer: &mut AudioMixer, s: &Arc<Shared>) -> Option<Duration> {
     }
 }
 
+/// Never infer a game's identity from its display name or a placement hint. Shared
+/// launchers and shortcuts with their own arguments keep their Windows behavior.
+fn game_target<'a>(
+    games: &'a [DiscoveredGame], cfg: &aether_types::GamingConfig, target: &str,
+) -> Option<&'a DiscoveredGame> {
+    let t = target.trim().trim_matches('"');
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(game) = games.iter().find(|g| {
+        g.id.eq_ignore_ascii_case(t) || g.exe_path.eq_ignore_ascii_case(t) || g.launch_uri.eq_ignore_ascii_case(t)
+    }) {
+        return Some(game);
+    }
+    only_game_of(games, t).filter(|g| g.starts_direct(cfg) && g.elevation(cfg) == aether_types::GameElevation::Task)
+}
+
+/// `exe` is the launcher of `g`.
+fn is_launcher_of(g: &DiscoveredGame, exe: &str) -> bool {
+    if g.launcher_exe.is_empty() {
+        return false;
+    }
+    if g.launcher_exe.eq_ignore_ascii_case(exe) {
+        return true;
+    }
+    // Perfect World installs the same launcher in the root (Start menu)
+    // and region directory (desktop). Only match these two exact paths.
+    if g.launcher != aether_types::GameLauncherKind::PerfectWorld {
+        return false;
+    }
+    let Some(file) = std::path::Path::new(&g.launcher_exe).file_name() else { return false };
+    [&g.install_dir, &g.working_dir].iter().any(|dir| {
+        !dir.is_empty() && std::path::Path::new(dir).join(file).to_string_lossy().eq_ignore_ascii_case(exe)
+    })
+}
+
+/// The game started by launcher `exe`, unless that launcher serves several games.
+fn only_game_of<'a>(games: &'a [DiscoveredGame], exe: &str) -> Option<&'a DiscoveredGame> {
+    let mut of = games.iter().filter(|g| is_launcher_of(g, exe));
+    of.next().filter(|_| of.next().is_none())
+}
+
+/// Game behind a Dock tile or app row that stands for program `exe`: the game itself, a program
+/// in its folder, or its launcher when `launcher` is set (a pin, not an open launcher window).
+fn game_of<'a>(games: &'a [DiscoveredGame], exe: &str, launcher: bool) -> Option<&'a DiscoveredGame> {
+    let exe = exe.trim().trim_matches('"');
+    if exe.is_empty() {
+        return None;
+    }
+    if let Some(g) = games.iter().find(|g| g.exe_path.eq_ignore_ascii_case(exe)) {
+        return Some(g);
+    }
+    let low = exe.to_ascii_lowercase();
+    if low.rsplit('\\').next().is_some_and(|f| f.contains("launcher")) {
+        return only_game_of(games, exe).filter(|_| launcher);
+    }
+    games.iter().find(|g| {
+        let dir = g.install_dir.trim_end_matches('\\').to_ascii_lowercase();
+        !dir.is_empty() && low.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+/// Menu rows for the game behind an app row or Dock tile, empty for other apps: `opened` is the
+/// path a click starts (a shortcut is looked into), `windows` the programs of its open windows.
+/// Only looks at games already found.
+pub(crate) fn game_choices(s: &Shared, opened: Option<&str>, windows: &[&str]) -> Vec<(String, LauncherAction)> {
+    let games = s.game_state.lock().clone();
+    if games.discovered.is_empty() {
+        return Vec::new();
+    }
+    let path = opened.unwrap_or_default().trim().trim_matches('"');
+    let (program, args) = if path.to_ascii_lowercase().ends_with(".lnk") {
+        aether_launcher::indexer::resolve_lnk(std::path::Path::new(path)).unwrap_or_default()
+    } else {
+        (path.to_string(), None)
+    };
+    let gaming = s.config.lock().gaming.clone();
+    choices_for(&games.discovered, &gaming, (&program, args.as_deref().unwrap_or_default()), windows)
+}
+
+fn choices_for(
+    games: &[DiscoveredGame], cfg: &aether_types::GamingConfig, (program, args): (&str, &str), windows: &[&str],
+) -> Vec<(String, LauncherAction)> {
+    // A shared launcher is told its game: `--game=hk4e_global`.
+    let named = || {
+        let biz = args.split_whitespace().find_map(|a| a.strip_prefix("--game="))?;
+        games.iter().find(|g| is_launcher_of(g, program) && g.id.strip_prefix("hoyoplay:") == Some(biz))
+    };
+    let game = windows.iter().find_map(|w| game_of(games, w, false)).or_else(named).or_else(|| game_of(games, program, true));
+    let Some(g) = game else { return Vec::new() };
+    // A click that already opens the launcher only lacks the direct start, unless the click is
+    // redirected to the approved game (see `game_target`).
+    let redirected = args.trim().is_empty() && game_target(games, cfg, program).is_some();
+    if is_launcher_of(g, program) && g.starts_direct(cfg) && !redirected {
+        return vec![aether_launcher::direct_choice(g)];
+    }
+    aether_launcher::game_choices(g, cfg)
+}
+
+/// [`game_choices`] of the game a [`LauncherAction::LaunchGame`] target stands for.
+pub(crate) fn game_choices_of_target(s: &Arc<Shared>, target: &str) -> Vec<(String, LauncherAction)> {
+    let game = find_discovered_game(s, target);
+    game.map(|g| aether_launcher::game_choices(&g, &s.config.lock().gaming)).unwrap_or_default()
+}
+
+/// Performs a [`aether_launcher::GameCommand`]; `None` when `cmd` is something else. Not for the
+/// UI thread. An opened window is its own confirmation, so only notices carry text.
+pub(crate) fn run_game_command(s: &Arc<Shared>, cmd: &str) -> Option<Result<String, String>> {
+    use aether_launcher::GameCommand as G;
+    let (cmd, id, _) = G::parse(cmd)?;
+    let Some(g) = find_discovered_game(s, id) else {
+        return Some(Err("That game is no longer installed".into()));
+    };
+    let set_default = |direct: bool| {
+        crate::app::edit_config(|c| {
+            c.gaming.direct_launch_overrides.insert(g.id.clone(), direct);
+        });
+    };
+    Some(match cmd {
+        G::Launcher => aether_games::open_launcher(&g).map(|()| {
+            s.record_app_use(g.name.clone(), 2);
+            String::new()
+        }),
+        G::Direct => {
+            let plan = aether_games::plan_direct(&g, &s.config.lock().gaming);
+            aether_games::execute(&plan).map(|m| {
+                s.record_app_use(g.name.clone(), 2);
+                if m.contains("opened its launcher") { m } else { String::new() }
+            })
+        }
+        G::AlwaysLauncher => {
+            set_default(false);
+            Ok(match g.launcher_route() {
+                Some(aether_types::GameLauncher::Program(_)) => format!("{} now opens its launcher", g.name),
+                _ => format!("{} now starts with {}", g.name, g.launcher.label()),
+            })
+        }
+        G::AlwaysDirect => {
+            set_default(true);
+            Ok(format!("{} now starts without its launcher", g.name))
+        }
+    })
+}
+
+fn find_discovered_game(s: &Arc<Shared>, target: &str) -> Option<DiscoveredGame> {
+    let games = s.game_state.lock().clone();
+    let cfg = s.config.lock().clone();
+    game_target(&games.discovered, &cfg.gaming, target).cloned()
+}
+
+/// Called off the UI thread by the Dock, layout runner and application search.
+/// Only redirect ordinary application shortcuts to previously approved game tasks, and the
+/// executable of a game the user wants opened through its launcher.
+pub(crate) fn approved_game_plan(s: &Arc<Shared>, path: &str) -> Option<aether_games::LaunchPlan> {
+    let cfg = s.config.lock().clone();
+    let by_launcher = |g: &DiscoveredGame| cfg.gaming.direct_launch_overrides.get(&g.id) == Some(&false);
+    if cfg.gaming.elevated_game_tasks.is_empty() && cfg.gaming.direct_launch_overrides.values().all(|direct| *direct) {
+        return None;
+    }
+    let path = path.trim().trim_matches('"');
+    let resolved;
+    let target = if path.to_ascii_lowercase().ends_with(".lnk") {
+        let (exe, args) = aether_launcher::indexer::resolve_lnk(std::path::Path::new(path))?;
+        if args.is_some_and(|a| !a.trim().is_empty()) {
+            return None;
+        }
+        resolved = exe;
+        resolved.as_str()
+    } else {
+        path
+    };
+    let games = s.game_state.lock().clone();
+    // A pin can be clicked before Spotlight has ever been opened. Discovery
+    // normally runs on first search, so hydrate on this worker for cold starts.
+    let cold;
+    let library = if games.discovered.is_empty() {
+        // Avoid scanning the game library for unrelated apps during a game.
+        let dir = std::path::Path::new(target).parent()?;
+        if !dir.is_absolute() || !cfg.gaming.elevated_game_tasks.iter().any(|task| {
+            std::path::Path::new(&task.exe_path).ancestors()
+                .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+        }) {
+            return None;
+        }
+        cold = aether_games::discover_games(&cfg.gaming);
+        &cold
+    } else {
+        &games.discovered
+    };
+    let game = game_target(library, &cfg.gaming, target)?;
+    let plan = aether_games::plan_launch(game, &cfg.gaming);
+    (plan.task.is_some() || by_launcher(game)).then_some(plan)
+}
+
+/// Starts `g` through its launch plan: the game process itself (never its developer launcher,
+/// unless the game can't start, which the returned status line says).
+fn launch_game_direct(s: &Arc<Shared>, g: &DiscoveredGame) -> Result<String, String> {
+    let plan = aether_games::plan_launch(g, &s.config.lock().gaming);
+    let res = aether_games::execute(&plan);
+    if res.is_ok() {
+        s.record_app_use(g.name.clone(), 2);
+    }
+    res
+}
+
 fn execute_host_launcher_action(s: &Arc<Shared>, action: &LauncherAction) -> Option<Result<String, String>> {
     use aether_system as sys;
     match action {
@@ -1635,104 +1937,50 @@ fn execute_host_launcher_action(s: &Arc<Shared>, action: &LauncherAction) -> Opt
                 .map(|applied| format!("Display refresh: {applied} Hz")),
         ),
         LauncherAction::LaunchGame(target) => {
-            let overrides = s.config.lock().gaming.direct_launch_overrides.clone();
-            let matched = s.game_state.lock().discovered.iter().find(|g| {
-                g.id.eq_ignore_ascii_case(target)
-                    || (!g.exe_path.is_empty() && g.exe_path.eq_ignore_ascii_case(target))
-                    || (!g.launch_uri.is_empty() && g.launch_uri.eq_ignore_ascii_case(target))
-            }).cloned();
-            let (resolved, cwd, args, label) = match matched {
-                Some(g) => {
-                    let (t, c, a) = aether_games::resolve_launch_target(&g, &overrides);
-                    (t, c, a, g.name)
+            // Discovered games start the game process itself (aether_games::launch); anything
+            // else (a pinned URI or path) keeps the plain shell route.
+            let Some(g) = find_discovered_game(s, target) else {
+                let res = aether_games::execute(&aether_games::plan_for_target(target));
+                if res.is_ok() {
+                    s.record_app_use(target.clone(), 2);
                 }
-                None => (target.clone(), None, None, String::new()),
+                return Some(res);
             };
-            let res = sys::launch_game(&resolved, cwd.as_deref(), args.as_deref());
-            if res.is_ok() {
-                let ident = if !label.is_empty() { label.clone() } else { resolved.clone() };
-                s.record_app_use(ident, 2);
+            Some(launch_game_direct(s, &g))
+        }
+        // App Drawer / Start Deck rows of discovered games launch like the Spotlight game row.
+        LauncherAction::OpenPath(path) => {
+            let plan = approved_game_plan(s, path)?;
+            Some(aether_games::execute(&plan).map(|_| String::new()))
+        }
+        LauncherAction::LaunchApp { path, args: None } => {
+            if let Some(g) = find_discovered_game(s, path) {
+                return Some(launch_game_direct(s, &g));
             }
-            Some(res.map(|_| {
-                if label.is_empty() { "Game launched".into() } else { format!("Launched {label}") }
+            let plan = approved_game_plan(s, path)?;
+            Some(aether_games::execute(&plan))
+        }
+        LauncherAction::RunCommand(cmd) if aether_launcher::GameCommand::parse(cmd).is_some() => run_game_command(s, cmd),
+        LauncherAction::RunCommand(cmd) if cmd.starts_with(aether_launcher::GAME_PROMPT_FREE_PREFIX) => {
+            let target = &cmd[aether_launcher::GAME_PROMPT_FREE_PREFIX.len()..];
+            let Some(g) = find_discovered_game(s, target) else {
+                return Some(Err("That game is no longer installed".into()));
+            };
+            // One UAC prompt (schtasks /create); this runs on the launch thread, never the UI thread.
+            let plan = aether_games::plan_direct(&g, &s.config.lock().gaming);
+            Some(aether_games::register_prompt_free(&plan).map(|task| {
+                crate::app::edit_config(|c| {
+                    c.gaming.elevated_game_tasks.retain(|t| t.game_id != task.game_id);
+                    c.gaming.elevated_game_tasks.push(task);
+                });
+                format!("{} now starts without an administrator prompt", g.name)
             }))
         }
-        // v6.0-M2/M3: with `apps.files_internal`, folders and "Open file location" go to Aether
-        // Files, image files to Aether Photos and video files to Aether Video (`path_route`); a
-        // role that fails to start falls back to the engine.
-        LauncherAction::OpenPath(path) | LauncherAction::RevealPath(path) if s.config.lock().apps.files_internal => {
-            let p = std::path::Path::new(path);
-            let route = match action {
-                LauncherAction::RevealPath(_) => crate::app::folder_route(true, p),
-                _ => crate::app::path_route(true, p),
-            };
-            match route {
-                crate::app::OpenRoute::Role(role, args) => {
-                    crate::app::launch_role(role, &args).ok().map(|_| Ok(format!("Opened {path}")))
-                }
-                crate::app::OpenRoute::External => None,
-            }
-        }
-        LauncherAction::CopyMediaFile(path) => Some(
-            crate::ole_drag::copy_files_to_clipboard(None, std::slice::from_ref(path))
-                .map(|_| "Copied file".into()),
-        ),
-        LauncherAction::ConvertMedia { path, format } => Some((|| {
-            let fmt = aether_media::ConvertFormat::parse(format)
-                .ok_or_else(|| format!("Unsupported format: {format}"))?;
-            let out = aether_media::convert_image_file(
-                std::path::Path::new(path),
-                fmt,
-                &aether_media::default_staging_dir(),
-            )?;
-            let name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            crate::ole_drag::copy_files_to_clipboard(None, &[out.to_string_lossy().into_owned()])
-                .map_err(|e| format!("Converted {name}, but copying failed: {e}"))?;
-            Ok(format!("Converted and copied {name}"))
-        })()),
         LauncherAction::ToggleDock => {
             s.post(WM_APP_DOCK);
             Some(Ok("Toggled App Dock".into()))
         }
         _ => None,
-    }
-}
-
-fn obs_tick(obs: &mut ObsController, s: &Arc<Shared>) -> Option<Duration> {
-    obs.update_config(s.config.lock().obs.clone());
-    let game = s.game.lock().active_game.clone();
-    let census = s.census.lock().clone();
-    let exe = obs.process_name();
-    // Census names replace OBS's own process sweep (until the first census lands).
-    let running = (!census.is_empty()).then(|| census.has_process(&exe));
-    if *s.obs_exe.lock() != exe {
-        *s.obs_exe.lock() = exe;
-    }
-    let snap = obs.poll_with_running(running, game.as_deref());
-    let events = obs.drain_output_events();
-    for ev in events {
-        if matches!(ev, ObsOutputEvent::ReplaySaved { .. } | ObsOutputEvent::RecordingStopped { .. }) {
-            *s.last_replay.lock() = Some(ev);
-            s.post(WM_APP_REPLAY_SAVED);
-        }
-    }
-    let (running, recording) = (snap.running, snap.recording);
-    let collections = obs.scene_collections().to_vec();
-    if publish(&s.obs, snap) | publish(&s.obs_collections, collections) {
-        s.post(WM_APP_OBS);
-    }
-    obs_every(recording, s.hub_is(HubTab::Obs) || s.hub_is(HubTab::Gaming), running, census.is_empty())
-}
-
-/// OBS poll cadence. The bar shows a live timecode while recording. With OBS closed, nothing
-/// recording and no OBS / Gaming hub open, the lane sleeps until the census sees OBS start, a game
-/// starts or a hub opens (before the first census it keeps a 5 s safety poll).
-fn obs_every(recording: bool, watched: bool, running: bool, no_census: bool) -> Option<Duration> {
-    match (recording || watched, running) {
-        (true, _) => Some(Duration::from_secs(1)),
-        (false, true) => Some(Duration::from_secs(2)),
-        (false, false) if no_census => Some(Duration::from_secs(5)),
-        (false, false) => None,
     }
 }
 
@@ -1742,25 +1990,6 @@ fn collect_ai(c: &mut AiUsageCollector, s: &Arc<Shared>) {
     *s.ai.lock() = Arc::new(snap);
     s.ai_busy.store(false, Ordering::Release);
     s.post(WM_APP_AI);
-}
-
-fn new_calendars(_: &Arc<Shared>) -> Calendars {
-    Calendars { manager: ScheduleManager::new(), sync_at: Instant::now() }
-}
-
-fn schedule_tick(c: &mut Calendars, s: &Arc<Shared>) -> Option<Duration> {
-    let now = Instant::now();
-    let snap = if now >= c.sync_at {
-        c.sync_at = now + SCHEDULE_SYNC_EVERY;
-        let feeds = s.config.lock().calendar_feeds.clone();
-        c.manager.sync(&feeds, false)
-    } else {
-        c.manager.snapshot(chrono::Utc::now().timestamp())
-    };
-    if publish(&s.schedule, snap) {
-        s.post(WM_APP_SCHEDULE);
-    }
-    Some(SCHEDULE_EVERY)
 }
 
 fn new_net(s: &Arc<Shared>) -> Net {
@@ -1827,7 +2056,7 @@ fn net_tick(n: &mut Net, s: &Arc<Shared>) -> Option<Duration> {
         // With the IP change watcher live, closed rescans are only a safety net.
         n.vpn_at = Instant::now() + pace(6, if n.ip.is_some() { VPN_SAFETY_EVERY } else { 45 });
     }
-    if Instant::now() >= n.devices_at {
+    if Instant::now() >= n.devices_at && visible {
         let mixer = AudioMixer::new().snapshot();
         changed |= publish(&s.devices, scan_devices(&mixer.outputs));
         if !s.hub_is(HubTab::Audio) {
@@ -1838,7 +2067,7 @@ fn net_tick(n: &mut Net, s: &Arc<Shared>) -> Option<Duration> {
     if changed {
         s.post(WM_APP_NET);
     }
-    Some(pace(2, 15))
+    visible.then(|| pace(2, 15))
 }
 
 // ---- v5: Control Center sampler, commands and foreground identity ---------------------------
@@ -1867,42 +2096,9 @@ pub struct V5 {
     osd_tried: bool,
 }
 
-fn new_v5(s: &Arc<Shared>) -> V5 {
-    let weak = Arc::downgrade(s);
-    aether_audio::smtc::set_listener(move || {
-        if let Some(s) = weak.upgrade() {
-            s.v5_lane.send(|_, s| {
-                refresh_control(s, |cc| cc.now_playing = aether_audio::smtc::now_playing());
-                None
-            });
-        }
-    });
-    let (weak, weak_scan) = (Arc::downgrade(s), Arc::downgrade(s));
-    // Both callbacks run on a WLAN thread: they only queue work on the v5 lane.
-    let wifi = aether_connectivity::wifi::WifiWatcher::start_with_scans(
-        move || {
-            if let Some(s) = weak.upgrade() {
-                s.v5_lane.send(|v, s| {
-                    v.status_at = Instant::now();
-                    if s.cc_is_open() && s.cc_page() == CcPage::WiFi {
-                        load_wifi(s, false);
-                    }
-                    None
-                });
-            }
-        },
-        move || {
-            if let Some(s) = weak_scan.upgrade() {
-                s.v5_lane.send(|_, s| {
-                    load_wifi(s, true);
-                    // The Hub Network tab shows the same radios.
-                    s.post(WM_APP_NET);
-                    None
-                });
-            }
-        },
-    );
-    V5 { _wifi: wifi, status_at: Instant::now(), brightness_due: false, volume: None, brightness: None, osd_tried: false }
+fn new_v5(_s: &Arc<Shared>) -> V5 {
+    // Lazy: do not spawn WinRT SMTC or WLAN watcher threads at idle boot; started on Control Center / Sound open.
+    V5 { _wifi: None, status_at: Instant::now(), brightness_due: false, volume: None, brightness: None, osd_tried: false }
 }
 
 /// Publishes `f(detail)` and wakes the open Control Center on change.
@@ -2009,15 +2205,57 @@ fn refresh_control(s: &Shared, f: impl FnOnce(&mut ControlCenterSnapshot)) {
     }
 }
 
+fn ensure_v5_watchers(v: &mut V5, s: &Arc<Shared>) {
+    static SMTC_WIRED: AtomicBool = AtomicBool::new(false);
+    if !SMTC_WIRED.swap(true, Ordering::AcqRel) {
+        let weak = Arc::downgrade(s);
+        aether_audio::smtc::set_listener(move || {
+            if let Some(s) = weak.upgrade() {
+                s.v5_lane.send(|_, s| {
+                    refresh_control(s, |cc| cc.now_playing = aether_audio::smtc::now_playing());
+                    None
+                });
+            }
+        });
+    }
+    if v._wifi.is_none() {
+        let (weak, weak_scan) = (Arc::downgrade(s), Arc::downgrade(s));
+        v._wifi = aether_connectivity::wifi::WifiWatcher::start_with_scans(
+            move || {
+                if let Some(s) = weak.upgrade() {
+                    s.v5_lane.send(|v, s| {
+                        v.status_at = Instant::now();
+                        if s.cc_is_open() && s.cc_page() == CcPage::WiFi {
+                            load_wifi(s, false);
+                        }
+                        None
+                    });
+                }
+            },
+            move || {
+                if let Some(s) = weak_scan.upgrade() {
+                    s.v5_lane.send(|_, s| {
+                        load_wifi(s, true);
+                        s.post(WM_APP_NET);
+                        None
+                    });
+                }
+            },
+        );
+    }
+}
+
 /// Event-driven sampler: idle it re-reads cheap state every 30 s; open it refreshes every 2 s and
-/// lists brightness once. Nothing that touches DDC/WMI runs while a game has the focus.
+/// lists brightness once. Only an open Control Center may request DDC/WMI during gameplay.
 fn v5_tick(v: &mut V5, s: &Arc<Shared>) -> Option<Duration> {
     sync_osd_watchers(v, s);
     let open = s.cc_is_open();
-    let gaming = s.game_focus() != GAME_FOCUS_NONE;
+    if open || s.sound_is_open() {
+        ensure_v5_watchers(v, s);
+    }
     let now = Instant::now();
     let status = now >= v.status_at;
-    let brightness = open && !gaming && std::mem::take(&mut v.brightness_due);
+    let brightness = open && std::mem::take(&mut v.brightness_due);
     if status {
         v.status_at = now + if open { CC_OPEN_EVERY } else { CC_IDLE_EVERY };
     }
@@ -2028,19 +2266,23 @@ fn v5_tick(v: &mut V5, s: &Arc<Shared>) -> Option<Duration> {
                 cc.battery = aether_system::notify_state::battery();
                 cc.ethernet_connected = aether_connectivity::wifi::ethernet_connected();
                 cc.wifi = aether_connectivity::wifi::wifi_tile();
-                // The Bluetooth radio query goes through WinRT: only while someone looks at it.
-                if open || cc.bluetooth.is_none() {
+                // The Bluetooth radio query goes through WinRT: only while Control Center is open.
+                if open {
                     cc.bluetooth = aether_connectivity::radios::radio_tile(RadioKind::Bluetooth);
+                    cc.now_playing = aether_audio::smtc::now_playing();
                 }
-                cc.now_playing = aether_audio::smtc::now_playing();
             }
             if brightness {
-                cc.displays = aether_system::brightness::list();
+                cc.displays = aether_system::brightness::list_for_controls();
             }
         });
     }
     let until = v.status_at.saturating_duration_since(Instant::now());
-    Some(until.max(Duration::from_millis(50)))
+    if open || v.osd_tried || bar_needs_v5(&s.config.lock()) {
+        Some(until.max(Duration::from_millis(50)))
+    } else {
+        None
+    }
 }
 
 fn run_control(v: &mut V5, s: &Arc<Shared>, cmd: ControlCommand) -> Option<Outcome> {
@@ -2051,12 +2293,12 @@ fn run_control(v: &mut V5, s: &Arc<Shared>, cmd: ControlCommand) -> Option<Outco
             r
         }
         ControlCommand::SetBrightness { monitor_key, pct } => {
-            let r = aether_system::brightness::set(&monitor_key, pct);
-            refresh_control(s, |cc| {
+            let r = aether_system::brightness::set_from_controls(&monitor_key, pct);
+            if r.is_ok() { refresh_control(s, |cc| {
                 if let Some(d) = cc.displays.iter_mut().find(|d| d.monitor_key == monitor_key) {
                     d.pct = pct.min(100);
                 }
-            });
+            }); }
             if r.is_err() {
                 v.brightness_due = true;
             }
@@ -2528,7 +2770,8 @@ fn fast_loop(s: Arc<Shared>) {
             let focus = s.game_focus();
             let cfg = s.config.lock().clone();
             let watched = metrics_watched(&s);
-            advance(&mut next_metrics, metrics_every(focus, watched || bar_shows_live_metrics(&cfg), paused));
+            let gaming_active = s.game.lock().active_game.is_some();
+            advance(&mut next_metrics, metrics_every(focus, watched || bar_shows_live_metrics(&cfg, gaming_active), paused));
             if paused {
                 continue;
             }
@@ -2567,10 +2810,14 @@ fn metrics_watched(s: &Shared) -> bool {
     s.hub_is(HubTab::Metrics) || s.hub_is(HubTab::Productivity) || s.cc_is_open()
 }
 
-/// The bar shows a value that moves every sample (CPU, RAM, GPU, network).
-fn bar_shows_live_metrics(cfg: &Config) -> bool {
+/// The bar shows a value that moves every sample (CPU, RAM, GPU, network, or active gaming).
+fn bar_shows_live_metrics(cfg: &Config, gaming_active: bool) -> bool {
     use BarModuleId::{Cpu, Gaming, Gpu, Network, Ram};
-    cfg.bar_layout.modules.iter().any(|m| m.visible && matches!(m.id, Cpu | Ram | Gpu | Network | Gaming))
+    cfg.bar_layout.modules.iter().any(|m| {
+        m.visible
+            && (matches!(m.id, Cpu | Ram | Gpu | Network)
+                || (gaming_active && m.id == Gaming))
+    })
 }
 
 /// Metrics cadence: game in focus 5 s; someone looks 2 s; else (and while paused) 10 s.
@@ -2650,12 +2897,7 @@ fn network_wanted(s: &Shared, cfg: &Config) -> bool {
 fn sample_census(s: &Arc<Shared>) {
     diag::bump(Counter::CensusSamples);
     let census = Census::capture_shared();
-    let prev = std::mem::replace(&mut *s.census.lock(), census.clone());
-    // The OBS lane sleeps while OBS is closed and nobody looks: wake it when OBS appears.
-    let obs = s.obs_exe.lock().clone();
-    if !obs.is_empty() && census.has_process(&obs) && !prev.has_process(&obs) {
-        s.obs_lane.send(|_, _| None);
-    }
+    *s.census.lock() = census.clone();
     let games = s.config.lock().game_executables.clone();
     let game = detect_game_status_with_census(&census, &games);
     let game_changed = s.game.lock().active_game != game.active_game;
@@ -2663,8 +2905,7 @@ fn sample_census(s: &Arc<Shared>) {
         s.post(WM_APP_GAME);
     }
     if game_changed {
-        // Per-game OBS automation right away; the slow loop republishes the game state.
-        s.obs_lane.send(|_, _| None);
+        // The slow loop republishes the game state.
         s.kick_slow();
     }
 }
@@ -2768,13 +3009,11 @@ pub fn probe_elevated_helper() -> bool {
 const HELPER_TASK: &str = r"\AetherShell\ElevatedHelper";
 const PIPE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const TASK_START_TIMEOUT: Duration = Duration::from_secs(3);
-const ONE_SHOT_TIMEOUT: Duration = Duration::from_secs(30);
-#[allow(dead_code)]
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Sends a single RTSS global FPS cap request (`0` = unlimited or `30..=500`) for every configured
-/// game, falling back to the scheduled task or a one-shot UAC run of the helper.
+/// game, falling back to the scheduled task when installed.
 pub fn request_elevated_rtss_cap(fps_limit: u32) -> Result<String, String> {
     let games = crate::app::shared().config.lock().game_executables.clone();
     let r = request_elevated_rtss_profile(None, fps_limit, None, false, games);
@@ -2782,15 +3021,6 @@ pub fn request_elevated_rtss_cap(fps_limit: u32) -> Result<String, String> {
         helper_self_exclude();
     }
     r
-}
-
-/// Points `exe`'s own RTSS profile at the Global cap (so it no longer overrides it) and keeps our
-/// own processes unhooked.
-#[allow(dead_code)]
-pub fn request_use_global_cap(exe: String, fps_limit: u32) -> Result<String, String> {
-    request_elevated_rtss_profile(Some(exe), fps_limit, None, false, Vec::new())?;
-    helper_self_exclude();
-    Ok("Uses the Global cap now".into())
 }
 
 /// Best-effort `rtss_self_exclude` (`aether-shell.exe` / `aether-lens.exe` profiles with hooking
@@ -2911,86 +3141,7 @@ fn start_helper_task() -> bool {
         && wait_for_helper(TASK_START_TIMEOUT)
 }
 
-/// Quotes one argument for `CommandLineToArgvW` (backslashes before quotes are doubled).
-fn quote_arg(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    let mut slashes = 0usize;
-    for ch in arg.chars() {
-        match ch {
-            '\\' => {
-                slashes += 1;
-                continue;
-            }
-            '"' => out.extend(std::iter::repeat_n('\\', slashes * 2 + 1)),
-            _ => out.extend(std::iter::repeat_n('\\', slashes)),
-        }
-        slashes = 0;
-        out.push(ch);
-    }
-    out.extend(std::iter::repeat_n('\\', slashes * 2));
-    out.push('"');
-    out
-}
-
-/// `ShellExecuteExW("runas")` + wait; returns the process exit code. UAC cancel is an error.
-fn run_elevated_and_wait(file: &std::path::Path, params: &str, timeout: Duration) -> Result<u32, String> {
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
-    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_HIDE};
-
-    let file_w = HSTRING::from(file.as_os_str());
-    let params_w = HSTRING::from(params);
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: w!("runas"),
-        lpFile: PCWSTR(file_w.as_ptr()),
-        lpParameters: PCWSTR(params_w.as_ptr()),
-        nShow: SW_HIDE.0,
-        ..Default::default()
-    };
-    // SAFETY: `info` and its wide strings outlive the synchronous call; the returned process handle
-    // is waited on and closed exactly once below.
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        ShellExecuteExW(&mut info).map_err(|e| {
-            if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
-                "Administrator approval was cancelled".to_string()
-            } else {
-                format!("Could not start elevated process: {e}")
-            }
-        })?;
-        if info.hProcess.is_invalid() {
-            return Err("Elevated process did not start".into());
-        }
-        let waited = WaitForSingleObject(info.hProcess, timeout.as_millis() as u32);
-        let mut code = 0u32;
-        let got = GetExitCodeProcess(info.hProcess, &mut code);
-        let _ = CloseHandle(info.hProcess);
-        if waited != WAIT_OBJECT_0 {
-            return Err("Elevated process did not finish in time".into());
-        }
-        got.map_err(|e| format!("Read exit code: {e}"))?;
-        Ok(code)
-    }
-}
-
-/// `aether-elevated --apply` exit code → outcome.
-fn apply_outcome(code: u32) -> Result<String, String> {
-    match code {
-        0 => Ok("RTSS profile updated".into()),
-        2 => Err("The helper rejected this RTSS request".into()),
-        3 => Err("RTSS is not installed".into()),
-        4 => Err("RTSS did not accept the profile update".into()),
-        c => Err(format!("Elevated helper failed (code {c})")),
-    }
-}
-
-/// Applies an RTSS profile update (Global or per-exe): helper pipe, else the scheduled task, else a
-/// one-shot `runas` of the Program Files helper; otherwise [`ERR_ELEVATED_NOT_RUNNING`].
+/// Use only the already configured helper, without triggering an elevation prompt.
 pub fn request_elevated_rtss_profile(
     profile: Option<String>,
     fps_limit: u32,
@@ -3009,69 +3160,7 @@ pub fn request_elevated_rtss_profile(
     if probe_elevated_helper() || start_helper_task() {
         return pipe_request(&req);
     }
-    let Some(exe) = helper_exe() else {
-        return Err(ERR_ELEVATED_NOT_RUNNING.into());
-    };
-    let params = format!("--apply {}", quote_arg(&req.to_string()));
-    run_elevated_and_wait(&exe, &params, ONE_SHOT_TIMEOUT).and_then(apply_outcome)
-}
-
-/// Ensures RTSS is running: through the helper when up (no prompt), else `ShellExecuteW` (UAC) of
-/// the configured `RTSS.exe` first.
-#[allow(dead_code)]
-pub fn ensure_rtss_running_or_launch(rtss_exe: &str) -> Result<String, String> {
-    if probe_elevated_helper() {
-        if let Ok(msg) = pipe_request(&serde_json::json!({ "op": "ensure_rtss_running" })) {
-            return Ok(msg);
-        }
-    }
-    launch_rtss_configured(rtss_exe).map(|_| "Launched RTSS".into())
-}
-
-/// `launch_rtss_at` with the configured path (empty = auto-detect).
-#[allow(dead_code)]
-pub fn launch_rtss_configured(rtss_exe: &str) -> Result<(), String> {
-    let exe = rtss_exe.trim();
-    aether_system::launch_rtss_at((!exe.is_empty()).then(|| Path::new(exe)))
-}
-
-/// `scripts\Install-AetherShell.ps1` next to (or above) the running exe, else the default checkout.
-#[allow(dead_code)]
-fn installer_script() -> Option<std::path::PathBuf> {
-    let rel = std::path::Path::new("scripts").join("Install-AetherShell.ps1");
-    let exe = std::env::current_exe().ok();
-    let from_exe = exe.as_deref().and_then(|e| e.ancestors().skip(1).map(|d| d.join(&rel)).find(|p| p.is_file()));
-    from_exe.or_else(|| {
-        let home = std::env::var_os("USERPROFILE")?;
-        Some(std::path::PathBuf::from(home).join("Documents").join("AetherShell").join(&rel)).filter(|p| p.is_file())
-    })
-}
-
-/// Runs the installer with `-NoLaunch -IncludeElevated -RegisterElevatedTask` through UAC, then
-/// waits briefly for the helper pipe.
-#[allow(dead_code)]
-pub fn install_elevated_helper_uac() -> Result<String, String> {
-    let script = installer_script().ok_or("Install-AetherShell.ps1 not found")?;
-    let mut params = format!(
-        "-NoProfile -ExecutionPolicy Bypass -File {} -NoLaunch -IncludeElevated -RegisterElevatedTask",
-        quote_arg(&script.to_string_lossy())
-    );
-    if let (Ok(domain), Ok(user)) = (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
-        params.push_str(&format!(" -TaskUser {}", quote_arg(&format!("{domain}\\{user}"))));
-    }
-    let source = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
-        .filter(|d| d.join("aether-elevated.exe").is_file());
-    if let Some(dir) = source {
-        params.push_str(&format!(" -SourceDir {}", quote_arg(&dir.to_string_lossy())));
-    }
-    let powershell = system32(r"WindowsPowerShell\v1.0\powershell.exe");
-    match run_elevated_and_wait(&powershell, &params, INSTALL_TIMEOUT)? {
-        0 if wait_for_helper(TASK_START_TIMEOUT) => Ok("Helper installed and running".into()),
-        0 => Ok("Helper installed; it starts at next sign-in".into()),
-        c => Err(format!("Helper setup failed (code {c})")),
-    }
+    Err(ERR_ELEVATED_NOT_RUNNING.into())
 }
 
 /// RTSS profile files read only when one of their mtimes (or the game list) changed.
@@ -3148,28 +3237,13 @@ fn games_due(last: Option<Instant>, gaming_opened: bool, launcher_used: bool) ->
     }
 }
 
-/// Folders watched for new captures: Screenshots, Downloads (opt-in), OBS output (subtree).
-fn watch_dirs(sources: &aether_media::MediaSources) -> Vec<(PathBuf, DropKind, bool)> {
-    let mut v = Vec::new();
-    if let Some(d) = &sources.screenshots {
-        v.push((d.clone(), DropKind::Screenshot, false));
-    }
-    if let Some(d) = &sources.downloads {
-        v.push((d.clone(), DropKind::Download, false));
-    }
-    if let Some(d) = &sources.obs {
-        v.push((d.clone(), DropKind::Recording, true));
-    }
-    v
-}
-
 fn start_watcher(s: &Arc<Shared>, dirs: Vec<(PathBuf, DropKind, bool)>) -> Option<FolderWatcher> {
     if dirs.is_empty() {
         return None;
     }
     let (events, overflow) = (s.clone(), s.clone());
     let on_event = move |ev: CaptureEvent| {
-        events.media_dirty.store(true, Ordering::Release);
+        events.shots_dirty.store(true, Ordering::Release);
         events.kick_slow();
         events.jobs.send(move |_, s| {
             post_capture(s, ev);
@@ -3177,7 +3251,7 @@ fn start_watcher(s: &Arc<Shared>, dirs: Vec<(PathBuf, DropKind, bool)>) -> Optio
         });
     };
     let on_overflow = move |_: DropKind| {
-        overflow.media_dirty.store(true, Ordering::Release);
+        overflow.shots_dirty.store(true, Ordering::Release);
         overflow.kick_slow();
     };
     FolderWatcher::start(dirs, on_event, on_overflow).ok()
@@ -3198,12 +3272,9 @@ fn bar_scale(raw: isize) -> f32 {
 /// Card title and meta line of a new capture (sentence case, no paths).
 fn capture_text(kind: DropKind, path: &Path, dims: Option<(u32, u32)>, bytes: u64) -> (String, String) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let still = dims.is_some();
     let title = match kind {
         DropKind::Screenshot => "Screenshot saved",
         DropKind::Download => "Download finished",
-        DropKind::Recording if still => "Screenshot saved",
-        DropKind::Recording => "Recording saved",
     };
     let mut parts = Vec::new();
     if kind == DropKind::Download {
@@ -3245,50 +3316,44 @@ fn post_capture(s: &Shared, event: CaptureEvent) {
     }
 }
 
-/// Media library + screenshot strip, rescanned on watcher events (debounced) or every 120 s.
-struct MediaScan {
-    lib: aether_media::MediaLibrary,
+/// Screenshot strip (plus the opt-in Downloads watch), rescanned on watcher events (debounced)
+/// or every 120 s.
+struct ShotScan {
     store: ScreenshotStore,
     watcher: Option<(Vec<(PathBuf, DropKind, bool)>, FolderWatcher)>,
-    obs_dirs: aether_obs::ObsOutputDirs,
-    obs_dirs_at: Option<Instant>,
     scanned_at: Option<Instant>,
     dirty_since: Option<Instant>,
     shots_sig: Option<Vec<(String, u64, u64)>>,
-    media_sig: Option<Vec<(String, u64, u64)>>,
 }
 
-impl MediaScan {
+impl ShotScan {
     fn new() -> Self {
         Self {
-            lib: aether_media::MediaLibrary::new(),
             store: ScreenshotStore::with_thumb(ThumbSize::Card, 1.0),
             watcher: None,
-            obs_dirs: Default::default(),
-            obs_dirs_at: None,
             scanned_at: None,
             dirty_since: None,
             shots_sig: None,
-            media_sig: None,
         }
     }
 
     /// Rescans when due; returns the next instant it wants to run (debounce end).
     fn tick(&mut self, s: &Arc<Shared>, cfg: &Config, focused_game: bool) -> Option<Instant> {
         let now = Instant::now();
-        if s.media_dirty.swap(false, Ordering::AcqRel) && self.dirty_since.is_none() {
+        if s.shots_dirty.swap(false, Ordering::AcqRel) && self.dirty_since.is_none() {
             self.dirty_since = Some(now);
         }
         // A game in focus: changes wait (the pop-up is posted by the watcher regardless).
         if focused_game && self.scanned_at.is_some() {
             return None;
         }
-        let debounced = self.dirty_since.filter(|t| now.saturating_duration_since(*t) < MEDIA_DEBOUNCE);
+        let debounced = self.dirty_since.filter(|t| now.saturating_duration_since(*t) < SHOTS_DEBOUNCE);
         if let Some(t) = debounced {
-            return Some(t + MEDIA_DEBOUNCE);
+            return Some(t + SHOTS_DEBOUNCE);
         }
-        let due = self.scanned_at.is_none_or(|t| now.saturating_duration_since(t) >= MEDIA_RESYNC);
-        if self.dirty_since.is_none() && !due {
+        let due = self.scanned_at.is_none_or(|t| now.saturating_duration_since(t) >= SHOTS_RESYNC);
+        // Lazy at idle: no scan at boot unless the Shots pill is visible or explicitly dirtied.
+        if self.dirty_since.is_none() && (!due || !bar_needs_shot_scan(cfg)) {
             return None;
         }
         self.dirty_since = None;
@@ -3297,70 +3362,48 @@ impl MediaScan {
     }
 
     fn scan(&mut self, s: &Arc<Shared>, cfg: &Config) {
-        let now = Instant::now();
-        if self.obs_dirs_at.is_none_or(|t| now.saturating_duration_since(t) >= OBS_DIRS_EVERY) {
-            self.obs_dirs = aether_obs::discover_output_dirs();
-            self.obs_dirs_at = Some(now);
-        }
-        self.scanned_at = Some(now);
+        self.scanned_at = Some(Instant::now());
         let shots_dir = match cfg.screenshots_dir.trim() {
-            "" => aether_system::resolve_screenshots_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(),
-            d => d.to_string(),
+            "" => aether_system::resolve_screenshots_dir().unwrap_or_default(),
+            d => PathBuf::from(d),
         };
-        self.lib.set_replay_prefix(&self.obs_dirs.replay_prefix);
-        self.lib.set_ram_budget(aether_media::MediaLibrary::budget_for(&cfg.media));
-        let mut sources = aether_media::MediaSources::from_config(&cfg.media, &shots_dir);
-        if cfg.media.watch_obs && cfg.media.obs_recordings_dir.is_none() {
-            if let Some(dir) = self.obs_dirs.recordings.clone() {
-                sources.obs = Some(dir);
+        let mut dirs = Vec::new();
+        if !shots_dir.as_os_str().is_empty() {
+            dirs.push((shots_dir.clone(), DropKind::Screenshot, false));
+        }
+        // Opt-in Downloads watch: "Download finished" cards and the Dock's Downloads stack.
+        if cfg.media.watch_downloads {
+            let custom = cfg.media.downloads_dir.as_deref().map(str::trim).filter(|d| !d.is_empty());
+            if let Some(d) = custom.map(PathBuf::from).or_else(dirs::download_dir) {
+                dirs.push((d, DropKind::Download, false));
             }
         }
-        let dirs = watch_dirs(&sources);
         let healthy = self.watcher.as_ref().is_some_and(|(d, w)| *d == dirs && w.is_healthy());
         if !healthy {
             self.watcher = start_watcher(s, dirs.clone()).map(|w| (dirs, w));
         }
-
-        let ids: Vec<String> = self.lib.refresh_sources(&sources).iter().take(24).map(|m| m.id.clone()).collect();
-        for id in ids {
-            let _ = self.lib.thumbnail(&id);
-        }
-        let items = self.lib.items();
-        // One directory scan feeds both: the strip comes from the library's screenshots.
         let scale = bar_scale(s.bar_hwnd.load(Ordering::Acquire));
         self.store.set_thumb(ThumbSize::Card, scale);
-        let shots = self.store.refresh_from_items(items);
+        let shots = self.store.refresh(&shots_dir.to_string_lossy());
         let sig: Vec<_> = shots.iter().map(|i| (i.path.clone(), i.modified_epoch, i.size_bytes)).collect();
         if self.shots_sig.as_ref() != Some(&sig) {
             *s.shots.lock() = Arc::new(shots.to_vec());
             self.shots_sig = Some(sig);
             s.post(WM_APP_SHOTS);
         }
-        let msig: Vec<_> =
-            items.iter().take(60).map(|i| (i.path.clone(), i.modified_epoch, i.thumb_bgra.len() as u64)).collect();
-        if self.media_sig.as_ref() != Some(&msig) {
-            let owned = items.to_vec();
-            *s.media.lock() = Arc::new(owned.clone());
-            if let Some(mut e) = s.engine.try_lock() {
-                if let Some(eng) = e.as_mut() {
-                    eng.set_media(owned);
-                }
-            }
-            self.media_sig = Some(msig);
-            s.post(WM_APP_MEDIA);
-        }
     }
 }
 
 fn slow_loop(s: Arc<Shared>) {
     let _com = Com::new(COINIT_MULTITHREADED);
-    let mut media = MediaScan::new();
+    let mut shot_scan = ShotScan::new();
     let mut profiles = RtssProfiles::default();
     let mut cached_games: Arc<Vec<DiscoveredGame>> = Arc::default();
     let mut games_changed = false;
     let mut games_at: Option<Instant> = None;
-    // Startup: the one `schtasks.exe` query outside of user actions.
-    let mut helper = helper_state();
+    // Lazy: avoid spawning `schtasks.exe` or scanning 11 game storefronts at idle boot.
+    let mut helper = HelperState::default();
+    let mut helper_checked = false;
     let mut probe_at = Instant::now() + HELPER_PROBE_EVERY;
     let mut hz_at: Option<Instant> = None;
     let mut gaming_was_open = false;
@@ -3382,7 +3425,8 @@ fn slow_loop(s: Arc<Shared>) {
         gaming_was_open = gaming_hub;
         let launcher_used = s.launcher_used.swap(false, Ordering::AcqRel);
 
-        if !playing && games_due(games_at, gaming_opened, launcher_used) {
+        let approvals_pending = games_at.is_none() && !cfg.gaming.elevated_game_tasks.is_empty();
+        if !playing && (gaming_opened || launcher_used || approvals_pending) && games_due(games_at, gaming_opened, launcher_used) {
             let found = aether_games::discover_games(&cfg.gaming);
             let updated_games = *cached_games != found;
             games_changed |= updated_games;
@@ -3405,11 +3449,12 @@ fn slow_loop(s: Arc<Shared>) {
                 s.post(WM_APP_ENGINE);
             }
         }
-        if s.helper_stale.swap(false, Ordering::AcqRel) {
+        if s.helper_stale.swap(false, Ordering::AcqRel) || (gaming_opened && !helper_checked) {
             helper = helper_state();
+            helper_checked = true;
             profiles.invalidate();
             probe_at = now + HELPER_PROBE_EVERY;
-        } else if !playing && now >= probe_at {
+        } else if helper_checked && !playing && now >= probe_at {
             helper = probe_helper(helper);
             probe_at = now + HELPER_PROBE_EVERY;
         }
@@ -3467,7 +3512,7 @@ fn slow_loop(s: Arc<Shared>) {
             }
         }
 
-        let wake = media.tick(&s, &cfg, focused);
+        let wake = shot_scan.tick(&s, &cfg, focused);
         let every = slow_every(playing, gaming_hub);
         next = wake.map_or(now + every, |w| w.min(now + every));
     }
@@ -3506,6 +3551,110 @@ mod tests {
     use aether_types::{AudioDeviceItem, VpnEntry};
 
     #[test]
+    fn only_unique_approved_launchers_redirect() {
+        let mut game = DiscoveredGame {
+            id: "one".into(), exe_path: "game.exe".into(), launcher_exe: "studio.exe".into(),
+            requires_admin: true, kernel_anticheat: true, prefer_direct_exe: true, ..Default::default()
+        };
+        let mut cfg = aether_types::GamingConfig::default();
+        assert!(game_target(&[game.clone()], &cfg, "studio.exe").is_none());
+        cfg.elevated_game_tasks.push(aether_types::ElevatedGameTask {
+            game_id: game.id.clone(), name: "One".into(), task: "one".into(), exe_path: game.exe_path.clone(),
+        });
+        assert!(game_target(&[game.clone()], &cfg, "STUDIO.EXE").is_some());
+        assert!(game_target(&[game.clone(), game.clone()], &cfg, "studio.exe").is_none());
+        game.launcher = aether_types::GameLauncherKind::PerfectWorld;
+        game.install_dir = r"C:\Games".into();
+        game.working_dir = r"C:\Games\Region".into();
+        assert!(game_target(&[game.clone()], &cfg, r"C:\Games\Region\studio.exe").is_some());
+        assert!(game_target(&[game.clone()], &cfg, r"C:\Other\studio.exe").is_none());
+        game.prefer_direct_exe = false;
+        assert!(game_target(&[game], &cfg, "studio.exe").is_none());
+    }
+
+    #[test]
+    fn game_menus_find_the_game_behind_a_tile() {
+        let make = |id: &str, dir: &str, exe: &str, launcher: &str| DiscoveredGame {
+            id: id.into(), install_dir: dir.into(), exe_path: format!(r"{dir}\{exe}"), launcher_exe: launcher.into(),
+            prefer_direct_exe: true, ..Default::default()
+        };
+        let games = [
+            make("a", r"C:\Games\A", r"Client\a.exe", r"C:\Games\A\launcher.exe"),
+            make("b", r"C:\Hub\games\B", "b.exe", r"C:\Hub\launcher.exe"),
+            make("c", r"C:\Hub\games\C", "c.exe", r"C:\Hub\launcher.exe"),
+        ];
+        let id = |exe: &str, launcher: bool| game_of(&games, exe, launcher).map(|g| g.id.as_str());
+        assert_eq!(id(r"c:\games\a\CLIENT\a.exe", false), Some("a"));
+        assert_eq!(id(r"C:\Games\A\Client\Win64\Sub.exe", false), Some("a"), "the window may be another program");
+        assert_eq!(id(r"C:\Games\A\launcher.exe", true), Some("a"), "pinned launcher");
+        assert_eq!(id(r"C:\Games\A\launcher.exe", false), None, "open launcher window");
+        assert_eq!(id(r"C:\Games\A\3.1\launcher_main.exe", false), None);
+        assert_eq!(id(r"C:\Hub\launcher.exe", true), None, "shared launcher");
+        assert_eq!(id(r"C:\Games\AB\x.exe", false), None, "folder with the same start");
+        assert_eq!((id("", true), id("a.exe", true)), (None, None));
+    }
+
+    #[test]
+    fn game_menus_offer_what_a_click_does_not_do() {
+        let mut game = DiscoveredGame {
+            id: "hoyoplay:hk4e_global".into(), install_dir: r"C:\Hub\games\B".into(), exe_path: r"C:\Hub\games\B\b.exe".into(),
+            launcher_exe: r"C:\Hub\launcher.exe".into(), prefer_direct_exe: true, requires_admin: true, kernel_anticheat: true,
+            ..Default::default()
+        };
+        let other = DiscoveredGame { id: "hoyoplay:nap_global".into(), exe_path: r"C:\Hub\games\C\c.exe".into(), install_dir: r"C:\Hub\games\C".into(), ..game.clone() };
+        let mut cfg = aether_types::GamingConfig::default();
+        let labels = |games: &[DiscoveredGame], cfg: &aether_types::GamingConfig, opened, windows: &[&str]| {
+            choices_for(games, cfg, opened, windows).into_iter().map(|(l, _)| l).collect::<Vec<_>>()
+        };
+        let both = ["Open launcher", "Always open launcher"];
+        let hub = [game.clone(), other];
+        assert_eq!(labels(&hub, &cfg, (r"C:\Hub\games\B\b.exe", ""), &[]), both, "started directly");
+        assert_eq!(labels(&hub, &cfg, ("", ""), &[r"C:\Hub\games\B\b.exe"]), both, "running");
+        // Its shortcut opens the shared launcher already.
+        assert_eq!(labels(&hub, &cfg, (r"C:\Hub\launcher.exe", "--game=hk4e_global"), &[]), ["Start without launcher"]);
+        assert!(labels(&hub, &cfg, (r"C:\Hub\launcher.exe", ""), &[]).is_empty(), "the launcher itself");
+        // A launcher shortcut that is redirected to the approved game starts it directly.
+        game.id = "kuro:wuwa".into();
+        let alone = [game.clone()];
+        assert_eq!(labels(&alone, &cfg, (r"C:\Hub\launcher.exe", ""), &[]), ["Start without launcher"]);
+        cfg.elevated_game_tasks.push(aether_types::ElevatedGameTask {
+            game_id: game.id.clone(), name: "B".into(), task: "b".into(), exe_path: game.exe_path.clone(),
+        });
+        assert_eq!(labels(&alone, &cfg, (r"C:\Hub\launcher.exe", ""), &[]), both);
+        assert_eq!(labels(&alone, &cfg, (r"C:\Hub\launcher.exe", "--game Aki"), &[]), ["Start without launcher"]);
+        assert!(labels(&alone, &cfg, (r"C:\Windows\notepad.exe", ""), &[]).is_empty());
+    }
+
+    #[test]
+    #[ignore = "read-only check of installed games and current profile"]
+    fn validate_live_game_approvals() {
+        let profile = aether_config::load_readonly().config;
+        let shared = Shared::new(profile.clone());
+        let cfg = profile.gaming;
+        let games = aether_games::discover_games(&cfg);
+        if let Some(paths) = std::env::var_os("SNOW_CHECK_GAME_SHORTCUTS") {
+            for path in std::env::split_paths(&paths) {
+                let plan = approved_game_plan(&shared, &path.to_string_lossy()).expect("shortcut has an approval");
+                aether_games::launch::validate_task(&plan).unwrap();
+                println!("Verified {} -> {}", path.display(), plan.name);
+            }
+        }
+        for task in &cfg.elevated_game_tasks {
+            let game = game_target(&games, &cfg, &task.exe_path).expect("approved game discovered");
+            let plan = aether_games::plan_launch(game, &cfg);
+            println!("{}: {} / {}", game.name, plan.describe(), game.launcher_exe);
+            aether_games::launch::validate_task(&plan).unwrap();
+            let cold = approved_game_plan(&shared, &task.exe_path).expect("cold pin");
+            assert_eq!(cold, plan);
+            if let Some(shortcut) = profile.dock.window_exes.iter().find(|(_, exe)| exe.eq_ignore_ascii_case(&task.exe_path)) {
+                let shortcut_plan = approved_game_plan(&shared, shortcut.0).expect("approved shortcut");
+                assert_eq!(shortcut_plan, plan);
+                println!("Verified shortcut for {}", game.name);
+            }
+        }
+    }
+
+    #[test]
     fn clip_thumbs_fit_320x180_without_upscaling() {
         assert_eq!(clip_thumb_dims(1920, 1080), (320, 180));
         assert_eq!(clip_thumb_dims(1080, 1920), (101, 180));
@@ -3521,8 +3670,6 @@ mod tests {
         let (t, m) = capture_text(DropKind::Download, Path::new(r"C:\d\setup.zip"), None, 2048);
         assert_eq!(t, "Download finished");
         assert!(m.starts_with("setup.zip · "), "{m}");
-        assert_eq!(capture_text(DropKind::Recording, Path::new("a.mp4"), None, 0).0, "Recording saved");
-        assert_eq!(capture_text(DropKind::Recording, Path::new("a.png"), Some((1, 1)), 0).0, "Screenshot saved");
     }
 
     #[test]
@@ -3532,28 +3679,23 @@ mod tests {
         assert_eq!(census_every(GAME_FOCUS_NONE + 1, true, false), CENSUS_GAME_EVERY);
         assert_eq!(census_every(GAME_FOCUS_NONE, true, true), CENSUS_PAUSED_EVERY);
         assert_eq!((CENSUS_EVERY, CENSUS_METRICS_EVERY, CENSUS_GAME_EVERY, CENSUS_PAUSED_EVERY), (
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             Duration::from_secs(2),
             Duration::from_secs(5),
-            Duration::from_secs(10)
+            Duration::from_secs(60)
         ));
     }
 
     #[test]
-    fn idle_cadences_back_off_and_obs_sleeps_when_closed() {
-        let (fast, game, idle) = (Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10));
+    fn idle_cadences_back_off() {
+        let (fast, game, idle) = (Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15));
         assert_eq!(metrics_every(GAME_FOCUS_NONE, true, false), fast);
         assert_eq!(metrics_every(GAME_FOCUS_NONE, false, false), idle);
         assert_eq!(metrics_every(GAME_FOCUS_FULLSCREEN, true, false), game);
         assert_eq!(metrics_every(GAME_FOCUS_NONE, true, true), idle, "paused");
-        assert_eq!(slow_every(false, false), Duration::from_secs(10));
+        assert_eq!(slow_every(false, false), Duration::from_secs(30));
         assert_eq!(slow_every(true, false), Duration::from_secs(3));
         assert_eq!(slow_every(false, true), Duration::from_secs(3));
-        assert_eq!(obs_every(false, false, false, false), None, "OBS closed, nobody looks");
-        assert_eq!(obs_every(false, false, false, true), Some(Duration::from_secs(5)), "before the first census");
-        assert_eq!(obs_every(false, false, true, false), Some(Duration::from_secs(2)));
-        assert_eq!(obs_every(true, false, true, false), Some(Duration::from_secs(1)));
-        assert_eq!(obs_every(false, true, false, false), Some(Duration::from_secs(1)));
     }
 
     #[test]
@@ -3570,11 +3712,11 @@ mod tests {
         assert_eq!(BarMetricsKey::of(&snap, &cfg), hidden, "hidden modules never repaint the bar");
         snap.audio.muted = !snap.audio.muted;
         assert_ne!(BarMetricsKey::of(&snap, &cfg), hidden, "volume / mute always do");
-        assert!(!bar_shows_live_metrics(&cfg));
+        assert!(!bar_shows_live_metrics(&cfg, false));
 
         if let Some(m) = cfg.bar_layout.modules.iter_mut().find(|m| m.id == BarModuleId::Cpu) {
             m.visible = true;
-            assert!(bar_shows_live_metrics(&cfg));
+            assert!(bar_shows_live_metrics(&cfg, false));
             let a = BarMetricsKey::of(&snap, &cfg);
             snap.cpu.usage_pct = 48.2;
             assert_eq!(BarMetricsKey::of(&snap, &cfg), a, "same rounded percent");
@@ -3761,21 +3903,7 @@ mod tests {
     }
 
     #[test]
-    fn quote_arg_round_trips_json_for_command_line_to_argv() {
-        assert_eq!(quote_arg("plain"), "\"plain\"");
-        assert_eq!(quote_arg(r#"{"op":"ping"}"#), r#""{\"op\":\"ping\"}""#);
-        assert_eq!(quote_arg(r"C:\dir\"), r#""C:\dir\\""#);
-        assert_eq!(quote_arg(r#"a\"b"#), r#""a\\\"b""#);
-        assert_eq!(quote_arg(""), "\"\"");
-    }
-
-    #[test]
-    fn helper_exit_codes_and_replies_map_to_outcomes() {
-        assert!(apply_outcome(0).is_ok());
-        for code in [2, 3, 4, 1, 1223] {
-            assert!(apply_outcome(code).is_err(), "{code}");
-        }
-        assert_eq!(apply_outcome(3).unwrap_err(), "RTSS is not installed");
+    fn helper_replies_map_to_outcomes() {
         assert_eq!(helper_reply(r#"{"ok":true,"message":"Global 141"}"#), Ok("Global 141".into()));
         assert_eq!(helper_reply(r#"{"ok":false,"message":"bad"}"#), Err("bad".into()));
         assert!(helper_reply("not json").is_err());
@@ -3928,8 +4056,6 @@ mod tests {
             WM_APP_REDRAW,
             WM_APP_DISMISS,
             WM_APP_AI,
-            WM_APP_SCHEDULE,
-            WM_APP_OBS,
             WM_APP_NET,
             WM_APP_FILES,
             WM_APP_AUDIO,
@@ -3937,13 +4063,10 @@ mod tests {
             WM_APP_LAUNCHED,
             WM_APP_WIN_START,
             WM_APP_DOCK,
-            WM_APP_MEDIA,
             WM_APP_CLIPBOARD,
             WM_APP_GAMES,
-            WM_APP_REPLAY_SAVED,
             WM_APP_SETTINGS,
             WM_APP_TRAY_MENU,
-            WM_APP_TOAST,
             WM_APP_HUB_MENU,
             WM_APP_DOCK_MENU,
             WM_APP_DOCK_ICONS,

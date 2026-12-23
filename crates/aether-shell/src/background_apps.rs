@@ -1,12 +1,14 @@
 //! Background apps popover: the Windows notification-area (tray) apps, read through UI
 //! Automation by `aether_system::tray_icons`, under the bar's tray pill.
 //!
-//! - Rows show the app icon (registry `IconSnapshot` PNG, else a glyph) and its name. Names and
+//! - Rows show the app icon (registry `IconSnapshot` PNG, else a monogram) and its name. Names and
 //!   icons are display-only: never logged, never persisted.
-//! - Left click invokes the item (UIA `InvokePattern`); when that fails the hidden Windows tray
-//!   peeks instead.
+//! - Open restores the main app window first and resolves live icons for tray-only apps.
 //! - Right click opens the app's own tray menu: the tray peeks, a tagged right click is injected
 //!   at the item's bounds, and the tray re-hides on a timer.
+//!   Without a verified live target Snow leaves the tray visible and reports the failure.
+//! - Keyboard: Up/Down focus (scrolled into view), Enter/Space open, Right/Apps/Shift+F10 menu;
+//!   the Peek slot is focusable on the list and on the fallback card. A hint line says so.
 //! - `TrayState::Unavailable` (or `desktop.tray_uia = false`) shows an honest fallback card.
 //!
 //! Tray reads run only while this popover is open ([`crate::worker::Shared::set_tray_wanted`]).
@@ -14,7 +16,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use aether_types::{DesignTokens, ThemePalette, TrayItem, TrayState};
+use aether_types::{DesignTokens, TrayItem, TrayState};
 use aether_ui::motion::PressFeedback;
 use aether_ui::scene::{Align, BitmapData, Canvas, FontRole, Rect};
 use aether_ui::widgets::{focus_ring, Button, ButtonStyle, ListRow, ListRowStyle, SectionHeader};
@@ -25,9 +27,10 @@ use crate::control_center::pop::{self, Input, Pop};
 pub const WIDTH: f32 = 344.0;
 const PAD: f32 = 16.0;
 const IW: f32 = WIDTH - 2.0 * PAD;
-const GROUP_GAP: f32 = 16.0;
+/// Fallback card height with its Peek button.
+const FALLBACK_H: f32 = 124.0;
 const ROW_H: f32 = 44.0;
-const ICON: f32 = 20.0;
+const ICON: f32 = 24.0;
 /// Maximum items shown (scrollable when taller than the monitor work area).
 const MAX_ROWS: usize = 32;
 /// Re-hides a peeked Windows tray (owner window timer id).
@@ -38,12 +41,74 @@ pub const DATA_PEEK: usize = 0x10;
 /// Icons are decoded at most this large (px).
 const ICON_PX: u32 = 32;
 
-const GLYPH_APP: &str = "\u{E74C}";
+
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayAction {
     Invoke(u64),
+    Menu(u64),
     Peek,
+}
+
+/// Discoverability line under the list: both pointer buttons and their keyboard equivalents.
+const HINT: &str = "Enter to open  ·  Right-click for menu";
+const HINT_H: f32 = 36.0;
+
+/// What one key press does, given the focusable slots: `items` rows, then the peek slot when
+/// `can_peek` (also reachable from the fallback card, where `items == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOutcome {
+    Focus(usize),
+    /// Left-click equivalent on row `n`.
+    Open(usize),
+    /// Right-click equivalent on row `n` (the app's own tray menu).
+    Menu(usize),
+    Peek,
+    None,
+}
+
+pub fn key_outcome(vk: u16, focused: Option<usize>, items: usize, can_peek: bool) -> KeyOutcome {
+    let total = items + usize::from(can_peek);
+    let on_item = focused.filter(|&i| i < items);
+    let on_peek = can_peek && focused == Some(items);
+    match vk {
+        pop::VK_UP | pop::VK_DOWN => pop::step_focus(focused, total, vk == pop::VK_UP).map_or(KeyOutcome::None, KeyOutcome::Focus),
+        pop::VK_RETURN | pop::VK_SPACE => match (on_item, on_peek) {
+            (Some(i), _) => KeyOutcome::Open(i),
+            (None, true) => KeyOutcome::Peek,
+            // Nothing focused on the fallback card: Enter still reaches the only action.
+            (None, false) if focused.is_none() && items == 0 && can_peek => KeyOutcome::Peek,
+            _ => KeyOutcome::None,
+        },
+        pop::VK_APPS | pop::VK_F10 | pop::VK_RIGHT => on_item.map_or(KeyOutcome::None, KeyOutcome::Menu),
+        _ => KeyOutcome::None,
+    }
+}
+
+/// Top (content y, unscrolled) and height of focus slot `idx`; the peek slot follows the rows
+/// after the hint line, or is the fallback card's button when there are no rows.
+fn slot_rect(idx: usize, items: usize, header_h: f32) -> (f32, f32) {
+    let top = PAD + header_h;
+    if items == 0 {
+        return (top, FALLBACK_H);
+    }
+    if idx < items {
+        (top + ROW_H * idx as f32, ROW_H)
+    } else {
+        (top + ROW_H * items as f32 + HINT_H, ROW_H)
+    }
+}
+
+/// Scroll offset that keeps `slot` (top, height) fully inside a `view_h` viewport.
+pub fn scroll_into_view(scroll: f32, slot: (f32, f32), view_h: f32) -> f32 {
+    let (top, h) = slot;
+    if top - PAD < scroll {
+        (top - PAD).max(0.0)
+    } else if top + h + PAD > scroll + view_h {
+        (top + h + PAD - view_h).max(0.0)
+    } else {
+        scroll
+    }
 }
 
 /// Inputs of one frame.
@@ -126,7 +191,7 @@ pub fn build(v: &TrayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>)
                 let r = Rect::new(PAD, y + ROW_H * i as f32, IW, ROW_H);
                 let a = TrayAction::Invoke(it.key);
                 if c.hovered(&r) {
-                    c.fill(r, 8.0, p.pill_hover);
+                    c.fill(r.inset(2.,2.), 12.0, p.pill_hover);
                 }
                 let ir = Rect::new(r.x + 12.0, r.y + (ROW_H - ICON) * 0.5, ICON, ICON);
                 let s = v.press.scale(it.key);
@@ -134,21 +199,26 @@ pub fn build(v: &TrayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>)
                     Some((w, h, bgra)) => {
                         c.bitmap_rounded(ir, 4.0, BitmapData { key: it.key ^ 0x7A4, width: *w, height: *h, bgra: bgra.clone() });
                     }
-                    None => c.text(ir, GLYPH_APP, FontRole::Icon, muted, Align::Center),
+                    None => {
+                        c.fill(ir, 7., p.pill_hover);
+                        let letter = it.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                        c.text(ir,letter,FontRole::Body,p.accent,Align::Center);
+                    }
                 });
-                c.text(Rect::new(ir.right() + 12.0, r.y, IW - 56.0, ROW_H), &*it.name, FontRole::Body, p.text, Align::Left);
+                c.text(Rect::new(ir.right() + 12.0, r.y, IW - 92.0, ROW_H), &*it.name, FontRole::Body, p.text, Align::Left);
                 if v.focused == Some(i) {
                     focus_ring(&mut c, r.inset(1.0, 1.0), 8.0, p.accent);
                 }
-                if i + 1 < shown.len() {
-                    let sep = ThemePalette::with_alpha(p.border, 0x80);
-                    c.line((ir.right() + 12.0, r.bottom() - 0.5), (PAD + IW, r.bottom() - 0.5), sep, 1.0);
-                }
-                c.hit(r, a);
+                let more = Rect::new(r.right()-42.,r.y+3.,38.,ROW_H-6.);
+                if c.hovered(&more) { c.fill(more,10.,p.panel_bg); }
+                c.text(more,"•••",FontRole::Small,if c.hovered(&more){p.accent}else{muted},Align::Center);
+                c.hit(r,a);
+                c.hit(more,TrayAction::Menu(it.key));
             }
             y = g.bottom();
+            c.text_wrap(Rect::new(PAD + 4.0, y + 6.0, IW - 8.0, HINT_H - 8.0), HINT, FontRole::Small, muted, Align::Left);
+            y += HINT_H;
             if v.can_peek {
-                y += GROUP_GAP;
                 let pr = Rect::new(PAD, y, IW, ROW_H);
                 c.fill(pr, 12.0, p.pill_bg);
                 let row = ListRow { label: "Peek Windows tray", ..Default::default() };
@@ -174,7 +244,7 @@ pub fn build(v: &TrayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>)
             } else {
                 ("Windows isn't sharing its tray", "Explorer didn't answer the accessibility query.")
             };
-            let h = if v.can_peek { 124.0 } else { 80.0 };
+            let h = if v.can_peek { FALLBACK_H } else { 80.0 };
             let g = Rect::new(PAD, y, IW, h);
             c.fill(g, 12.0, p.pill_bg);
             c.text(Rect::new(PAD + 12.0, y + 12.0, IW - 24.0, 22.0), title, FontRole::Body, p.text, Align::Left);
@@ -182,6 +252,9 @@ pub fn build(v: &TrayView<'_>, tokens: &DesignTokens, mouse: Option<(f32, f32)>)
             if v.can_peek {
                 let b = Rect::new(PAD + 12.0, y + 80.0, 160.0, 32.0);
                 Button::new("Peek Windows tray", ButtonStyle::Secondary).draw(&mut c, b, Some(TrayAction::Peek));
+                if v.focused == Some(0) {
+                    focus_ring(&mut c, b.inset(-2.0, -2.0), 10.0, p.accent);
+                }
             }
             y = g.bottom();
         }
@@ -199,6 +272,7 @@ struct State {
     dirty: Option<Rect>,
     rehide_armed: bool,
     focused: Option<usize>,
+    pressed: Option<TrayAction>,
     scroll: f32,
     content_h: f32,
 }
@@ -222,22 +296,17 @@ pub fn toggle_at(anchor: &BarAnchor) {
         return;
     }
     let shared = crate::app::shared();
-    if shared.game_focus() != crate::worker::GAME_FOCUS_NONE {
+    if crate::app::game_on_panel_monitor(anchor.popover()) {
         return;
     }
-    crate::control_center::hide();
-    crate::sound_flyout::hide();
-    crate::keyboard_flyout::hide();
-    crate::today::hide();
-    crate::quick_captures::hide();
-    crate::gaming_flyout::hide();
-    crate::ai_flyout::hide();
+    pop::hide_all_except("background_apps");
     let animate = crate::app::animations();
     with_state(|s| {
         s.press = PressFeedback::default();
         s.press.set_animate(animate);
         s.dirty = None;
         s.focused = None;
+        s.pressed = None;
         s.scroll = 0.0;
         s.pop.get_or_insert_with(|| Pop::new(pop::MSG_TRAY)).show(anchor.popover());
     });
@@ -333,16 +402,7 @@ fn render() {
         let dirty = s.dirty.take();
         if s.scroll > max_scroll {
             s.scroll = max_scroll;
-            let view = TrayView {
-                state: state.as_deref(),
-                uia,
-                can_peek,
-                icons: &s.icons,
-                press: &s.press,
-                focused: s.focused,
-                scroll: s.scroll,
-            };
-            let (canvas, _) = build(&view, &tokens, p.mouse);
+            let (canvas, _) = build(&TrayView { scroll: s.scroll, ..view }, &tokens, p.mouse);
             p.present(&tokens, canvas, (WIDTH, total_h.min(max_h)));
         } else {
             p.present_dirty(&tokens, canvas, (WIDTH, total_h.min(max_h)), dirty);
@@ -385,13 +445,7 @@ pub fn pump() {
                     if before == after {
                         return false;
                     }
-                    s.dirty = match (before, after) {
-                        (Some(a), Some(b)) => {
-                            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-                            Some(Rect::new(x - 2.0, y - 2.0, a.right().max(b.right()) - x + 4.0, a.bottom().max(b.bottom()) - y + 4.0))
-                        }
-                        (a, b) => a.or(b).map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)),
-                    };
+                    s.dirty = pop::pad_union(before, after, 2.0);
                     true
                 })
                 .unwrap_or(false);
@@ -401,7 +455,8 @@ pub fn pump() {
             }
             Input::Down(x, y) => {
                 with_state(|s| {
-                    if let Some((_, TrayAction::Invoke(k))) = s.pop.as_ref().and_then(|p| p.hit_at((x, y))) {
+                    s.pressed = s.pop.as_ref().and_then(|p|p.hit_at((x,y))).map(|(_,a)|a);
+                    if let Some(TrayAction::Invoke(k)) = s.pressed {
                         s.press.press(k);
                     }
                 });
@@ -410,94 +465,73 @@ pub fn pump() {
             Input::Up(x, y) => {
                 run = with_state(|s| {
                     s.press.release_all();
+                    let down = s.pressed.take();
                     s.pop.as_ref().and_then(|p| p.hit_at((x, y))).map(|(_, a)| a)
+                        .filter(|a|Some(a)==down.as_ref())
                 })
                 .flatten();
                 redraw = true;
             }
             Input::RightUp(x, y) => {
-                if let Some(TrayAction::Invoke(k)) = with_state(|s| s.pop.as_ref().and_then(|p| p.hit_at((x, y))).map(|(_, a)| a)).flatten() {
+                if let Some(TrayAction::Invoke(k) | TrayAction::Menu(k)) = with_state(|s| s.pop.as_ref().and_then(|p| p.hit_at((x, y))).map(|(_, a)| a)).flatten() {
                     menu = Some(k);
                 }
             }
             Input::Wheel(delta) => {
                 redraw |= with_state(|s| {
                     let max_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(560.0);
-                    let max_scroll = (s.content_h - max_h).max(0.0);
-                    if max_scroll <= 0.0 {
-                        return false;
+                    let changed = pop::wheel_scroll(&mut s.scroll, delta, ROW_H, s.content_h, max_h);
+                    if changed {
+                        s.dirty = None;
                     }
-                    let next = (s.scroll - (delta as f32 / 120.0) * ROW_H).clamp(0.0, max_scroll);
-                    let changed = (next - s.scroll).abs() > 0.5;
-                    s.scroll = next;
-                    s.dirty = None;
                     changed
                 })
                 .unwrap_or(false);
             }
             Input::Key(vk) => {
-                const VK_UP: u16 = 0x26;
-                const VK_DOWN: u16 = 0x28;
-                const VK_RETURN: u16 = 0x0D;
-                const VK_SPACE: u16 = 0x20;
-                const VK_APPS: u16 = 0x5D;
-                const VK_F10: u16 = 0x79;
                 let shared = crate::app::shared();
                 let state = shared.tray.lock().clone();
-                let can_peek = crate::app::config().desktop.taskbar_mode == aether_types::TaskbarMode::Replace;
+                let cfg = crate::app::config();
+                let can_peek = cfg.desktop.taskbar_mode == aether_types::TaskbarMode::Replace;
+                // Mirrors `build`: rows only while reading is on and the list is non-empty.
                 let items: Vec<u64> = match state.as_deref() {
-                    Some(TrayState::Live(list)) => list.iter().take(MAX_ROWS).map(|i| i.key).collect(),
+                    Some(TrayState::Live(list)) if cfg.desktop.tray_uia => list.iter().take(MAX_ROWS).map(|i| i.key).collect(),
                     _ => Vec::new(),
                 };
-                let total = items.len() + usize::from(can_peek && !items.is_empty());
-                match vk {
-                    VK_UP | VK_DOWN if total > 0 => {
+                let focused = with_state(|s| s.focused).flatten();
+                match key_outcome(vk, focused, items.len(), can_peek) {
+                    KeyOutcome::Focus(i) => {
+                        let hh = SectionHeader::height(&pop::tokens());
                         redraw |= with_state(|s| {
-                            s.focused = Some(match (s.focused, vk == VK_UP) {
-                                (None, false) => 0,
-                                (None, true) => total - 1,
-                                (Some(i), false) => (i + 1) % total,
-                                (Some(i), true) => (i + total - 1) % total,
-                            });
+                            s.focused = Some(i);
+                            let view_h = s.pop.as_ref().and_then(Pop::max_height_dip).unwrap_or(560.0).min(s.content_h.max(1.0));
+                            s.scroll = scroll_into_view(s.scroll, slot_rect(i, items.len(), hh), view_h);
                             s.dirty = None;
                             true
                         })
                         .unwrap_or(false);
                     }
-                    VK_RETURN | VK_SPACE => {
-                        run = with_state(|s| {
-                            let idx = s.focused?;
-                            if let Some(&k) = items.get(idx) {
-                                Some(TrayAction::Invoke(k))
-                            } else if can_peek && idx == items.len() {
-                                Some(TrayAction::Peek)
-                            } else {
-                                None
-                            }
-                        })
-                        .flatten();
-                    }
-                    VK_APPS | VK_F10 => {
-                        menu = with_state(|s| s.focused.and_then(|idx| items.get(idx).copied())).flatten();
-                    }
-                    _ => {}
+                    KeyOutcome::Open(i) => run = items.get(i).map(|&k| TrayAction::Invoke(k)),
+                    KeyOutcome::Menu(i) => menu = items.get(i).copied(),
+                    KeyOutcome::Peek => run = Some(TrayAction::Peek),
+                    KeyOutcome::None => {}
                 }
             }
             Input::Back => {}
         }
     }
-    if let Some(key) = menu {
-        open_in_windows_tray(key);
-        return;
-    }
-    match run {
-        Some(TrayAction::Invoke(key)) => {
-            let exe = crate::app::shared().tray.lock().as_deref().and_then(|st| match st {
-                TrayState::Live(items) => items.iter().find(|i| i.key == key).and_then(|i| i.exe.as_deref().map(str::to_owned)),
-                TrayState::Unavailable => None,
+    match menu.map(TrayAction::Menu).or(run) {
+        Some(action @ (TrayAction::Invoke(key) | TrayAction::Menu(key))) => {
+            let item = crate::app::shared().tray.lock().as_deref().and_then(|state| match state {
+                TrayState::Live(items) => items.iter().find(|it| it.key == key).cloned(),
+                _ => None,
             });
             hide();
-            invoke(key, exe);
+            if let Some(item) = item {
+                activate_item(item, matches!(action,TrayAction::Menu(_)));
+            } else {
+                crate::app::set_bar_toast("The tray changed. Open Background apps again.".into(),false);
+            }
             return;
         }
         Some(TrayAction::Peek) => {
@@ -512,48 +546,30 @@ pub fn pump() {
     }
 }
 
-/// UIA invoke on a short-lived thread; if the item is an overflow background app without a live
-/// UIA button, focuses its window directly first, and peeks the Windows tray if neither succeeds.
-fn invoke(key: u64, exe: Option<String>) {
-    let owner = pop::owner().map(|h| h.0 as isize);
-    let spawned = std::thread::Builder::new().name("aether-tray-invoke".into()).spawn(move || {
-        if aether_system::tray_icons::invoke(key).is_ok() {
-            return;
-        }
-        if exe.as_deref().is_some_and(aether_system::tray_icons::focus_tray_app) {
-            return;
-        }
-        if let Some(raw) = owner {
-            // SAFETY: posting to our own owner window.
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(windows::Win32::Foundation::HWND(raw as *mut _)),
-                    pop::MSG_DATA,
-                    windows::Win32::Foundation::WPARAM(DATA_PEEK),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
+/// Prefer the actual app window. A tray icon can have a different default
+/// action (for instance, starting a capture), and overflow keys are not UIA IDs.
+fn activate_item(item: TrayItem, menu: bool) {
+    let owner = pop::owner().map(|h|h.0 as isize);
+    if menu { peek_for_menu(); }
+    crate::app::shared().run_shell(move || {
+        let exe = item.exe.as_deref();
+        if !menu {
+            if exe.is_some_and(aether_system::tray_icons::focus_tray_app) { return Ok(String::new()); }
+            if exe.is_some_and(|e|e.eq_ignore_ascii_case("ShareX.exe")) {
+                return Err("ShareX could not be restored. Use its ••• menu.".into());
+            }
+            if let Some(raw) = owner {
+                // SAFETY: post only to Snow's message-only window.
+                unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(windows::Win32::Foundation::HWND(raw as *mut _)), pop::MSG_DATA,
+                    windows::Win32::Foundation::WPARAM(DATA_PEEK), windows::Win32::Foundation::LPARAM(0)); }
             }
         }
-    });
-    if spawned.is_err() {
-        peek();
-    }
-}
-
-/// "Open in Windows tray": peek the tray with menu grace BEFORE hiding our popover (preventing the
-/// foreground change from cancelling the peek), then right-click the item only if its screen rect
-/// is non-empty (never clicking `(0, 0)`!).
-fn open_in_windows_tray(key: u64) {
-    peek_for_menu();
-    hide();
-    let _ = std::thread::Builder::new().name("aether-tray-menu".into()).spawn(move || {
-        // Give a peeked tray a moment to uncloak and lay out before asking for bounds.
         std::thread::sleep(std::time::Duration::from_millis(140));
-        if let Some(r) = aether_system::tray_icons::bounds(key) {
-            if r.right > r.left && r.bottom > r.top {
-                right_click_at(((r.left + r.right) / 2, (r.top + r.bottom) / 2));
-            }
+        if let Some(pt) = aether_system::tray_icons::live_action(&item.name,exe,menu)? {
+            right_click_at(pt);
         }
+        Ok(String::new())
     });
 }
 
@@ -609,7 +625,13 @@ mod tests {
     }
 
     fn texts(c: &Canvas<TrayAction>) -> Vec<String> {
-        c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.to_string()) } else { None }).collect()
+        c.cmds
+            .iter()
+            .filter_map(|c| match c {
+                Cmd::Text { text, .. } | Cmd::TextWrap { text, .. } => Some(text.to_string()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn png(w: u32, h: u32) -> Arc<[u8]> {
@@ -634,7 +656,7 @@ mod tests {
         let v = TrayView { state: Some(&state), uia: true, can_peek: true, icons: &icons, press: &press, focused: None, scroll: 0.0 };
         let (c, h) = build(&v, &tokens(), None);
         let t = texts(&c);
-        assert!(t.iter().any(|x| x == "Sync") && t.iter().any(|x| x == "Chat") && t.iter().any(|x| x == GLYPH_APP));
+        assert!(t.iter().any(|x| x == "Sync") && t.iter().any(|x| x == "Chat") && t.iter().any(|x| x == "C"));
         let bmp = c.cmds.iter().find_map(|k| match k {
             Cmd::BitmapRounded { bitmap, .. } => Some((bitmap.width, bitmap.height, bitmap.bgra.len())),
             _ => None,
@@ -677,6 +699,81 @@ mod tests {
         assert_eq!(cache.0.len(), 1);
         cache.sync(&[]);
         assert!(cache.0.is_empty());
+    }
+
+    #[test]
+    fn keyboard_reaches_open_menu_and_peek() {
+        use pop::{VK_APPS, VK_DOWN, VK_F10, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP};
+        // 2 rows + peek slot.
+        assert_eq!(key_outcome(VK_DOWN, None, 2, true), KeyOutcome::Focus(0));
+        assert_eq!(key_outcome(VK_UP, None, 2, true), KeyOutcome::Focus(2), "wraps to the peek slot");
+        assert_eq!(key_outcome(VK_RETURN, Some(1), 2, true), KeyOutcome::Open(1));
+        assert_eq!(key_outcome(VK_SPACE, Some(2), 2, true), KeyOutcome::Peek);
+        for vk in [VK_RIGHT, VK_APPS, VK_F10] {
+            assert_eq!(key_outcome(vk, Some(0), 2, true), KeyOutcome::Menu(0));
+        }
+        assert_eq!(key_outcome(VK_RIGHT, Some(2), 2, true), KeyOutcome::None, "no menu on the peek slot");
+        assert_eq!(key_outcome(VK_LEFT, Some(0), 2, true), KeyOutcome::None);
+        // Fallback card: the Peek button is focusable and Enter reaches it even unfocused.
+        assert_eq!(key_outcome(VK_DOWN, None, 0, true), KeyOutcome::Focus(0));
+        assert_eq!(key_outcome(VK_RETURN, Some(0), 0, true), KeyOutcome::Peek);
+        assert_eq!(key_outcome(VK_RETURN, None, 0, true), KeyOutcome::Peek);
+        // Taskbar not replaced: no peek slot.
+        assert_eq!(key_outcome(VK_DOWN, None, 0, false), KeyOutcome::None);
+        assert_eq!(key_outcome(VK_RETURN, None, 0, false), KeyOutcome::None);
+        assert_eq!(key_outcome(VK_UP, Some(0), 1, false), KeyOutcome::Focus(0));
+    }
+
+    #[test]
+    fn focus_scrolls_into_view() {
+        let hh = 20.0;
+        let view = 200.0;
+        let (top, h) = slot_rect(10, 20, hh);
+        let s = scroll_into_view(0.0, (top, h), view);
+        assert!(top + h + PAD <= s + view + 0.01 && top >= s, "row 10 visible after scroll {s}");
+        assert_eq!(scroll_into_view(s, slot_rect(0, 20, hh), view), slot_rect(0, 20, hh).0 - PAD, "back to the top");
+        assert_eq!(scroll_into_view(0.0, slot_rect(1, 20, hh), view), 0.0, "visible row keeps scroll");
+        assert_eq!(slot_rect(2, 2, hh).0, PAD + hh + 2.0 * ROW_H + HINT_H, "peek slot after the hint");
+    }
+
+    #[test]
+    fn list_shows_hint_and_fallback_peek_takes_focus() {
+        let state = TrayState::Live(vec![item(1, "Sync", None)]);
+        let icons = IconCache::default();
+        let press = PressFeedback::default();
+        let v = TrayView { state: Some(&state), uia: true, can_peek: true, icons: &icons, press: &press, focused: Some(1), scroll: 0.0 };
+        let (c, h) = build(&v, &tokens(), None);
+        assert!(texts(&c).iter().any(|x| x == HINT));
+        let peek = c.hits.iter().find(|(_, a)| *a == TrayAction::Peek).map(|(r, _)| *r).unwrap();
+        assert!((peek.y - slot_rect(1, 1, SectionHeader::height(&tokens())).0).abs() < 0.5, "slot_rect matches layout");
+        assert!(peek.bottom() <= h + 0.01);
+        assert_clamped(&c.cmds);
+        let plain = |c: &Canvas<TrayAction>| c.cmds.len();
+        let v0 = TrayView { state: Some(&TrayState::Unavailable), uia: true, can_peek: true, icons: &icons, press: &press, focused: None, scroll: 0.0 };
+        let v1 = TrayView { focused: Some(0), ..TrayView { state: Some(&TrayState::Unavailable), uia: true, can_peek: true, icons: &icons, press: &press, focused: None, scroll: 0.0 } };
+        assert!(plain(&build(&v1, &tokens(), None).0) > plain(&build(&v0, &tokens(), None).0), "focus ring drawn on the fallback Peek");
+    }
+
+    #[test]
+    fn native_background_actions() {
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let state = TrayState::Live(vec![item(1,"Music",None),item(2,"Sync",None),item(3,"Task Manager",None)]);
+        let icons = IconCache::default();
+        let press = PressFeedback::default();
+        for (dpi,scale) in [(96,1.),(144,1.15),(192,1.35)] {
+            let mut cfg = Config::default();
+            cfg.typography.ui_scale = scale;
+            let t = DesignTokens::from_config(&cfg);
+            let v = TrayView {state:Some(&state),uia:true,can_peek:true,icons:&icons,press:&press,focused:Some(1),scroll:0.};
+            let (c,h) = build(&v,&t,Some((310.,60.)));
+            for k in 1..=3 {
+                let r=c.hits.iter().find(|(_,a)|*a==TrayAction::Menu(k)).unwrap().0;
+                let hit=|x|c.hits.iter().rev().find(|(r2,_)|r2.contains((x,r.y+10.))).map(|(_,a)|a.clone());
+                assert_eq!(hit(r.x+5.),Some(TrayAction::Menu(k)));
+                assert_eq!(hit(60.),Some(TrayAction::Invoke(k)));
+            }
+            crate::d2d::review_scene(&gfx,&t,&c.cmds,(WIDTH,h),dpi,&format!("background-{dpi}"));
+        }
     }
 
     #[test]
