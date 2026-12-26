@@ -202,7 +202,7 @@ Run the live check on the installed candidate in the isolated account.
 .\scripts\Verify-AetherShell-Live.ps1 -IdleCpu -IdleSeconds 120
 ```
 
-- [ ] **Q1.** Run compilation, standard tests, import checks, and repository rules for each change.
+- [x] **Q1.** Run compilation, standard tests, import checks, and repository rules for each change.
   Run timing tests on dedicated hardware. Require a nonzero test count for each selected benchmark.
 - [ ] **Q2.** Make the tag workflow require all checks for the exact release commit.
   Build once. Test the extracted archive and the installed binaries. Compare hashes before publication.

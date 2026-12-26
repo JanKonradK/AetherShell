@@ -38,6 +38,7 @@ Run one at a time: `cargo test -p <crate> -- --ignored --nocapture <name>`.
 | `live_policy_reapply` | audio | Writes the current default device again | Same, no call running |
 | `mouse_settings_round_trip`, `dark_mode_round_trip`, `unsupported_refresh_leaves_display_alone` | system | Writes current Windows settings again | `input_spi` changed |
 | `live_tray_snapshot` | system | Needs `AETHER_LIVE_TRAY=1` and Explorer | Tray code changed |
+| `live_recycle_throwaway_file` | system | Needs `AETHER_LIVE_RECYCLE=1`; moves one disposable `%TEMP%` file to the Recycle Bin | `recycle` changed |
 | `native_device_census` | shell | Reads hardware | Connectivity changed |
 | `native_switcher_proof`, `native_frame_proof`, `native_own_dock_proof` | shell | Pictures into `AETHER_DISPLAY_PROOFS`; the last two show the PC's own apps, never publish them | That surface changed |
 | `native_live_previews` | shell | Shows a window shortly | Previews changed |

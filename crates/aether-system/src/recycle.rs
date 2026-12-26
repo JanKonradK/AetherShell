@@ -226,4 +226,31 @@ mod tests {
         // Invalid HWND fails acquisition cleanly without leaking PIDL or COM state.
         assert!(RecycleWatch::start(0, 0x8001).is_none());
     }
+
+    /// Moves one newly created throwaway file in `%TEMP%` to the Windows Recycle Bin via the real
+    /// `IFileOperation` + `OnlyRecycle` sink (`AETHER_LIVE_RECYCLE=1`).
+    #[test]
+    #[ignore = "moves a disposable temp file to the Recycle Bin"]
+    fn live_recycle_throwaway_file() {
+        if std::env::var("AETHER_LIVE_RECYCLE").is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let name = format!("aether-f4-throwaway-{}.txt", std::process::id());
+        let path = dir.join(&name);
+        std::fs::write(&path, b"aether-shell throwaway recycle test\n").expect("create throwaway temp file");
+        assert!(path.exists());
+
+        let before = state();
+        recycle(&[path.clone()]).expect("recycle throwaway file on local NTFS drive");
+        assert!(!path.exists(), "throwaway file should have moved out of %TEMP%");
+        let after = state();
+        assert!(
+            after.items >= before.items.saturating_add(1),
+            "Recycle Bin item count should increase: before={} after={}",
+            before.items,
+            after.items
+        );
+        eprintln!("Recycled {} -> Recycle Bin items {} -> {}", path.display(), before.items, after.items);
+    }
 }
