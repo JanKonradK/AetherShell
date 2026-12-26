@@ -197,11 +197,20 @@ pub unsafe fn take_payload(lp: LPARAM) -> Option<DropPayload> {
 pub struct DropTarget {
     notify: HWND,
     msg: u32,
+    /// See [`Self::for_references`].
+    aim: Option<u32>,
 }
 
 impl DropTarget {
     pub fn new(notify: HWND, msg: u32) -> Self {
-        Self { notify, msg }
+        Self { notify, msg, aim: None }
+    }
+
+    /// A target that only remembers where files are: it offers the source a copy or a link, never
+    /// a move (which would let the source delete them), and takes AetherShell's own drags too.
+    /// `msg` is posted whenever a drag of files comes in or leaves (read [`session`] then).
+    pub fn for_references(self, msg: u32) -> Self {
+        Self { aim: Some(msg), ..self }
     }
 
     /// Window that receives drop notifications.
@@ -223,7 +232,7 @@ impl DropTarget {
         if REGISTERED.with(|r| r.borrow().contains(&(hwnd.0 as isize))) {
             return true;
         }
-        let target: IDropTarget = OleDropTarget { notify: self.notify, msg: self.msg, hwnd: hwnd.0 as isize }.into();
+        let target: IDropTarget = OleDropTarget { target: *self, hwnd: hwnd.0 as isize }.into();
         // SAFETY: OLE runs on this thread; it keeps its own reference to `target`.
         let ok = unsafe { RegisterDragDrop(hwnd, &target) }.is_ok();
         if ok {
@@ -252,21 +261,36 @@ pub fn revoke(hwnd: HWND) {
 
 #[implement(IDropTarget)]
 struct OleDropTarget {
-    notify: HWND,
-    msg: u32,
+    target: DropTarget,
     /// Registered window (zone lookup key).
     hwnd: isize,
 }
 
 impl OleDropTarget {
+    /// Drags AetherShell started itself are refused, unless the target only keeps references.
+    fn refuses(&self) -> bool {
+        self.target.aim.is_none() && crate::drag::drag_out_active()
+    }
+
+    /// Tells the owner that a drag came in or left; it reads the state from [`session`].
+    fn tell(&self) {
+        if let Some(msg) = self.target.aim {
+            // SAFETY: posting to a window that may be gone only fails.
+            unsafe {
+                let _ = PostMessageW(Some(self.target.notify), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     /// Updates the session for a hover at `pt` and returns the effect to report.
     fn hover(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, allowed: u32) -> u32 {
         SESSION.with(|d| {
             let mut s = d.borrow_mut();
-            if !s.accept || crate::drag::drag_out_active() {
+            if !s.accept || self.refuses() {
                 *s = DropSession::default();
                 return DROPEFFECT_NONE.0;
             }
+            let allowed = if self.target.aim.is_some() { allowed & (DROPEFFECT_COPY | DROPEFFECT_LINK).0 } else { allowed };
             let zones = zones_snapshot(self.hwnd);
             let ctrl = keys & MK_CONTROL != MODIFIERKEYS_FLAGS(0);
             let (slot, effect) = match hit(zones.as_deref(), pt.x, pt.y) {
@@ -302,13 +326,19 @@ unsafe fn write_effect(p: *mut DROPEFFECT, e: u32) {
 
 impl IDropTarget_Impl for OleDropTarget_Impl {
     fn DragEnter(&self, data: Ref<'_, IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let accept = !crate::drag::drag_out_active() && data.as_ref().is_some_and(has_files);
+        let accept = !self.refuses() && data.as_ref().is_some_and(has_files);
         SESSION.with(|d| *d.borrow_mut() = DropSession { accept, hwnd: self.hwnd, ..Default::default() });
         // SAFETY: OLE passes a valid effect pointer.
         unsafe {
             let allowed = read_effect(effect);
-            write_effect(effect, self.hover(keys, pt, allowed));
+            let chosen = self.hover(keys, pt, allowed);
+            // Nothing this drag could do here (wrong kind of data, or its own source).
+            if chosen == DROPEFFECT_NONE.0 && self.target.aim.is_some() {
+                SESSION.with(|d| *d.borrow_mut() = DropSession::default());
+            }
+            write_effect(effect, chosen);
         }
+        self.tell();
         Ok(())
     }
 
@@ -323,6 +353,7 @@ impl IDropTarget_Impl for OleDropTarget_Impl {
 
     fn DragLeave(&self) -> Result<()> {
         SESSION.with(|d| *d.borrow_mut() = DropSession::default());
+        self.tell();
         Ok(())
     }
 
@@ -331,11 +362,12 @@ impl IDropTarget_Impl for OleDropTarget_Impl {
         let allowed = unsafe { read_effect(effect) };
         let chosen = self.hover(keys, pt, allowed);
         let session = SESSION.with(|d| std::mem::take(&mut *d.borrow_mut()));
+        self.tell();
         let paths = match data.as_ref() {
             Some(obj) if chosen != DROPEFFECT_NONE.0 => extract_paths(obj),
             _ => Vec::new(),
         };
-        if paths.is_empty() || self.notify.is_invalid() {
+        if paths.is_empty() || self.target.notify.is_invalid() {
             // SAFETY: as above.
             unsafe { write_effect(effect, DROPEFFECT_NONE.0) };
             return Ok(());
@@ -351,7 +383,7 @@ impl IDropTarget_Impl for OleDropTarget_Impl {
         // SAFETY: ownership passes to the receiver ([`take_payload`]); reclaimed if the post fails
         // so it is freed exactly once.
         unsafe {
-            if PostMessageW(Some(self.notify), self.msg, WPARAM(0), LPARAM(raw as isize)).is_err() {
+            if PostMessageW(Some(self.target.notify), self.target.msg, WPARAM(0), LPARAM(raw as isize)).is_err() {
                 drop(Box::from_raw(raw));
                 write_effect(effect, DROPEFFECT_NONE.0);
             } else {
@@ -380,6 +412,30 @@ mod tests {
         assert_eq!(choose_effect(DROPEFFECT_LINK.0, false, true), DROPEFFECT_LINK.0);
         assert_eq!(choose_effect(DROPEFFECT_MOVE.0, true, false), DROPEFFECT_MOVE.0);
         assert_eq!(choose_effect(0, false, false), DROPEFFECT_NONE.0);
+    }
+
+    #[test]
+    fn a_reference_target_never_moves_and_takes_our_own_drags() {
+        let at = POINTL { x: 1, y: 1 };
+        let all = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
+        let plain = OleDropTarget { target: DropTarget::new(HWND::default(), 1), hwnd: 0x77 };
+        let refs = OleDropTarget { target: DropTarget::new(HWND::default(), 1).for_references(2), hwnd: 0x77 };
+        let over = |t: &OleDropTarget, allowed| {
+            SESSION.with(|d| *d.borrow_mut() = DropSession { accept: true, ..Default::default() });
+            t.hover(MODIFIERKEYS_FLAGS(0), &at, allowed)
+        };
+        assert_eq!(over(&plain, DROPEFFECT_MOVE.0), DROPEFFECT_MOVE.0);
+        assert_eq!(over(&refs, DROPEFFECT_MOVE.0), DROPEFFECT_NONE.0, "a move would let the source delete the file");
+        assert_eq!(over(&refs, all), DROPEFFECT_COPY.0);
+        crate::drag::DRAG_OUT_ACTIVE.with(|d| d.set(true));
+        assert_eq!(over(&plain, all), DROPEFFECT_NONE.0);
+        assert_eq!(over(&refs, all), DROPEFFECT_COPY.0);
+        // Its own source closes it with a zone nobody can hit.
+        set_zones(HWND(0x77 as *mut _), &[zone(0, 0, 0, false)]);
+        assert_eq!(over(&refs, all), DROPEFFECT_NONE.0);
+        set_zones(HWND(0x77 as *mut _), &[]);
+        crate::drag::DRAG_OUT_ACTIVE.with(|d| d.set(false));
+        SESSION.with(|d| *d.borrow_mut() = DropSession::default());
     }
 
     #[test]

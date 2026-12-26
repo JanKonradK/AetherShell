@@ -245,6 +245,27 @@ pub fn to_ui_cmds_live(cmds: &[Cmd], shots: &[ScreenshotItem], live: &[usize]) -
                     }
                 }
             }
+            Cmd::Image { rect, radius, key, px, bgra } => {
+                if bgra.len() >= *px as usize * *px as usize * 4 && *px > 0 {
+                    let ur = map_rect(rect);
+                    out.push(UiCmd::BitmapRounded {
+                        rect: ur,
+                        radius: ur.clamped_radius(*radius),
+                        bitmap: BitmapData { key: *key, width: *px, height: *px, bgra: bgra.clone() },
+                    });
+                }
+            }
+            Cmd::Frost { rect, radius, fallback } => {
+                let ur = map_rect(rect);
+                out.push(UiCmd::Frost {
+                    rect: ur,
+                    radius: ur.clamped_radius(*radius),
+                    fallback: *fallback,
+                    fillet: None,
+                    live: live.binary_search(&i).is_ok(),
+                    pane: None,
+                });
+            }
             Cmd::PushClip(r) => out.push(UiCmd::PushClip(map_rect(r))),
             Cmd::PopClip => out.push(UiCmd::PopClip),
             &Cmd::PushTransform { cx, cy, scale, dx, dy } => out.push(UiCmd::PushTransform { cx, cy, scale, dx, dy }),

@@ -26,6 +26,9 @@ const MAX_DOWNLOADS: usize = 20;
 const MAX_RECENT: usize = 20;
 const MAX_RECENT_LNK_SCAN: usize = 80;
 const MAX_INSTALLS: usize = 15;
+/// Folders [`list_media_tree`] looks into, and how deep.
+const TREE_FOLDERS: usize = 64;
+const TREE_DEPTH: usize = 3;
 const MEDIA_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "heic", "tif", "tiff", "jxl", "mp4", "mkv", "mov", "webm", "avi",
     "m4v", "flv",
@@ -53,9 +56,47 @@ fn epoch_secs(t: SystemTime) -> u64 {
 }
 
 fn file_entry(path: &Path, modified_override: Option<u64>) -> Option<FileEntry> {
-    let meta = fs::metadata(path).ok()?;
-    let modified = modified_override.unwrap_or_else(|| meta.modified().map(epoch_secs).unwrap_or(0));
-    Some(FileEntry {
+    let mut e = entry_of(path, &fs::metadata(path).ok()?);
+    e.modified_epoch = modified_override.unwrap_or(e.modified_epoch);
+    Some(e)
+}
+
+/// What a look at one path found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Look {
+    /// Name, folder, size and date.
+    Found(FileEntry),
+    /// Deleted, moved or renamed: the place it was in answers and does not have it.
+    Gone,
+    /// Cannot be told right now: drive or share away, no permission, a cloud file that is offline.
+    Away,
+}
+
+/// Looks at one file or folder. Blocks on slow drives.
+pub fn look(path: &Path) -> Look {
+    match fs::metadata(path) {
+        Ok(meta) => Look::Found(entry_of(path, &meta)),
+        Err(e) => missing(e.kind(), path.parent().is_some_and(Path::is_dir), on_fixed_drive(path)),
+    }
+}
+
+/// Gone only on proof: the folder is there without the file, or the folder is missing on a drive
+/// that cannot be unplugged.
+fn missing(why: std::io::ErrorKind, folder_answers: bool, fixed: bool) -> Look {
+    if why == std::io::ErrorKind::NotFound && (folder_answers || fixed) { Look::Gone } else { Look::Away }
+}
+
+fn on_fixed_drive(path: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let Some(root) = path.ancestors().last().filter(|r| r.is_dir()) else { return false };
+    let root = windows::core::HSTRING::from(root.as_os_str());
+    // SAFETY: NUL-terminated string that outlives the call.
+    unsafe { GetDriveTypeW(&root) == DRIVE_FIXED }
+}
+
+fn entry_of(path: &Path, meta: &fs::Metadata) -> FileEntry {
+    FileEntry {
         name: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -64,8 +105,8 @@ fn file_entry(path: &Path, modified_override: Option<u64>) -> Option<FileEntry> 
         dir: path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         is_dir: meta.is_dir(),
         size_bytes: if meta.is_dir() { 0 } else { meta.len() },
-        modified_epoch: modified,
-    })
+        modified_epoch: meta.modified().map(epoch_secs).unwrap_or(0),
+    }
 }
 
 /// Top `limit` non-temporary entries of `dir`, newest first.
@@ -74,18 +115,26 @@ pub fn scan_recent_dir(dir: &Path, limit: usize) -> Vec<FileEntry> {
 }
 
 fn scan_dir_where(dir: &Path, limit: usize, keep: impl Fn(&FileEntry) -> bool) -> Vec<FileEntry> {
+    scan_dir(dir, limit, |path, meta| Some(entry_of(path, meta)).filter(&keep))
+}
+
+fn scan_dir(dir: &Path, limit: usize, take: impl Fn(&Path, &fs::Metadata) -> Option<FileEntry>) -> Vec<FileEntry> {
     let Ok(read) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut entries: Vec<FileEntry> = read
         .flatten()
         .filter(|e| !is_ignored_download(&e.file_name().to_string_lossy()))
-        .filter_map(|e| file_entry(&e.path(), None))
-        .filter(keep)
+        // The listing already carries size and date: no file is opened, however big the folder is.
+        .filter_map(|e| take(&e.path(), &e.metadata().ok()?))
         .collect();
+    newest(&mut entries, limit);
+    entries
+}
+
+fn newest(entries: &mut Vec<FileEntry>, limit: usize) {
     entries.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch).then_with(|| a.name.cmp(&b.name)));
     entries.truncate(limit);
-    entries
 }
 
 /// Recent downloads (top 20 by modification time).
@@ -103,11 +152,60 @@ pub fn list_recent_media(dir: Option<&Path>, limit: usize) -> Vec<FileEntry> {
     in_downloads(dir, |d| scan_dir_where(d, limit, |e| !e.is_dir && is_media_file(&e.name)))
 }
 
+/// Newest `limit` files of `dir`, folders left out. A file is as new as its arrival: downloads
+/// often keep the date they had on the server.
+pub fn list_recent_files(dir: &Path, limit: usize) -> Vec<FileEntry> {
+    scan_dir(dir, limit, |path, meta| {
+        let e = entry_of(path, meta);
+        let arrived = meta.created().map(epoch_secs).unwrap_or(0);
+        (!e.is_dir).then(|| FileEntry { modified_epoch: e.modified_epoch.max(arrived), ..e })
+    })
+}
+
 fn in_downloads(dir: Option<&Path>, scan: impl Fn(&Path) -> Vec<FileEntry>) -> Vec<FileEntry> {
     match dir {
         Some(d) => scan(d),
         None => dirs::download_dir().map(|d| scan(&d)).unwrap_or_default(),
     }
+}
+
+/// Newest `limit` image and video files of `dir` and the folders in it: screenshots are often kept
+/// in one folder a month. At most [`TREE_FOLDERS`] folders, [`TREE_DEPTH`] levels down.
+pub fn list_media_tree(dir: &Path, limit: usize) -> Vec<FileEntry> {
+    let mut out = Vec::new();
+    let mut folders = vec![(dir.to_path_buf(), 0)];
+    let mut next = 0;
+    while let Some((at, depth)) = folders.get(next).cloned() {
+        next += 1;
+        for e in fs::read_dir(&at).into_iter().flatten().flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            // A link could lead back up.
+            if meta.is_dir() && !meta.is_symlink() && !is_hidden(&meta) {
+                if depth < TREE_DEPTH && folders.len() < TREE_FOLDERS {
+                    folders.push((e.path(), depth + 1));
+                }
+            } else if meta.is_file() && is_media_file(&e.file_name().to_string_lossy()) {
+                out.push(entry_of(&e.path(), &meta));
+            }
+        }
+        newest(&mut out, limit);
+    }
+    out
+}
+
+/// Newest `limit` files and folders directly in `dir`, hidden ones left out.
+pub fn list_folder(dir: &Path, limit: usize) -> Vec<FileEntry> {
+    scan_dir(dir, limit, |path, meta| {
+        let e = entry_of(path, meta);
+        let arrived = meta.created().map(epoch_secs).unwrap_or(0);
+        (!is_hidden(meta)).then(|| FileEntry { modified_epoch: e.modified_epoch.max(arrived), ..e })
+    })
+}
+
+fn is_hidden(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
+    meta.file_attributes() & HIDDEN_OR_SYSTEM != 0
 }
 
 /// `true` for image and video files, by extension.
@@ -428,6 +526,49 @@ pub fn scan_files_hub(cfg: &Config) -> FilesHubSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_gone_only_on_proof() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
+        assert_eq!(missing(NotFound, true, false), Look::Gone);
+        assert_eq!(missing(NotFound, false, true), Look::Gone);
+        assert_eq!(missing(NotFound, false, false), Look::Away, "unplugged drive or absent share");
+        assert_eq!(missing(PermissionDenied, true, true), Look::Away);
+        assert_eq!(missing(TimedOut, true, true), Look::Away);
+        let dir = std::env::temp_dir().join(format!("aether-look-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        fs::write(&file, b"abc").unwrap();
+        assert!(matches!(look(&file), Look::Found(e) if e.size_bytes == 3 && e.name == "a.txt"));
+        fs::remove_file(&file).unwrap();
+        assert_eq!(look(&file), Look::Gone);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(look(&file), Look::Gone, "deleted with its folder");
+        // A letter nothing is mounted on.
+        let free = (b'A'..=b'Z').rev().map(|l| format!("{}:\\", l as char)).find(|r| !Path::new(r).exists());
+        if let Some(root) = free {
+            assert_eq!(look(&Path::new(&root).join("held.txt")), Look::Away);
+        }
+    }
+
+    #[test]
+    fn newest_pictures_come_from_every_month_folder() {
+        let root = std::env::temp_dir().join(format!("aether-tree-{}", std::process::id()));
+        let deep = root.join(r"a\b\c\d");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(root.join("2026-12")).unwrap();
+        for (at, age) in [("old.png", 900), (r"2026-12\new.png", 1), (r"2026-12\clip.mp4", 5), (r"a\b\c\third.jpg", 50), (r"a\b\c\d\too deep.png", 0), ("notes.txt", 0)] {
+            fs::File::create(root.join(at)).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        }
+        let names = |v: Vec<FileEntry>| v.into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(list_media_tree(&root, 9)), ["new.png", "clip.mp4", "third.jpg", "old.png"]);
+        assert_eq!(names(list_media_tree(&root, 2)), ["new.png", "clip.mp4"]);
+        let mut top = names(list_folder(&root, 9));
+        top.sort();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(top, ["2026-12", "a", "notes.txt", "old.png"], "folders are items here");
+        assert!(list_media_tree(&root, 9).is_empty());
+    }
 
     #[test]
     fn download_filtering() {

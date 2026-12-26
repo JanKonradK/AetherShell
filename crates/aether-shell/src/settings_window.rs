@@ -644,6 +644,9 @@ fn paint(h: HWND) {
             glide = w.st.motion.is_moving();
             let Frame { canvas, sliders, texts, area, popup, title, .. } = frame;
             w.title = title;
+            aether_ui::uia::publish(h, || {
+                aether_ui::uia::canvas_tree("Snow Settings", &canvas, ((0, 0), s), |a| settings_ui::describe(&w.st, &cfg, *a))
+            });
             let Canvas { mut cmds, hits, pal, .. } = canvas;
             if let Some(spring) = &w.veil {
                 let veil = veil_alpha(spring.value());
@@ -1005,6 +1008,7 @@ fn probe_health(cfg: &Config) -> Health {
     let total = appbar::enumerate().len().max(1);
     let bars = app::bar_windows()
         .into_iter()
+        // SAFETY: takes any handle value; a stale one only answers no.
         .filter(|&b| !b.is_invalid() && unsafe { IsWindowVisible(b).as_bool() })
         .count();
     let game = app::shared().game.lock().active_game.is_some();
@@ -2377,6 +2381,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     // SAFETY: standard window procedure; all handles are our own.
     unsafe {
         match msg {
+            WM_GETOBJECT => {
+                if let Some(r) = aether_ui::uia::get_object(hwnd, wp, lp, || app::invalidate(hwnd)) {
+                    return r;
+                }
+            }
             WM_PAINT => paint(hwnd),
             WM_ERASEBKGND => return LRESULT(1),
             WM_NCCALCSIZE if wp.0 != 0 => {

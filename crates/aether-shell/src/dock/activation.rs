@@ -36,7 +36,7 @@ fn target(root: HWND) -> Result<HWND, &'static str> {
     Err(BLOCKED)
 }
 
-pub(super) fn activate(root: HWND) -> Result<(), &'static str> {
+pub(crate) fn activate(root: HWND) -> Result<(), &'static str> {
     let popup = target(root)?;
     // SAFETY: asynchronous restore avoids waiting for a hung process. Windows decides
     // foreground eligibility. No cross-process input attachment or blanket permission.

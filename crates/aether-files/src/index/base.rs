@@ -321,6 +321,7 @@ impl Base {
     }
 
     /// Folded full path (`c:\users\x\a.txt`).
+    #[cfg(test)]
     pub fn full_folded(&self, idx: usize) -> String {
         fold_path(&self.full(idx))
     }

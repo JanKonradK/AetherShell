@@ -25,7 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::drag::{exceeds_drag, DragOutcome, DragState};
-use super::layout::{MARGIN, OUTER_PAD};
+use super::layout::MARGIN;
 use super::state::TileKey;
 use super::stacks;
 use super::window::{self, with_dock, CH_PRESS};
@@ -232,7 +232,7 @@ fn on_mouse_move(hwnd: HWND, lp: LPARAM) {
             s.drag = Some(DragState::new(key, grp.spec.clone().or_else(|| grp.pin_spec()), grp.pinned, start, g.main_of(pt)));
             s.motion.to((key, CH_PRESS), 0.0, preset::PRESS);
         }
-        let rest_c = MARGIN + OUTER_PAD + g.icon * 0.5;
+        let rest_c = MARGIN + g.pad + g.icon * 0.5;
         let d = s.drag.as_mut()?;
         d.update(&g, pt, rest_c);
         let (key, main, preview, removing) = (d.key, d.main, d.preview(&g), d.removing);
@@ -276,6 +276,13 @@ fn on_mouse_leave() {
 
 fn press(hwnd: HWND, lp: LPARAM) {
     let hit = hit_at(lp);
+    // Whatever is open belongs to something else, unless its own tile is pressed: that closes it.
+    if hit.is_none_or(|k| crate::recent::shown().map(TileKey::Folder) != Some(k)) {
+        app::hide_all_popovers();
+    }
+    if stacks::open_app().is_some_and(|k| Some(k) != hit) {
+        stacks::close(true);
+    }
     let pt = cursor();
     with_dock(|s| {
         s.pressed = hit.map(|k| (k, pt));
@@ -455,11 +462,10 @@ pub fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dock::state::StackKind;
 
     #[test]
     fn keyboard_selection_walks_tiles_on_every_edge() {
-        let keys = [TileKey::Apps, TileKey::App(1), TileKey::App(2), TileKey::Stack(StackKind::Downloads), TileKey::Trash];
+        let keys = [TileKey::Apps, TileKey::App(1), TileKey::App(2), TileKey::Folder(1), TileKey::Trash];
         for pos in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
             assert_eq!(step_selection(&keys, TileKey::App(1), VK_RIGHT.0, pos), TileKey::App(2));
             assert_eq!(step_selection(&keys, TileKey::App(1), VK_DOWN.0, pos), TileKey::App(2));

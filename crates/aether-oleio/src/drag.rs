@@ -385,7 +385,7 @@ pub fn copy_files_to_clipboard(hwnd: Option<HWND>, paths: &[String]) -> std::res
     write_clipboard(hwnd, &ClipPayload::files(paths.to_vec(), true))
 }
 
-/// The Quick Captures "Copy" payload for one capture: `CF_HDROP` (+ drop effect) so chat apps and
+/// The Recent panel's "Copy" payload for one capture: `CF_HDROP` (+ drop effect) so chat apps and
 /// Explorer paste the file, plus `"PNG"` and `CF_DIBV5` so image editors paste pixels. Errors when
 /// the file is gone or the image can't be decoded (a capture always is one).
 pub fn capture_payload(path: &Path) -> std::result::Result<ClipPayload, String> {
@@ -541,7 +541,11 @@ pub fn drag_files_with(paths: &[String], thumb: Option<DragThumb<'_>>) -> DragRe
     let _self_drag = DragOutGuard::start();
     // SAFETY: OleInitialize has been called on the UI thread; COM interfaces stay valid during call.
     let hr = unsafe { DoDragDrop(&data_obj, &drop_src, DROPEFFECT_COPY | DROPEFFECT_LINK, &mut effect) };
-    DragResult::from_hresult(hr)
+    match DragResult::from_hresult(hr) {
+        // Let go where nothing takes files.
+        DragResult::Dropped if effect.0 == 0 => DragResult::Cancelled,
+        r => r,
+    }
 }
 
 #[implement(IDataObject)]

@@ -3,13 +3,12 @@
 use std::cell::RefCell;
 use std::path::Path;
 
-use aether_types::DesignTokens;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FrameRect, SetStretchBltMode,
-    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT,
-    SRCCOPY,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FrameRect, InvalidateRect,
+    SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    HALFTONE, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -19,9 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
     SetWindowPos, ShowWindow, TranslateMessage, HWND_TOPMOST, IDC_SIZEALL, LWA_ALPHA, MSG,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 struct PinState {
@@ -77,7 +77,7 @@ pub fn run_pinned(bgra: Vec<u8>, w: u32, h: u32, screen_x: i32, screen_y: i32) -
     if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return Err("Empty pin crop".into());
     }
-    let tokens = DesignTokens::from_config(&aether_config::load_readonly().config);
+    let tokens = aether_ui::high_contrast::tokens_from_config(&aether_config::load_readonly().config);
     let src_w = w as i32;
     let src_h = h as i32;
     PIN_STATE.with(|cell| {
@@ -93,6 +93,7 @@ pub fn run_pinned(bgra: Vec<u8>, w: u32, h: u32, screen_x: i32, screen_y: i32) -
         });
     });
 
+    // SAFETY: registers our class and creates, shows and pumps our own window on this thread.
     unsafe {
         let inst = GetModuleHandleW(None).map_err(|e| format!("hinstance: {e}"))?;
         let cls = w!("AetherLensPinWnd");
@@ -135,10 +136,24 @@ pub fn run_pinned(bgra: Vec<u8>, w: u32, h: u32, screen_x: i32, screen_y: i32) -
 unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETOBJECT => {
+            if let Some(r) = aether_ui::uia::get_object(hwnd, wp, lp, || {
+                // SAFETY: our own window.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }) {
+                return r;
+            }
+            // SAFETY: passes on the message this window procedure was called with.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
+            // SAFETY: WM_PAINT of our own window; `ps` is a valid out-pointer and EndPaint follows.
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let mut rect = RECT::default();
+            // SAFETY: valid out-buffer; a stale window makes the call fail.
             let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
             let cur_w = (rect.right - rect.left).max(1);
             let cur_h = (rect.bottom - rect.top).max(1);
@@ -157,6 +172,7 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         },
                         ..Default::default()
                     };
+                    // SAFETY: `hdc` comes from BeginPaint; `bmi` describes exactly the pixels passed with it.
                     unsafe {
                         let _ = SetStretchBltMode(hdc, HALFTONE);
                         let _ = StretchDIBits(
@@ -182,14 +198,28 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         let _ = FrameRect(hdc, &inner, brush);
                         let _ = DeleteObject(brush.into());
                     }
+                    let label = format!(
+                        "Pinned image, {} by {} pixels, {} percent scale. Right-click or Escape to close.",
+                        st.src_w,
+                        st.src_h,
+                        (st.scale * 100.0).round() as i32
+                    );
+                    let r = aether_ui::scene::Rect::new(0.0, 0.0, cur_w as f32, cur_h as f32);
+                    aether_ui::uia::publish(hwnd, || {
+                        let texts = [(r, label.as_str())];
+                        let hits: [(aether_ui::scene::Rect, &'static str); 0] = [];
+                        aether_ui::uia::tree("Pinned image", texts.into_iter(), &hits, ((0, 0), 1.0), |_| None)
+                    });
                 }
             });
+            // SAFETY: ends the BeginPaint above with the same `ps`.
             let _ = unsafe { EndPaint(hwnd, &ps) };
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let mut cur = POINT::default();
             let mut wr = RECT::default();
+            // SAFETY: our own window; out-pointers are valid locals.
             unsafe {
                 let _ = GetCursorPos(&mut cur);
                 let _ = GetWindowRect(hwnd, &mut wr);
@@ -209,6 +239,7 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             if let Some((ox, oy)) = move_pos {
                 let mut cur = POINT::default();
+                // SAFETY: our own window; out-pointers are valid locals.
                 unsafe {
                     let _ = GetCursorPos(&mut cur);
                     let _ = SetWindowPos(
@@ -230,6 +261,7 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     st.dragging = false;
                 }
             });
+            // SAFETY: our own window; out-pointers are valid locals.
             unsafe {
                 if GetCapture() == hwnd {
                     let _ = ReleaseCapture();
@@ -239,6 +271,7 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) as i16) as i32;
+            // SAFETY: reads key state, no pointers.
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
             let mut new_size = None;
             let mut new_alpha = None;
@@ -258,11 +291,13 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             });
             if let Some(a) = new_alpha {
+                // SAFETY: our own window; out-pointers are valid locals.
                 unsafe {
                     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), a, LWA_ALPHA);
                 }
             }
             if let Some((w, h)) = new_size {
+                // SAFETY: our own window; out-pointers are valid locals.
                 unsafe {
                     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, w, h, SWP_NOMOVE | SWP_SHOWWINDOW);
                 }
@@ -270,18 +305,21 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            // SAFETY: our own window, on the thread that made it.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
+            // SAFETY: our own window, on the thread that made it.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
         WM_CLOSE => {
+            // SAFETY: our own window, on the thread that made it.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -289,9 +327,11 @@ unsafe extern "system" fn pin_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_DESTROY => {
             PIN_STATE.with(|cell| *cell.borrow_mut() = None);
+            // SAFETY: posts to the calling thread only.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        // SAFETY: passes on the message this window procedure was called with.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }

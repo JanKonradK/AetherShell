@@ -15,7 +15,7 @@
 //!
 //! v6.0 restore order (guard EOF and `--restore-windows`): resume frozen shell hosts first (from
 //! the journal, then by name as a last resort), re-enable and show the trays, restore auto-hide
-//! and the desktop icons, then (`--restore-windows`) reset window-styler attributes.
+//! and the desktop icons, then give back the windows the styler has on record.
 
 use std::io::Read;
 use std::os::windows::io::{FromRawHandle, RawHandle};
@@ -34,6 +34,14 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 /// Owned parent pipe handle; dropping it closes the write end and signals the guard child.
 pub struct GuardHandle {
     write_handle: HANDLE,
+    child: std::process::Child,
+}
+
+impl GuardHandle {
+    /// Whether the guard process still runs. Without it a crash would leave the desktop replaced.
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
 }
 
 impl Drop for GuardHandle {
@@ -102,7 +110,7 @@ pub fn spawn_guard() -> Option<GuardHandle> {
     }
 
     match spawned {
-        Ok(_child) => Some(GuardHandle { write_handle: write_h }),
+        Ok(child) => Some(GuardHandle { write_handle: write_h, child }),
         Err(_) => {
             // SAFETY: failed spawn still requires closing `write_h`.
             unsafe {
@@ -136,7 +144,12 @@ pub fn run_guard_role(args: &[String]) -> i32 {
     let mut ours = || {
         crate::taskbar_ctl::read_journal_at(&journal).is_none_or(|j| owner_pid.is_none_or(|o| o == j.owner_pid))
     };
-    restore_with_retry(owner_pid, RESTORE_ATTEMPTS, RESTORE_INTERVAL, &mut restore, &mut show, &mut ours)
+    let code = restore_with_retry(owner_pid, RESTORE_ATTEMPTS, RESTORE_INTERVAL, &mut restore, &mut show, &mut ours);
+    // A shell that is already back replays (and keeps) its own record of styled windows.
+    if ours() && !shell_is_back() {
+        aether_wm::restore_recorded();
+    }
+    code
 }
 
 /// Replays the owner's journal, retrying while Explorer is unavailable. If every attempt fails and
@@ -162,6 +175,14 @@ fn restore_with_retry(
         let _ = show_trays();
     }
     1
+}
+
+/// Whether a new shell already runs (the guard outlives its owner by up to 30 s).
+fn shell_is_back() -> bool {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+    // SAFETY: plain window lookup.
+    unsafe { FindWindowW(w!("AetherShellBar"), None) }.is_ok_and(|h| !h.is_invalid())
 }
 
 /// Whether hosts might still be suspended: the journal lists frozen hosts or cannot be read.
@@ -193,7 +214,7 @@ pub fn restore_taskbar_role() -> i32 {
         Ok(()) => 0,
         Err(_) => 1,
     };
-    aether_wm::restore_all_best_effort();
+    aether_wm::restore_recorded();
     code
 }
 

@@ -156,11 +156,23 @@ pub fn solve(
     padding_h: f32,
     gap: f32,
 ) -> SolvedBar {
+    solve_between(layout, measures, width, height, (padding_h, padding_h), gap)
+}
+
+/// [`solve`] with its own `(left, right)` padding, for a bar with something fixed at one end.
+pub fn solve_between(
+    layout: &BarLayoutConfig,
+    measures: &[ModuleMeasure],
+    width: f32,
+    height: f32,
+    padding: (f32, f32),
+    gap: f32,
+) -> SolvedBar {
     let width = non_negative(width);
     let height = non_negative(height);
-    let padding = non_negative(padding_h);
+    let padding = (non_negative(padding.0), non_negative(padding.1));
     let gap = non_negative(gap);
-    let available = width - 2.0 * padding;
+    let available = width - padding.0 - padding.1;
 
     let mut slots = collect_slots(layout, measures);
     let mut dropped = Vec::new();
@@ -275,18 +287,18 @@ fn clamp_to_width(slots: &mut [Slot], available: f32, gap: f32) -> f32 {
 }
 
 /// Position zone-sorted slots that are known to fit.
-fn place(slots: Vec<Slot>, width: f32, height: f32, padding: f32, gap: f32) -> Vec<SolvedPill> {
+fn place(slots: Vec<Slot>, width: f32, height: f32, padding: (f32, f32), gap: f32) -> Vec<SolvedPill> {
     let left_count = slots.partition_point(|slot| slot.zone == BarZone::Left);
     let right_at = slots.partition_point(|slot| slot.zone != BarZone::Right);
     let mut xs = vec![0.0; slots.len()];
 
     // Each bound carries its trailing gap only when that side is occupied.
-    let mut lo = padding;
+    let mut lo = padding.0;
     for i in 0..left_count {
         xs[i] = lo;
         lo += slots[i].width + gap;
     }
-    let mut hi = width - padding;
+    let mut hi = width - padding.1;
     for i in (right_at..slots.len()).rev() {
         xs[i] = hi - slots[i].width;
         hi = xs[i] - gap;

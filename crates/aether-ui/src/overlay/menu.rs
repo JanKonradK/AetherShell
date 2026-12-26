@@ -24,6 +24,7 @@ use crate::motion::{preset, Preset};
 use crate::present::LayeredSurface;
 use crate::scene::{inner_radius, Align, Canvas, FontRole, Rect};
 use crate::shadow::ShadowHost;
+use crate::uia;
 
 const PAD: f32 = 5.0;
 const SEPARATOR_H: f32 = 9.0;
@@ -387,8 +388,6 @@ pub struct ContextMenuHost {
     prev_foreground: HWND,
 }
 
-pub(super) const OUTSIDE_TIMER: usize = 0x534E;
-
 impl Default for ContextMenuHost {
     fn default() -> Self {
         Self {
@@ -436,8 +435,8 @@ impl ContextMenuHost {
         self.window.attach_shadow(&self.shadow);
         if let Some(hwnd) = self.window.hwnd() {
             // SAFETY: plain foreground handoff to our own visible window.
+            self.window.watch_presses(false);
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), OUTSIDE_TIMER, 16, None);
                 self.prev_foreground = GetForegroundWindow();
                 let _ = SetForegroundWindow(hwnd);
             }
@@ -466,10 +465,7 @@ impl ContextMenuHost {
     }
 
     fn close(&mut self, animate: bool) {
-        if let Some(hwnd) = self.window.hwnd() {
-            // SAFETY: this timer belongs only to this menu host.
-            unsafe { let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), OUTSIDE_TIMER); }
-        }
+        self.window.stop_watching();
         let was_open = self.state.open;
         self.state.dismiss();
         self.mouse = None;
@@ -615,6 +611,15 @@ impl ContextMenuHost {
         let rect = self.rect(tokens);
         let canvas = build_menu_scene(tokens, &self.state, self.mouse);
         present_popup(&mut self.surface, gfx, &self.window, rect, dpi, &canvas)?;
+        if let Some(hwnd) = self.window.hwnd() {
+            let chosen = self.state.selected.and_then(|i| self.state.items.get(i)).and_then(MenuEntry::enabled_id);
+            uia::publish(hwnd, || {
+                uia::canvas_tree("Menu", &canvas, ((0, 0), scale_of(dpi)), |id| {
+                    let on = chosen == Some(*id);
+                    Some(uia::Info { role: uia::Role::MenuItem, selected: on, focused: on, ..Default::default() })
+                })
+            });
+        }
         let radius = card_radius_px(tokens, Rect::new(0.0, 0.0, size.0, size.1), dpi);
         sync_shadow(&mut self.shadow, &self.window, rect, radius, tokens.shadow_strength);
         self.window.show_raised();

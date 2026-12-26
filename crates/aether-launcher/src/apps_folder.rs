@@ -145,8 +145,9 @@ pub fn launch(app: &AppRef) -> Result<(), String> {
         AppRef::Lnk(p) | AppRef::Exe(p) => p.to_string_lossy().into_owned(),
     };
     let file = HSTRING::from(target.as_str());
+    let verb = if aether_types::opens_without_verb(&target) { PCWSTR::null() } else { w!("open") };
     // SAFETY: valid wide strings for the call's duration.
-    let rc = unsafe { ShellExecuteW(None, w!("open"), &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    let rc = unsafe { ShellExecuteW(None, verb, &file, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     if rc.0 as usize > 32 {
         Ok(())
     } else {

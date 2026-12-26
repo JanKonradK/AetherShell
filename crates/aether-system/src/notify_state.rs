@@ -38,6 +38,13 @@ pub fn battery() -> Option<BatteryState> {
     decode_battery(s.ACLineStatus, s.BatteryFlag, s.BatteryLifePercent)
 }
 
+/// Whether Windows' battery saver is on: decorative motion should rest.
+pub fn battery_saver() -> bool {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    // SAFETY: out-pointer to a properly sized struct.
+    unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.SystemStatusFlag == 1
+}
+
 /// Pure mapping of `SYSTEM_POWER_STATUS` fields.
 pub const fn decode_battery(ac_line: u8, flag: u8, pct: u8) -> Option<BatteryState> {
     if flag == BATTERY_UNKNOWN || flag & BATTERY_NONE != 0 || pct > 100 {

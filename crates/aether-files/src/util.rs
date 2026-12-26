@@ -23,8 +23,9 @@ pub(crate) fn shell_execute_show(
     let dir_h = dir.filter(|d| !d.is_empty()).map(HSTRING::from);
     let params_p = if params.is_empty() { PCWSTR::null() } else { PCWSTR(params_h.as_ptr()) };
     let dir_p = dir_h.as_ref().map_or(PCWSTR::null(), |h| PCWSTR(h.as_ptr()));
+    let verb_p = if verb == "open" && aether_types::opens_without_verb(file) { PCWSTR::null() } else { PCWSTR(verb_h.as_ptr()) };
     // SAFETY: all string pointers reference HSTRINGs that outlive the call.
-    let code = unsafe { ShellExecuteW(None, &verb_h, &file_h, params_p, dir_p, show) }.0 as isize;
+    let code = unsafe { ShellExecuteW(None, verb_p, &file_h, params_p, dir_p, show) }.0 as isize;
     if code > 32 {
         Ok(())
     } else {

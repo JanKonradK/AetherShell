@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE,
+    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, EOAC_NONE,
     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -36,6 +36,28 @@ use windows::Win32::System::Wmi::{
 const WRITE_INTERVAL: Duration = Duration::from_millis(200);
 /// How long a caller waits for the worker to list displays.
 const LIST_TIMEOUT: Duration = Duration::from_secs(4);
+/// Idle duration after which the brightness worker exits and releases its WMI/COM resources.
+const WORKER_IDLE_EXIT: Duration = Duration::from_secs(30);
+/// Maximum queued brightness requests (coalesced inside the worker).
+const WORKER_QUEUE_CAP: usize = 64;
+
+struct Mta(bool);
+
+impl Mta {
+    fn enter() -> Self {
+        // SAFETY: per-thread COM MTA init, balanced in Drop when this call succeeded.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Mta {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful CoInitializeEx on this same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 static GAME_FOCUS: AtomicBool = AtomicBool::new(false);
 
@@ -49,13 +71,37 @@ enum Req {
     Set(Box<str>, u8),
 }
 
-fn worker() -> &'static Mutex<Option<Sender<Req>>> {
-    static W: OnceLock<Mutex<Option<Sender<Req>>>> = OnceLock::new();
-    W.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        let ok = std::thread::Builder::new().name("aether-brightness".into()).spawn(move || run(rx)).is_ok();
-        Mutex::new(ok.then_some(tx))
-    })
+fn worker_slot() -> &'static Mutex<Option<SyncSender<Req>>> {
+    static W: OnceLock<Mutex<Option<SyncSender<Req>>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(None))
+}
+
+fn send_req(req: Req) -> bool {
+    let mut slot = worker_slot().lock();
+    let req = match slot.as_ref() {
+        Some(tx) => match tx.try_send(req) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(_)) => return false,
+            Err(mpsc::TrySendError::Disconnected(r)) => {
+                *slot = None;
+                r
+            }
+        },
+        None => req,
+    };
+    let (tx, rx) = mpsc::sync_channel(WORKER_QUEUE_CAP);
+    if tx.try_send(req).is_err() {
+        return false;
+    }
+    let ok = std::thread::Builder::new()
+        .name("aether-brightness".into())
+        .stack_size(512 * 1024)
+        .spawn(move || run(rx))
+        .is_ok();
+    if ok {
+        *slot = Some(tx);
+    }
+    ok
 }
 
 /// Last successful listing (served during games and used to validate keys).
@@ -75,8 +121,7 @@ pub fn list() -> Vec<DisplayBrightness> {
 /// An explicit Control Center visit may query monitors even with a game in front.
 pub fn list_for_controls() -> Vec<DisplayBrightness> {
     let (tx, rx) = mpsc::channel();
-    let sent = worker().lock().as_ref().is_some_and(|w| w.send(Req::List(tx)).is_ok());
-    if !sent {
+    if !send_req(Req::List(tx)) {
         return Vec::new();
     }
     match rx.recv_timeout(LIST_TIMEOUT) {
@@ -109,7 +154,7 @@ pub fn set_from_controls(monitor_key: &str, pct: u8) -> Result<(), String> {
     if let Some(d) = last().lock().iter_mut().find(|d| &*d.monitor_key == monitor_key) {
         d.pct = pct;
     }
-    let sent = worker().lock().as_ref().is_some_and(|w| w.send(Req::Set(monitor_key.into(), pct)).is_ok());
+    let sent = send_req(Req::Set(monitor_key.into(), pct));
     sent.then_some(()).ok_or_else(|| "Brightness control isn't available".into())
 }
 
@@ -146,8 +191,7 @@ impl Coalescer {
 }
 
 fn run(rx: Receiver<Req>) {
-    // SAFETY: dedicated thread; stays in the MTA for its whole life.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _mta = Mta::enter();
     let mut wmi: Option<Wmi> = None;
     let mut ddc_range: HashMap<Box<str>, (u32, u32)> = HashMap::new();
     let mut co = Coalescer::default();
@@ -155,7 +199,20 @@ fn run(rx: Receiver<Req>) {
     loop {
         let msg = match deadline {
             Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            None => match rx.recv_timeout(WORKER_IDLE_EXIT) {
+                Ok(m) => Ok(m),
+                Err(RecvTimeoutError::Timeout) => {
+                    let mut slot = worker_slot().lock();
+                    if let Ok(m) = rx.try_recv() {
+                        drop(slot);
+                        Ok(m)
+                    } else {
+                        *slot = None;
+                        return;
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
         };
         match msg {
             Ok(Req::List(reply)) => {
@@ -260,12 +317,17 @@ pub fn watch(hwnd: HWND, msg: u32) -> Option<WatchHandle> {
 }
 
 fn watch_thread(hwnd: isize, msg: u32, stop: Arc<AtomicBool>, ready: Sender<bool>) {
-    // SAFETY: dedicated thread, MTA for its whole life.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _mta = Mta::enter();
     let Some(wmi) = Wmi::connect() else {
         let _ = ready.send(false);
         return;
     };
+    // Desktops with no internal WMI backlight still accept the WQL subscription and would spin
+    // every 500 ms holding WMI/COM handles forever. Bail out cleanly when no panel exists.
+    if wmi.list().is_empty() {
+        let _ = ready.send(false);
+        return;
+    }
     // SAFETY: COM on the owning thread.
     let events = unsafe {
         let flags = WBEM_GENERIC_FLAG_TYPE(WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0);

@@ -104,20 +104,32 @@ impl PomodoroTimer {
 pub struct NotesStore {
     path: PathBuf,
     notes: Vec<QuickNote>,
+    /// The file is there but cannot be read right now; writing would lose what it holds.
+    unread: bool,
+    failed: bool,
 }
 
 impl NotesStore {
-    /// Loads from `%APPDATA%\AetherShell\notes.json` (empty if missing/corrupt).
+    /// Loads from `%APPDATA%\AetherShell\notes.json` (empty if missing). A damaged file is kept as
+    /// `notes.bad.json`.
     pub fn load() -> Self {
         Self::load_from(Config::app_dir().join("notes.json"))
     }
 
     pub fn load_from(path: PathBuf) -> Self {
-        let notes = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        Self { path, notes }
+        let (notes, unread) = match std::fs::read(&path) {
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(notes) => (notes, false),
+                Err(_) => (Vec::new(), !set_aside(&path)),
+            },
+            Err(e) => (Vec::new(), e.kind() != std::io::ErrorKind::NotFound),
+        };
+        Self { path, notes, unread, failed: false }
+    }
+
+    /// Whether the last change did not reach the disk; asking clears it.
+    pub fn take_failed(&mut self) -> bool {
+        std::mem::take(&mut self.failed)
     }
 
     pub fn items(&self) -> &[QuickNote] {
@@ -153,18 +165,33 @@ impl NotesStore {
         changed
     }
 
-    /// Atomic-ish save: write temp file then rename.
-    fn save(&self) {
-        if let Some(dir) = self.path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&self.notes) {
-            let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
+    /// Temp file, flushed to disk, then rename.
+    fn save(&mut self) {
+        let write = || -> std::io::Result<()> {
+            if self.unread {
+                return Err(std::io::Error::other("notes.json could not be read"));
             }
-        }
+            if let Some(dir) = self.path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let json = serde_json::to_vec_pretty(&self.notes)?;
+            let tmp = self.path.with_extension("json.tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            std::io::Write::write_all(&mut f, &json)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &self.path)
+        };
+        self.failed = write().is_err();
     }
+}
+
+/// Moves a damaged file to the first free `notes.bad.json`, `notes.bad2.json`, …
+fn set_aside(path: &std::path::Path) -> bool {
+    (1..100)
+        .map(|n| path.with_extension(if n == 1 { "bad.json".to_string() } else { format!("bad{n}.json") }))
+        .find(|p| !p.exists())
+        .is_some_and(|p| std::fs::rename(path, p).is_ok())
 }
 
 #[cfg(test)]
@@ -193,6 +220,32 @@ mod tests {
         p.reset();
         let s = p.snapshot();
         assert_eq!((s.phase, s.remaining_secs, s.running), (PomodoroPhase::Idle, 0, false));
+    }
+
+    #[test]
+    fn damaged_or_unreadable_notes_are_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("aether-notes-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.json");
+        for (n, kept) in ["notes.bad.json", "notes.bad2.json"].iter().enumerate() {
+            let bytes = format!("[{{\"id\":{n}, half").into_bytes();
+            std::fs::write(&path, &bytes).unwrap();
+            let mut s = NotesStore::load_from(path.clone());
+            assert!(s.items().is_empty());
+            s.add("new").unwrap();
+            assert!(!s.take_failed());
+            assert_eq!(std::fs::read(dir.join(kept)).unwrap(), bytes);
+            assert_eq!(NotesStore::load_from(path.clone()).items().len(), 1);
+        }
+        // Not readable (here: a folder of that name): nothing is written and the failure is known.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut s = NotesStore::load_from(path.clone());
+        s.add("new").unwrap();
+        assert!(s.take_failed() && !s.take_failed());
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

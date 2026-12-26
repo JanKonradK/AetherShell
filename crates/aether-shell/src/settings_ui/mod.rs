@@ -582,7 +582,7 @@ impl Effects {
         let wk = |c: &Config| {
             (
                 c.replace_win_key, c.desktop.replace_win_s, c.desktop.shell_chords, c.desktop.replace_osd,
-                c.desktop.pass_media_keys, c.apps.settings_win_i, c.wm.tiling_chords,
+                c.desktop.pass_media_keys, c.desktop.alt_tab, c.apps.settings_win_i, c.wm.tiling_chords,
             )
         };
         Self {
@@ -946,6 +946,108 @@ pub fn is_focusable(act: Act) -> bool {
     !matches!(act, Act::Row(_) | Act::Thumb | Act::Dismiss)
 }
 
+/// What a screen reader says about a control beyond the text drawn on it; `None` for targets that
+/// are not controls.
+pub fn describe(st: &SettingsState, cfg: &Config, act: Act) -> Option<aether_ui::uia::Info> {
+    use aether_ui::uia::{Info, Role};
+    if !is_focusable(act) {
+        return None;
+    }
+    let spec = |i: usize| SPECS.get(i).map(|s| s.title.to_string());
+    let screen = |i: usize| format!("Display {}", i + 1);
+    let bool_of = |i: usize| match SPECS.get(i).and_then(|s| schema::get(cfg, s.id)) {
+        Some(SettingValue::Bool(b)) => Some(b),
+        _ => None,
+    };
+    let module = |i: usize| cfg.bar_layout.modules.get(i).map(|m| bar_composer::module_info(&m.id).0.to_string());
+    let switch = |name: Option<String>, checked: Option<bool>| Info { name, role: Role::Switch, checked, ..Info::default() };
+    let named = |name: Option<String>| Info { name, ..Info::default() };
+    let mut info = match act {
+        Act::Section(i) => Info { role: Role::Item, selected: st.section == i, ..Info::default() },
+        Act::Toggle(i) => switch(spec(i), bool_of(i)),
+        Act::Slider(i) => Info { name: spec(i), role: Role::Slider, value: schema::value_text(cfg, SPECS.get(i)?.id), ..Info::default() },
+        Act::Open(i) => Info { name: spec(i), value: schema::value_text(cfg, SPECS.get(i)?.id), ..Info::default() },
+        Act::Button(i) => named(match SPECS.get(i)?.kind {
+            aether_types::SettingKind::Action { button_label } => Some(format!("{}, {button_label}", SPECS[i].title)),
+            _ => spec(i),
+        }),
+        Act::Focus(f) => {
+            let name = match f {
+                Field::Search => "Search settings".to_string(),
+                Field::Spec(i) => spec(i)?,
+                Field::Label => "Label".into(),
+                Field::Glyph => "Icon".into(),
+                Field::GameDir => "New game folder".into(),
+            };
+            let value = match f {
+                Field::Search => st.search.text().to_string(),
+                Field::Spec(i) if st.focus != Some(f) => schema::value_text(cfg, SPECS.get(i)?.id).unwrap_or_default(),
+                _ if st.focus == Some(f) => st.edit.text().to_string(),
+                _ => String::new(),
+            };
+            Info { name: Some(name), role: Role::Edit, value: Some(value), focused: st.focus == Some(f), ..Info::default() }
+        }
+        Act::BarOn(i) => switch(Some(format!("Bar on {}", screen(i))), displays::checked(st, cfg, act)),
+        Act::DockOn(i) => switch(Some(format!("Dock on {}", screen(i))), displays::checked(st, cfg, act)),
+        Act::Visible(i) => switch(module(i).map(|m| format!("Show {m}")), cfg.bar_layout.modules.get(i).map(|m| m.visible)),
+        Act::Move(i, up) => named(module(i).map(|m| format!("Move {m} {}", if up { "earlier" } else { "later" }))),
+        Act::Mode(i) => named(module(i).map(|m| format!("{m}: icon or text"))),
+        Act::CycleZone(i) => named(module(i).map(|m| format!("{m}: side of the bar"))),
+        Act::Theme(t) => Info { name: Some(t.label().to_string()), role: Role::Item, selected: cfg.theme == t, ..Info::default() },
+        Act::WidgetToggle(id) => {
+            let on = crate::launcher_widgets::visible_items(&cfg.launcher_widgets).iter().any(|(w, _)| *w == id);
+            switch(Some(id.label().to_string()), Some(on))
+        }
+        Act::WidgetMove(id, by) => named(Some(format!("Move {} {}", id.label(), if by < 0 { "left" } else { "right" }))),
+        Act::WidgetResize(id, up) => named(Some(format!("Make {} {}", id.label(), if up { "larger" } else { "smaller" }))),
+        Act::WinToggle(i) => switch(win_catalog::ITEMS.get(i).map(|x| x.title.to_string()), win_catalog::toggle_on(&st.win_prefs, act)),
+        Act::WinStep(i, by) => named(win_catalog::ITEMS.get(i).map(|x| format!("{} {}", if by < 0 { "Less" } else { "More" }, x.title))),
+        Act::StartupToggle(i) => {
+            let e = st.startup.as_ref().and_then(|s| s.get(i));
+            switch(e.map(|e| e.name.clone()), e.map(|e| e.enabled))
+        }
+        Act::Pick(i, k) => {
+            let s = SPECS.get(i)?;
+            let aether_types::SettingKind::Dropdown { choices } = s.kind else { return Some(Info::default()) };
+            let label = choices.get(k).map(|c| c.1);
+            let selected = label.is_some() && schema::value_text(cfg, s.id).as_deref() == label;
+            Info { name: label.map(|l| format!("{}: {l}", s.title)), role: Role::Item, selected, ..Info::default() }
+        }
+        Act::Accent(a) => Info { name: Some(format!("Accent: {}", a.key())), role: Role::Item, selected: cfg.appearance.accent == a, ..Info::default() },
+        Act::Module(i) => named(module(i).map(|m| format!("{m}: details"))),
+        Act::WinCategory(i) => named(win_catalog::CATEGORIES.get(i).map(|c| format!("{}: {}", c.label, c.summary))),
+        Act::Disclose(d) => switch(Some(match d {
+            Disclosure::FineTune => "Fine-tune",
+            Disclosure::ClipLimits => "Clipboard history limits",
+            Disclosure::Toml => "Raw config",
+            Disclosure::Diagnostics => "Diagnostics",
+            Disclosure::Usage => "Usage history",
+            Disclosure::SharedCorners => "Shared corner defaults",
+            Disclosure::MoreWindows => "More replacements",
+            _ => "More options",
+        }.into()), Some(st.is_open(d))),
+        Act::GameDirs(a) => {
+            let dir = |i: usize, what: &str| Some(format!("{what} {}", cfg.gaming.extra_game_dirs.get(i)?));
+            named(match a {
+                ListAction::Add => Some("Add game folder".into()),
+                ListAction::Remove(i) => dir(i, "Remove"),
+                ListAction::MoveUp(i) => dir(i, "Move up"),
+                ListAction::MoveDown(i) => dir(i, "Move down"),
+                ListAction::Select(_) => None,
+            })
+        }
+        Act::DismissBanner | Act::NoticeDismiss => named(Some("Dismiss".into())),
+        Act::EditCorners => named(Some("Edit hot corners".into())),
+        Act::BarMore => named(Some("More bar layout actions".into())),
+        Act::WinBack => named(Some("Back".into())),
+        _ => Info::default(),
+    };
+    if st.focus.is_none() {
+        info.focused = st.kbd_focus == Some(act);
+    }
+    Some(info)
+}
+
 fn draw_kbd_focus(ui: &mut Ui<'_>, range: std::ops::Range<usize>) {
     let Some(focused) = ui.st.kbd_focus else { return };
     if let Some((r, _)) = ui.c.hits[range].iter().rev().find(|(_, a)| *a == focused).copied() {
@@ -1297,6 +1399,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_control_has_a_name_for_a_screen_reader() {
+        let cfg = Config::default();
+        let mut guessed = std::collections::BTreeSet::new();
+        for section in SECTIONS {
+            let mut st = at(section.id);
+            st.open = u16::MAX;
+            let mut names = Vec::new();
+            loop {
+                let f = frame(&st, &cfg, Instant::now());
+                let tree = aether_ui::uia::canvas_tree("Snow Settings", &f.canvas, ((0, 0), 1.0), |a| describe(&st, &cfg, *a));
+                for n in &tree.nodes {
+                    assert!(!n.name().is_empty(), "{n:?}");
+                    if n.guessed {
+                        guessed.insert(format!("{}: {}", section.id, n.name()));
+                    }
+                    if n.at.is_some() && !names.contains(&n.name().to_string()) {
+                        names.push(n.name().to_string());
+                    }
+                }
+                if st.scroll >= f.area.max_scroll() {
+                    break;
+                }
+                st.scroll = scrolled(st.scroll, 200.0, f.area.content_h, f.area.viewport.h);
+            }
+            println!("{}: {}", section.id, names.join(" | "));
+        }
+        assert!(guessed.is_empty(), "named after their action: {guessed:#?}");
+        // The focus follows Tab, a switch says its state, a password-like secret is never invented.
+        let mut st = at("desktop");
+        let f = frame(&st, &cfg, Instant::now());
+        let (_, toggle) = *f.canvas.hits.iter().find(|(_, a)| matches!(a, Act::Toggle(_))).unwrap();
+        st.kbd_focus = Some(toggle);
+        let info = describe(&st, &cfg, toggle).unwrap();
+        assert!(info.focused && info.checked.is_some() && info.role == aether_ui::uia::Role::Switch, "{info:?}");
+        assert_eq!(describe(&st, &cfg, Act::Dismiss), None);
+    }
+
     fn rows(st: &mut SettingsState, cfg: &Config) -> Vec<&'static str> {
         let mut out = Vec::new();
         for a in all_hits(st, cfg) {
@@ -1452,6 +1592,34 @@ mod tests {
     }
 
     #[test]
+    fn native_high_contrast_settings() {
+        use aether_types::{SurfaceStyle, SystemHighContrast};
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let cfg = Config::default();
+        let schemes = [
+            ("night-sky", SystemHighContrast {
+                window: 0x0000_00FF, window_text: 0xFFFF_FFFF, highlight: 0xD6B4_FDFF, highlight_text: 0x2B2B_2BFF,
+                btn_face: 0x0000_00FF, btn_text: 0xFFFF_FFFF, gray_text: 0x3FF2_3FFF, hotlight: 0x8080_FFFF,
+            }),
+            ("desert", SystemHighContrast {
+                window: 0xFFFA_EFFF, window_text: 0x3D3D_3DFF, highlight: 0x9039_09FF, highlight_text: 0xFFF5_E3FF,
+                btn_face: 0xFFFA_EFFF, btn_text: 0x2020_20FF, gray_text: 0x6767_67FF, hotlight: 0x1C5E_75FF,
+            }),
+        ];
+        for (name, hc) in schemes {
+            let tokens = DesignTokens::from_config_with_high_contrast(&cfg, Some(hc));
+            assert!(tokens.high_contrast && !tokens.winter_scene && tokens.surface_style == SurfaceStyle::Matte);
+            let mut st = at("appearance");
+            st.motion.set_animate(false);
+            st.kbd_focus = Some(Act::Section(st.section));
+            let measure = |text: &str, role| gfx.measure(&tokens, text, role);
+            let f = build(&st, &cfg, tokens.clone(), (880., 640.), None, &measure, Instant::now());
+            assert_clean(&f);
+            crate::d2d::review_scene(&gfx, &tokens, &f.canvas.cmds, (880., 640.), 144, &format!("high-contrast-{name}"));
+        }
+    }
+
+    #[test]
     fn snow_title_bar_replaces_the_banner_and_brand() {
         let cfg = Config::default();
         for (i, sec) in SECTIONS.iter().enumerate() {
@@ -1523,7 +1691,7 @@ mod tests {
         let mut st = at("desktop");
         let expected = [
             "dock.enabled", "desktop.taskbar_mode", "replace_win_key", "desktop.replace_win_s",
-            "apps.settings_win_i", "wm.enabled",
+            "desktop.alt_tab", "apps.settings_win_i", "wm.enabled",
         ];
         assert_eq!(rows(&mut st, &cfg), expected);
         st.disclose(Disclosure::MoreWindows);
@@ -1539,7 +1707,7 @@ mod tests {
         for id in [
             "desktop.pass_media_keys", "hot_corners.top_left", "dock.auto_hide", "dock.pure_macos",
             "dock.show_labels", "dock.lock_position", "dock.position", "dock.icon_size", "dock.stacks",
-            "dock.trash", "dock.hotkey", "dock.magnification_pct", "dock.pinned_only",
+            "dock.trash", "dock.hotkey", "dock.ring_colors", "dock.magnification_pct", "dock.pinned_only",
         ] {
             assert!(shown.contains(&id), "{id}");
         }

@@ -1,4 +1,4 @@
-//! Context menus for tiles, the Dock surface, Trash, stacks and stack items, plus the actions
+//! Context menus for tiles, the Dock surface, Trash and folders, plus the actions
 //! behind them. Destructive rows (Force quit, Empty Bin) never act at once: they re-open the menu
 //! as an inline confirmation. Force quit is offered only when Shift is held while opening the menu.
 
@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::PWSTR;
 
 use super::activity::Sound;
-use super::state::{DockGroup, StackKind, TileKey};
+use super::state::{DockGroup, TileKey};
 
 /// Context menu action ids start here; `id - base` indexes `DockMenu::actions`.
 pub const MENU_BASE: u32 = 0x4D00;
@@ -41,12 +41,12 @@ pub enum DockMenuAction {
     Position(DockPosition),
     Settings,
     Group(usize),
-    OpenFolder(String),
-    OpenHub,
-    ClearUnseen(StackKind),
-    OpenPath(String),
-    RevealPath(String),
-    CopyPath(StackKind, String),
+    /// Opens this folder (`folders::Folder::id`) in the file manager.
+    OpenFolder(u64),
+    /// Gives a folder a tile: asks which one.
+    AddFolder,
+    /// Takes this folder's tile away.
+    RemoveFolder(u64),
     OpenTrash,
     /// Opens the inline Empty Bin confirmation.
     EmptyTrashAsk(u64),
@@ -248,6 +248,9 @@ pub fn surface_menu(cfg: &DockConfig) -> DockMenu {
         }
     }
     m.sep();
+    if !cfg.stacks || cfg.folder_list().len() < DockConfig::FOLDERS_MAX {
+        m.push("Add folder\u{2026}", Some('\u{E710}'), DockMenuAction::AddFolder, false, false);
+    }
     m.push("Task Manager", Some('\u{E9D9}'), DockMenuAction::TaskManager, false, false);
     m.push("Edit layouts\u{2026}", Some('\u{E70F}'), DockMenuAction::Layouts, false, false);
     m.push("Dock settings\u{2026}", Some('\u{E713}'), DockMenuAction::Settings, false, false);
@@ -276,27 +279,15 @@ pub fn empty_trash_confirm(items: u64) -> DockMenu {
     m
 }
 
-/// Stack tile menu; rows that would do nothing are left out.
-pub fn stack_menu(kind: StackKind, folder: Option<String>, unseen: u32) -> DockMenu {
+/// Menu of a folder's tile; `room` for one more folder.
+pub fn folder_menu(id: u64, room: bool) -> DockMenu {
     let mut m = DockMenu::default();
-    if let Some(dir) = folder {
-        m.push("Open folder", Some('\u{E838}'), DockMenuAction::OpenFolder(dir), false, false);
+    m.push("Open folder", Some('\u{E838}'), DockMenuAction::OpenFolder(id), false, false);
+    if room {
+        m.push("Add folder\u{2026}", Some('\u{E710}'), DockMenuAction::AddFolder, false, false);
     }
-    m.push("Open Captures", Some('\u{E8A7}'), DockMenuAction::OpenHub, false, false);
-    if unseen > 0 {
-        m.sep();
-        m.push("Clear unseen", Some(CHECK), DockMenuAction::ClearUnseen(kind), false, false);
-    }
-    m
-}
-
-/// Right-click on a stack popover item (B8: a real menu, never a silent copy).
-pub fn stack_item_menu(kind: StackKind, path: &str, fm: &str) -> DockMenu {
-    let mut m = DockMenu::default();
-    m.push("Open", Some('\u{E8A7}'), DockMenuAction::OpenPath(path.to_string()), false, false);
-    m.push(show_in_label(fm), Some('\u{E838}'), DockMenuAction::RevealPath(path.to_string()), false, false);
     m.sep();
-    m.push("Copy", Some('\u{E8C8}'), DockMenuAction::CopyPath(kind, path.to_string()), false, false);
+    m.push("Remove from Dock", Some('\u{E77A}'), DockMenuAction::RemoveFolder(id), false, false);
     m
 }
 
@@ -479,6 +470,7 @@ mod tests {
                 "Bottom",
                 "Left",
                 "Right",
+                "Add folder\u{2026}",
                 "Task Manager",
                 "Edit layouts\u{2026}",
                 "Dock settings\u{2026}",
@@ -509,12 +501,9 @@ mod tests {
         assert_eq!(c.actions, vec![DockMenuAction::EmptyTrash, DockMenuAction::Cancel]);
         assert_eq!(c.labels()[0], "Empty Recycle Bin (3 items)");
 
-        assert_eq!(stack_menu(StackKind::Downloads, None, 0).labels(), ["Open Captures"]);
-        assert_eq!(stack_menu(StackKind::Screenshots, Some("C:\\S".into()), 2).labels(), ["Open folder", "Open Captures", "Clear unseen"]);
-        let item = stack_item_menu(StackKind::Downloads, r"C:\d\a.zip", "explorer.exe");
-        assert_eq!(item.labels()[0], "Open");
-        assert!(item.labels()[1].starts_with("Show in "));
-        assert_eq!(item.actions[2], DockMenuAction::CopyPath(StackKind::Downloads, r"C:\d\a.zip".into()));
+        assert_eq!(folder_menu(7, true).labels(), ["Open folder", "Add folder\u{2026}", "Remove from Dock"]);
+        let full = folder_menu(7, false);
+        assert_eq!(full.actions, [DockMenuAction::OpenFolder(7), DockMenuAction::RemoveFolder(7)]);
 
         let groups = build_groups(&["a.exe".into(), "b.exe".into()], vec![]);
         assert_eq!(more_menu(&groups, &[1]).actions, vec![DockMenuAction::Group(1)]);

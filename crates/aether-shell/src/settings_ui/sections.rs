@@ -466,13 +466,13 @@ pub(super) fn desktop(ui: &mut Ui<'_>) {
     ui.card("App Dock", &[
         Spec("dock.enabled"), Spec("dock.auto_hide"), Spec("dock.lock_position"), Spec("dock.pure_macos"), Spec("dock.show_labels"),
         Spec("dock.multi_monitor"), Spec("dock.position"), Spec("dock.icon_size"), Spec("dock.magnification_pct"), Spec("dock.pinned_only"),
-        Spec("dock.activity"), Spec("dock.stacks"),
+        Spec("dock.activity"), Spec("dock.ring_colors"), Spec("dock.stacks"),
         Spec("dock.trash"), Spec("dock.hotkey"),
     ]);
     ui.card("Windows integration", &[
-        Spec("desktop.taskbar_mode"), Spec("replace_win_key"), Spec("desktop.replace_win_s"), Spec("apps.settings_win_i"),
+        Spec("desktop.taskbar_mode"), Spec("replace_win_key"), Spec("desktop.replace_win_s"), Spec("desktop.alt_tab"), Spec("apps.settings_win_i"),
         More(Disclosure::MoreWindows, "More replacements", &[
-            Spec("desktop.shell_chords"), Spec("desktop.hide_desktop_icons"),
+            Spec("desktop.keep_in_reach"), Spec("desktop.shell_chords"), Spec("desktop.hide_desktop_icons"),
             Spec("desktop.replace_osd"), Spec("desktop.pass_media_keys"), Spec("desktop.win_n_button"),
         ]),
     ]);

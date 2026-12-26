@@ -43,6 +43,7 @@ pub fn find_folder_view() -> Option<HWND> {
 
 /// `FolderView` list view under `parent`'s `SHELLDLL_DefView`.
 unsafe fn list_view_under(parent: HWND) -> Option<HWND> {
+    // SAFETY: window lookups by class name; a stale parent only finds nothing.
     unsafe {
         let defview = FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), None).ok()?;
         FindWindowExW(Some(defview), None, w!("SysListView32"), w!("FolderView"))

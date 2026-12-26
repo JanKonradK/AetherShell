@@ -14,7 +14,7 @@ mod t3;
 mod testutil;
 mod timefmt;
 
-pub use accounts::{accounts_file_path, ensure_accounts_template};
+pub use accounts::{accounts_file_path, ensure_accounts_template, has_accounts};
 pub use collector::AiUsageCollector;
 pub use http::{get, url_encode};
 pub use timefmt::format_countdown;

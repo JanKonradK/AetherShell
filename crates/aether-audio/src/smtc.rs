@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aether_types::{media_caps, MediaCmd, NowPlaying, PlaybackStatus};
 use windows::Foundation::TypedEventHandler;
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad, WICRect,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 
 /// Edge of the decoded album art square.
 pub const ART_PX: u32 = 64;
@@ -42,27 +42,99 @@ pub fn set_game_focus(active: bool) {
     GAME_FOCUS.store(active, Ordering::Relaxed);
 }
 
+/// Where the current track is. Kept apart from [`NowPlaying`], so a ticking position never
+/// repaints surfaces that only show the title.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timeline {
+    position: Duration,
+    pub length: Duration,
+    at: Instant,
+    playing: bool,
+}
+
+impl Timeline {
+    pub fn new(position: Duration, length: Duration, playing: bool) -> Self {
+        Self { position, length, at: Instant::now(), playing }
+    }
+
+    /// Position now: players report it only now and then.
+    pub fn position(&self) -> Duration {
+        let run = if self.playing { self.at.elapsed() } else { Duration::ZERO };
+        (self.position + run).min(self.length)
+    }
+}
+
+static TIMELINE: Mutex<Option<Timeline>> = Mutex::new(None);
+
+/// Position in the current track; `None` when the player does not report one (live streams).
+pub fn timeline() -> Option<Timeline> {
+    *TIMELINE.lock().ok()?
+}
+
+fn sync_timeline(session: Option<&Session>) {
+    let next = session.and_then(|s| {
+        let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|p| p == WinStatus::Playing);
+        let t = s.GetTimelineProperties().ok()?;
+        let span = |v: windows::Foundation::TimeSpan| Duration::from_nanos(v.Duration.max(0) as u64 * 100);
+        let start = span(t.StartTime().ok()?);
+        let length = span(t.EndTime().ok()?).saturating_sub(start);
+        // The report's own age, from Windows file time (100 ns since 1601).
+        let stamp = t.LastUpdatedTime().map_or(0, |d| d.UniversalTime);
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+        let now = unix.as_nanos() as i64 / 100 + 116_444_736_000_000_000;
+        let age = if playing && stamp > 0 { Duration::from_nanos((now - stamp).max(0) as u64 * 100) } else { Duration::ZERO };
+        let position = span(t.Position().ok()?).saturating_sub(start) + age.min(length);
+        (length >= Duration::from_secs(1)).then(|| Timeline::new(position, length, playing))
+    });
+    if let Ok(mut t) = TIMELINE.lock() {
+        *t = next;
+    }
+}
+
 type Listener = Arc<dyn Fn() + Send + Sync>;
 
 enum Msg {
     Refresh,
+    Timeline,
     SessionChanged,
     Cmd(MediaCmd, Sender<bool>),
+}
+
+/// Bounded queue capacity for the SMTC worker thread (notifications coalesce).
+const MSG_QUEUE_CAP: usize = 64;
+
+struct Mta(bool);
+
+impl Mta {
+    fn enter() -> Self {
+        // SAFETY: dedicated thread COM init, balanced in Drop when this call succeeded.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Mta {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful CoInitializeEx on this same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 struct Shared {
     now: Mutex<Option<NowPlaying>>,
     listener: Mutex<Option<Listener>>,
-    tx: Mutex<Option<Sender<Msg>>>,
+    tx: Mutex<Option<mpsc::SyncSender<Msg>>>,
 }
 
 fn shared() -> &'static Shared {
     static S: OnceLock<Shared> = OnceLock::new();
     S.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(MSG_QUEUE_CAP);
         let worker_tx = tx.clone();
         let ok = std::thread::Builder::new()
             .name("aether-smtc".into())
+            .stack_size(512 * 1024)
             .spawn(move || worker(worker_tx, rx))
             .is_ok();
         Shared { now: Mutex::new(None), listener: Mutex::new(None), tx: Mutex::new(ok.then_some(tx)) }
@@ -90,7 +162,7 @@ pub fn send(cmd: MediaCmd) -> Result<(), String> {
             .tx
             .lock()
             .ok()
-            .and_then(|t| t.as_ref().map(|t| t.send(Msg::Cmd(cmd, reply_tx)).is_ok()))
+            .and_then(|t| t.as_ref().map(|t| t.try_send(Msg::Cmd(cmd, reply_tx)).is_ok()))
             .unwrap_or(false);
         if sent && reply_rx.recv_timeout(CMD_TIMEOUT).unwrap_or(false) {
             return Ok(());
@@ -151,24 +223,31 @@ struct Subscribed {
     session: Session,
     props: i64,
     playback: i64,
+    timeline: i64,
 }
 
 impl Subscribed {
-    fn attach(session: Session, tx: &Sender<Msg>) -> Option<Self> {
-        let (t1, t2) = (tx.clone(), tx.clone());
+    fn attach(session: Session, tx: &mpsc::SyncSender<Msg>) -> Option<Self> {
+        let (t1, t2, t3) = (tx.clone(), tx.clone(), tx.clone());
         let props = session
             .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = t1.send(Msg::Refresh);
+                let _ = t1.try_send(Msg::Refresh);
                 Ok(())
             }))
             .ok()?;
         let playback = session
             .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                let _ = t2.send(Msg::Refresh);
+                let _ = t2.try_send(Msg::Refresh);
                 Ok(())
             }))
             .unwrap_or(0);
-        Some(Self { session, props, playback })
+        let timeline = session
+            .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                let _ = t3.try_send(Msg::Timeline);
+                Ok(())
+            }))
+            .unwrap_or(0);
+        Some(Self { session, props, playback, timeline })
     }
 }
 
@@ -177,6 +256,9 @@ impl Drop for Subscribed {
         let _ = self.session.RemoveMediaPropertiesChanged(self.props);
         if self.playback != 0 {
             let _ = self.session.RemovePlaybackInfoChanged(self.playback);
+        }
+        if self.timeline != 0 {
+            let _ = self.session.RemoveTimelinePropertiesChanged(self.timeline);
         }
     }
 }
@@ -188,9 +270,8 @@ struct ArtCache {
     art: Option<Arc<[u8]>>,
 }
 
-fn worker(tx: Sender<Msg>, rx: Receiver<Msg>) {
-    // SAFETY: dedicated thread, MTA for its whole life.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+fn worker(tx: mpsc::SyncSender<Msg>, rx: Receiver<Msg>) {
+    let _mta = Mta::enter();
     let Some(mgr) = Manager::RequestAsync().and_then(|op| op.get()).ok() else {
         // No SMTC (Server SKUs, policy): keep answering commands with media keys.
         drain_without_smtc(rx);
@@ -198,11 +279,12 @@ fn worker(tx: Sender<Msg>, rx: Receiver<Msg>) {
     };
     let t = tx.clone();
     let _session_token = mgr.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-        let _ = t.send(Msg::SessionChanged);
+        let _ = t.try_send(Msg::SessionChanged);
         Ok(())
     }));
     let mut sub = mgr.GetCurrentSession().ok().and_then(|s| Subscribed::attach(s, &tx));
     let mut art = ArtCache::default();
+    sync_timeline(sub.as_ref().map(|s| &s.session));
     publish(read_session(sub.as_ref().map(|s| &s.session), &mut art));
     loop {
         let Ok(first) = rx.recv() else { return };
@@ -210,6 +292,8 @@ fn worker(tx: Sender<Msg>, rx: Receiver<Msg>) {
         let mut resubscribe = false;
         let mut handle = |m: Msg, sub: &Option<Subscribed>| match m {
             Msg::Refresh => refresh = true,
+            // Read below with everything else.
+            Msg::Timeline => {}
             Msg::SessionChanged => resubscribe = true,
             Msg::Cmd(cmd, reply) => {
                 let _ = reply.send(sub.as_ref().is_some_and(|s| run_cmd(&s.session, cmd)));
@@ -229,6 +313,7 @@ fn worker(tx: Sender<Msg>, rx: Receiver<Msg>) {
             sub = mgr.GetCurrentSession().ok().and_then(|s| Subscribed::attach(s, &tx));
             refresh = true;
         }
+        sync_timeline(sub.as_ref().map(|s| &s.session));
         if refresh {
             publish(read_session(sub.as_ref().map(|s| &s.session), &mut art));
         }

@@ -775,6 +775,7 @@ pub fn resolve_lnk(path: &Path) -> Option<(String, Option<String>)> {
     use windows::Win32::UI::Shell::{IShellLinkW, SHGetPathFromIDListW, ShellLink};
 
     let _com = ComGuard::init();
+    // SAFETY: COM is initialised on this thread; buffers are passed with their length and the ID list is freed once.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path.as_os_str()), STGM_READ).ok()?;
@@ -869,6 +870,7 @@ impl ComGuard {
     fn init() -> Self {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         // S_FALSE (already initialized) still requires a matching uninit; RPC_E_CHANGED_MODE does not.
+        // SAFETY: initialises COM on this thread; the matching CoUninitialize runs only if this succeeded.
         Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
     }
 }
@@ -876,6 +878,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
+            // SAFETY: balances the successful CoInitializeEx on this thread.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
     }

@@ -21,11 +21,13 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
+use super::joint::{self, Joint, Sheet, Side};
+use super::unfold::{self, Morph, Shape};
 use super::{popup_card, scale_of, OverlayEvent, OverlayKind, OverlayWindow};
 use crate::gfx::Gfx;
 use crate::motion::{self, SurfaceReveal};
 use crate::present::{translate_cmds, Frame, LayeredSurface, Presented, RectPx};
-use crate::scene::{Canvas, Rect};
+use crate::scene::{Canvas, Cmd, Rect};
 use crate::shadow::BakedShadow;
 
 /// Gap between the anchor and the popover, in physical pixels at 100% scale.
@@ -43,6 +45,20 @@ pub enum Anchor {
     Above(RECT),
     /// At a point (keyboard / tray invocation).
     Point(i32, i32),
+    /// Part of the frame: grows out of the bar or a side Dock (see [`super::joint`]).
+    Frame(Joint),
+}
+
+impl Anchor {
+    /// What the popover belongs to on screen, `None` for a point.
+    pub fn rect(self) -> Option<RECT> {
+        match self {
+            Self::Below(r) | Self::Above(r) => Some(r),
+            // A flat edge still finds its display.
+            Self::Frame(j) => Some(RECT { right: j.from.right.max(j.from.left + 1), bottom: j.from.bottom.max(j.from.top + 1), ..j.from }),
+            Self::Point(..) => None,
+        }
+    }
 }
 
 /// Placement of a `w × h` popover for `anchor`, kept inside `work`. Pure.
@@ -61,6 +77,7 @@ pub fn place_popover(anchor: Anchor, (w, h): (i32, i32), work: RECT, dpi: u32) -
             ((a.left + a.right) / 2, top)
         }
         Anchor::Point(x, y) => (x + w / 2, y),
+        Anchor::Frame(j) => return j.place((w, h), work, dpi),
     };
     let left = (cx - w / 2).clamp(work.left, work.right - w);
     let top = top.clamp(work.top, work.bottom - h);
@@ -83,9 +100,9 @@ struct Placed {
 fn monitor_of(anchor: Anchor) -> (RECT, u32) {
     // SAFETY: monitor queries into sized locals.
     unsafe {
-        let mon: HMONITOR = match anchor {
-            Anchor::Below(r) | Anchor::Above(r) => MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST),
-            Anchor::Point(x, y) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+        let mon: HMONITOR = match (anchor, anchor.rect()) {
+            (Anchor::Point(x, y), _) => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+            (_, r) => MonitorFromRect(&r.unwrap_or_default(), MONITOR_DEFAULTTONEAREST),
         };
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let work = if GetMonitorInfoW(mon, &mut mi).as_bool() {
@@ -113,6 +130,7 @@ fn layout(anchor: Anchor, size_dip: (f32, f32), work: RECT, dpi: u32, margin_px:
     let below = match anchor {
         Anchor::Below(a) | Anchor::Above(a) => card.top >= a.bottom,
         Anchor::Point(_, y) => card.top >= y,
+        Anchor::Frame(j) => j.side != Side::Bottom,
     };
     let travel_px = TRAVEL_DIP * s * if below { -1.0 } else { 1.0 };
     let w = card.right - card.left;
@@ -140,6 +158,110 @@ pub struct PopoverHost {
     content_frames: bool,
     /// When `false`, Esc is forwarded to the owner (e.g. to pop a drill-down page) instead of closing.
     esc_closes: bool,
+    /// See [`Self::set_passive`].
+    passive: bool,
+    /// Panel of the frame being shown or folding back ([`Anchor::Frame`]).
+    sheet: Option<Pulled>,
+}
+
+/// A panel pulled out of the frame: where from, its latest content, and its motion (`None` at rest).
+/// The content is laid out once at its final size and uncovered, so nothing reflows and hit
+/// targets stay where they will be.
+struct Pulled {
+    joint: Joint,
+    /// The part of the display it may cover: up to the frame, never over it.
+    room: RECT,
+    /// Card on screen at rest.
+    card: RECT,
+    /// Window rect: constant while shown, so no frame reallocates the surface.
+    window: RECT,
+    morph: Option<Morph>,
+    /// Outline of the last drawn frame (window DIPs).
+    drawn: Rect,
+    content: Vec<Cmd>,
+    tokens: DesignTokens,
+}
+
+/// `r` in the DIPs of a window at `window`.
+fn dip_in(r: RECT, window: RECT, s: f32) -> Rect {
+    let at = |v: i32| v as f32 / s;
+    Rect::new(at(r.left - window.left), at(r.top - window.top), at(r.right - r.left), at(r.bottom - r.top))
+}
+
+/// One frame of a frame panel in window DIPs, with its outline. Pure.
+#[allow(clippy::too_many_arguments)]
+fn compose(
+    morph: Option<&Morph>,
+    content: &[Cmd],
+    tokens: &DesignTokens,
+    shadow: &BakedShadow,
+    joint: &Joint,
+    (card, room): (Rect, Rect),
+    (ox, oy): (i32, i32),
+    s: f32,
+) -> (Vec<Cmd>, Rect) {
+    let (outline, open) = morph.map_or((card, 1.0), |m| {
+        let Shape { outline: (x, y, w, h), open } = m.shape(s);
+        (Rect::new((x - ox as f32) / s, (y - oy as f32) / s, w / s, h / s), open)
+    });
+    let mut canvas: Canvas<()> = Canvas::new(tokens.clone(), None);
+    let look = Sheet {
+        fill: tokens.palette.bar_bg | 0xFF,
+        border: tokens.palette.border,
+        radius: tokens.corner_radius,
+        open,
+        live: morph.is_some(),
+    };
+    joint::sheet(&mut canvas, shadow, outline, room, joint.touches(outline, room), &look);
+    canvas.begin_clip(room);
+    canvas.begin_clip(outline);
+    match morph {
+        Some(m) => {
+            let body = m.content(content, card.h, joint.side);
+            canvas.cmds.extend(translate_cmds(&body, card.x, card.y));
+        }
+        None => canvas.cmds.extend(translate_cmds(content, card.x, card.y)),
+    }
+    canvas.end_clip();
+    canvas.end_clip();
+    (canvas.cmds, outline)
+}
+
+/// Off-screen run of a frame panel's motion, for render proofs and timing.
+#[doc(hidden)]
+pub struct PanelPreview {
+    pub tokens: DesignTokens,
+    pub content: Vec<Cmd>,
+    morph: Morph,
+    shadow: BakedShadow,
+    joint: Joint,
+    card: RECT,
+    room: RECT,
+}
+
+#[doc(hidden)]
+impl PanelPreview {
+    pub fn new(joint: Joint, size: (i32, i32), work: RECT, tokens: DesignTokens, content: Vec<Cmd>) -> Self {
+        let card = joint.place(size, work, 96);
+        let shadow = BakedShadow::new(tokens.corner_radius.round() as i32, 96, tokens.shadow_strength);
+        let morph = Morph::open(joint.from, card, joint.side.vertical());
+        Self { tokens, content, morph, shadow, joint, card, room: joint.room(work) }
+    }
+
+    pub fn step(&mut self, dt: f32) -> bool {
+        self.morph.step(dt)
+    }
+
+    pub fn fold(&mut self) {
+        self.morph.fold();
+    }
+
+    /// The panel over a screen at `(0, 0)`, at 100%.
+    pub fn cmds(&self) -> Vec<Cmd> {
+        let at = |r: RECT| dip_in(r, RECT::default(), 1.0);
+        let (cmds, _) = compose(Some(&self.morph), &self.content, &self.tokens, &self.shadow, &self.joint, (at(self.card), at(self.room)), (0, 0), 1.0);
+        crate::frost::resolve(&cmds, (0, 0), 96).unwrap_or(cmds)
+    }
 }
 
 impl Default for PopoverHost {
@@ -156,6 +278,8 @@ impl Default for PopoverHost {
             closing: false,
             content_frames: false,
             esc_closes: true,
+            passive: false,
+            sheet: None,
         }
     }
 }
@@ -196,7 +320,14 @@ impl PopoverHost {
             self.reveal.snap(false);
             return;
         }
-        self.reveal.set_animate(motion::enabled());
+        if let Some(m) = self.sheet.as_mut().filter(|_| motion::enabled()) {
+            m.morph.get_or_insert_with(|| Morph::resize(m.joint.from, m.card, m.card, m.joint.side.vertical())).fold();
+            self.closing = true;
+            self.window.set_click_through(true);
+            self.window.start_frames();
+            return;
+        }
+        self.reveal.set_animate(motion::enabled() && self.sheet.is_none());
         self.reveal.hide();
         if self.reveal.is_moving() {
             self.closing = true;
@@ -207,9 +338,25 @@ impl PopoverHost {
         }
     }
 
+    fn reveal_window(&self) {
+        if self.passive {
+            self.window.show_passive();
+        } else {
+            self.window.show_activated();
+            self.window.watch_presses(true);
+        }
+    }
+
+    /// Shows without taking the foreground and without closing on presses elsewhere: the owner
+    /// decides when it goes (a drop target during someone else's drag).
+    pub fn set_passive(&mut self, on: bool) {
+        self.passive = on;
+    }
+
     fn finish_hide(&mut self) {
         self.closing = false;
         self.content_frames = false;
+        self.sheet = None;
         self.window.hide();
         self.surface.reset();
         self.shadow = None;
@@ -268,6 +415,13 @@ impl PopoverHost {
         let s = scale_of(dpi);
         let margin_dip = (crate::shadow::baked_margin_px(dpi) as f32 / s) * 2.0 + 16.0;
         Some((((work.bottom - work.top) as f32 / s) - margin_dip).max(160.0))
+    }
+
+    /// Shows the elements of the presented `content` to assistive tools ([`crate::uia`]).
+    pub fn publish<A: std::fmt::Debug + PartialEq>(&self, content: &Canvas<A>, describe: impl Fn(&A) -> Option<crate::uia::Info>) {
+        if let (Some(hwnd), Some(p)) = (self.hwnd(), self.placed) {
+            crate::uia::publish(hwnd, || crate::uia::canvas_tree("", content, ((p.card.left, p.card.top), scale_of(p.dpi)), describe));
+        }
     }
 
     /// Card rect on screen (physical pixels), once presented.
@@ -331,7 +485,7 @@ impl PopoverHost {
             if self.window.hwnd().is_some() && self.is_visible() {
                 self.window.start_frames();
             }
-        } else if !self.reveal.is_moving() {
+        } else if !self.reveal.is_moving() && !self.morphing() {
             self.window.stop_frames();
         }
     }
@@ -354,6 +508,10 @@ impl PopoverHost {
         dirty_card: Option<Option<Rect>>,
     ) -> Result<Presented> {
         let Some(anchor) = self.anchor else { return Ok(Presented::Full) };
+        if let Anchor::Frame(joint) = anchor {
+            return self.present_sheet(gfx, tokens, &content.cmds, size_dip, dirty_card, joint);
+        }
+        self.sheet = None;
         let hwnd = self.window.ensure_created()?;
         let (work, dpi) = monitor_of(anchor);
         let s = scale_of(dpi);
@@ -401,12 +559,128 @@ impl PopoverHost {
             }
         };
         if first {
-            self.window.show_activated();
+            self.reveal_window();
         }
         if self.reveal.is_moving() || self.content_frames {
             self.window.start_frames();
         }
         Ok(out)
+    }
+
+    fn morphing(&self) -> bool {
+        self.sheet.as_ref().is_some_and(|i| i.morph.is_some())
+    }
+
+    /// Lays a frame panel out, starts or retargets its motion, and draws it unless a paced frame
+    /// is about to.
+    fn present_sheet(
+        &mut self,
+        gfx: &Gfx,
+        tokens: &DesignTokens,
+        content: &[Cmd],
+        size_dip: (f32, f32),
+        dirty_card: Option<Option<Rect>>,
+        joint: Joint,
+    ) -> Result<Presented> {
+        let (work, dpi) = monitor_of(Anchor::Frame(joint));
+        let s = scale_of(dpi);
+        let margin = crate::shadow::baked_margin_px(dpi);
+        let card = joint.place(((size_dip.0 * s).ceil() as i32, (size_dip.1 * s).ceil() as i32), work, dpi);
+        let (from, sideways) = (joint.from, joint.side.vertical());
+        let first = !self.window.is_shown();
+        let pad = margin + (unfold::SLACK_DIP * s).ceil() as i32;
+        let around = |r: RECT| RECT { left: r.left - pad, top: r.top - pad, right: r.right + pad, bottom: r.bottom + pad };
+        let mut window = around(unfold::union(from, card));
+        let mut same_place = false;
+        let animate = motion::enabled();
+        let morph = match self.sheet.take().filter(|i| !first && self.placed.is_some_and(|p| p.dpi == dpi) && i.window.left < i.window.right) {
+            Some(mut old) => {
+                window = unfold::union(old.window, window);
+                same_place = old.card == card && old.window == window && old.morph.is_none();
+                match old.morph.as_mut() {
+                    Some(m) => {
+                        m.retarget(from, card);
+                        old.morph
+                    }
+                    None if old.card != card => Some(Morph::resize(from, old.card, card, sideways)),
+                    None => None,
+                }
+            }
+            None => Some(Morph::open(from, card, sideways)),
+        }
+        .filter(|_| animate);
+        let drawn = Rect::new(0.0, 0.0, (window.right - window.left) as f32 / s, (window.bottom - window.top) as f32 / s);
+        self.placed = Some(Placed {
+            window,
+            card: RECT { left: card.left - window.left, top: card.top - window.top, right: card.right - window.left, bottom: card.bottom - window.top },
+            dpi,
+            travel_px: 0.0,
+        });
+        self.reveal.snap(true);
+        let moving = morph.is_some();
+        self.sheet = Some(Pulled { joint, room: joint.room(work), card, window, morph, drawn, content: content.to_vec(), tokens: tokens.clone() });
+        let out = if moving && !first {
+            // The next paced frame draws it.
+            Ok(Presented::Full)
+        } else {
+            self.draw_sheet(gfx, dirty_card.filter(|_| same_place && !first))
+        };
+        if first {
+            self.reveal_window();
+        }
+        if moving || self.content_frames {
+            self.window.start_frames();
+        }
+        out
+    }
+
+    /// Draws the current shape of the frame panel.
+    fn draw_sheet(&mut self, gfx: &Gfx, dirty_card: Option<Option<Rect>>) -> Result<Presented> {
+        let hwnd = self.window.ensure_created()?;
+        let (Some(i), Some(placed)) = (self.sheet.as_mut(), self.placed) else { return Ok(Presented::Full) };
+        let (s, dpi, tokens) = (placed.dpi as f32 / 96.0, placed.dpi, &i.tokens);
+        let (card, room) = (dip_in(i.card, i.window, s), dip_in(i.room, i.window, s));
+        let radius_px = (card.clamped_radius(tokens.corner_radius) * s).round() as i32;
+        if self.shadow.as_ref().is_some_and(|sh| sh.margin_px() != crate::shadow::baked_margin_px(dpi)) {
+            self.shadow = None;
+        }
+        let shadow = self.shadow.get_or_insert_with(|| BakedShadow::new(radius_px, dpi, tokens.shadow_strength));
+        let margin = shadow.margin_px() as f32 / s;
+        let (cmds, outline) = compose(i.morph.as_ref(), &i.content, tokens, shadow, &i.joint, (card, room), (i.window.left, i.window.top), s);
+        let dirty = match dirty_card {
+            Some(d) => {
+                let whole = Rect::new(0.0, 0.0, card.w, card.h);
+                let r = d.unwrap_or(whole).intersect(&whole).map(|r| Rect::new(r.x + card.x, r.y + card.y, r.w, r.h));
+                r.map_or(RectPx::default(), |r| RectPx::from_dip(r, dpi))
+            }
+            None => unfold::swept(i.drawn, outline, margin, dpi),
+        };
+        i.drawn = outline;
+        let (w, h) = (i.window.right - i.window.left, i.window.bottom - i.window.top);
+        let frame = Frame { pos: Some((i.window.left, i.window.top)), dirty: Some(dirty), ..Frame::new(w, h, dpi, tokens, &cmds) };
+        self.surface.present(gfx, hwnd, &frame).inspect_err(|_| self.surface.reset())
+    }
+
+    /// One paced frame of a frame panel.
+    fn step_sheet(&mut self) {
+        let dt = self.window.frame_dt();
+        let Some(i) = self.sheet.as_mut() else { return };
+        if let Some(m) = i.morph.as_mut() {
+            let moving = m.step(dt);
+            if !moving {
+                if self.closing {
+                    return self.finish_hide();
+                }
+                // The settled frame has the exact squircle outline and the plain content.
+                i.morph = None;
+            }
+            if let Ok(gfx) = super::thread_gfx() {
+                let _ = self.draw_sheet(&gfx, None);
+            }
+        }
+        if !self.morphing() && !self.content_frames {
+            self.window.stop_frames();
+        }
     }
 
     /// Window position and alpha for the current reveal state.
@@ -418,6 +692,9 @@ impl PopoverHost {
 
     /// Advances the reveal by one paced frame, moving the cached frame without redrawing.
     fn step(&mut self) {
+        if self.sheet.is_some() {
+            return self.step_sheet();
+        }
         let moving = self.reveal.step(self.window.frame_dt());
         let (pos, alpha) = self.pose();
         if let Some(hwnd) = self.window.hwnd() {
@@ -446,6 +723,8 @@ impl PopoverHost {
                 }
                 OverlayEvent::TransitDone => {}
                 _ if self.closing => {}
+                OverlayEvent::LeftDown(..) | OverlayEvent::LeftUp(..)
+                    if self.sheet.as_ref().and_then(|i| i.morph.as_ref()).is_some_and(Morph::guarded) => {}
                 _ if self.handle(ev) => {
                     if !self.is_visible() {
                         out.push(OverlayEvent::Dismiss);
@@ -585,6 +864,99 @@ mod tests {
             frame(&mut p);
         }
         assert!(!p.content_frames() && !p.window.subscribed() && !p.window.is_shown());
+    }
+
+    #[test]
+    fn frame_panels_morph_on_paced_frames_and_fold_back() {
+        let _g = crate::pacer::test_guard();
+        if !motion::enabled() {
+            return;
+        }
+        let gfx = super::super::thread_gfx().unwrap();
+        let mut cfg = aether_types::Config::default();
+        cfg.appearance.surface_style = aether_types::SurfaceStyle::Glass;
+        let tokens = DesignTokens::from_config(&cfg);
+        for dpi_size in [(340.0, 260.0), (344.0, 620.0)] {
+            let mut content: Canvas<()> = Canvas::new(tokens.clone(), None);
+            for i in 0..12 {
+                let y = 16.0 + i as f32 * dpi_size.1 / 13.0;
+                content.fill(Rect::new(16.0, y, 308.0, 28.0), 8.0, tokens.palette.pill_bg);
+                content.text(Rect::new(24.0, y, 280.0, 28.0), "Now playing", FontRole::Body, tokens.palette.text, Align::Left);
+            }
+            let from = RECT { left: 500, top: 32, right: 800, bottom: 32 };
+            let anchor = Anchor::Frame(Joint { from, side: Side::Top, beside: None });
+            let mut p = PopoverHost::default();
+            p.show(anchor);
+            p.present(&gfx, &tokens, &content, dpi_size).unwrap();
+            let hwnd = p.hwnd().unwrap();
+            let mut ms = Vec::new();
+            let mut run = |p: &mut PopoverHost| {
+                for _ in 0..240 {
+                    let (wp, lp) = FrameInfo { dt: 1.0 / 120.0, hz: 120.0, frame: 1 }.pack();
+                    // SAFETY: same-thread message to our own window.
+                    unsafe {
+                        SendMessageW(hwnd, WM_AETHER_FRAME, Some(WPARAM(wp)), Some(LPARAM(lp)));
+                    }
+                    let t = std::time::Instant::now();
+                    p.pump();
+                    if p.morphing() {
+                        ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+            };
+            assert!(p.morphing());
+            run(&mut p);
+            assert!(!p.morphing() && !p.window.subscribed(), "settled: 0 Hz");
+            let card = p.card_rect().unwrap();
+            assert_eq!(card.top, 32, "sits on the bar's edge");
+            let window = p.placed.unwrap().window;
+            // Same place, new hover: only that part is redrawn.
+            let hover = Some(Some(Rect::new(16.0, 16.0, 40.0, 20.0)));
+            assert!(matches!(p.present_inner(&gfx, &tokens, &content, dpi_size, hover).unwrap(), Presented::Dirty(_)));
+            // A taller page glides; then it folds away.
+            p.present(&gfx, &tokens, &content, (dpi_size.0, dpi_size.1 + 60.0)).unwrap();
+            assert!(p.morphing());
+            run(&mut p);
+            assert!(p.placed.unwrap().window.bottom >= window.bottom);
+            p.hide();
+            assert!(p.window.is_shown(), "folds before it hides");
+            run(&mut p);
+            assert!(!p.window.is_shown() && p.sheet.is_none() && !p.window.subscribed());
+            ms.sort_by(f64::total_cmp);
+            let (mid, p99) = (ms[ms.len() / 2], ms[ms.len() * 99 / 100]);
+            eprintln!("panel morph {dpi_size:?} at {} dpi: p50={mid:.2}ms p99={p99:.2}ms n={}", p.dpi(), ms.len());
+            assert!(cfg!(debug_assertions) || mid <= 4.0, "panel morph p50={mid:.2}ms");
+        }
+    }
+
+    #[test]
+    fn panel_morph_stays_in_budget_at_200_percent() {
+        let gfx = super::super::thread_gfx().unwrap();
+        let mut cfg = aether_types::Config::default();
+        cfg.appearance.surface_style = aether_types::SurfaceStyle::Glass;
+        let tokens = DesignTokens::from_config(&cfg);
+        let mut content: Canvas<()> = Canvas::new(tokens.clone(), None);
+        for i in 0..12 {
+            let y = 16.0 + i as f32 * 46.0;
+            content.fill(Rect::new(16.0, y, 308.0, 28.0), 8.0, tokens.palette.pill_bg);
+            content.text(Rect::new(24.0, y, 280.0, 28.0), "Now playing", FontRole::Body, tokens.palette.text, Align::Left);
+        }
+        let joint = Joint { from: RECT { left: 40, top: 40, right: 340, bottom: 40 }, side: Side::Top, beside: None };
+        let work = RECT { left: 0, top: 0, right: 384, bottom: 660 };
+        let mut surface = crate::present::RetainedSurface::default();
+        let mut ms = Vec::new();
+        for _ in 0..5 {
+            let mut p = PanelPreview::new(joint, (344, 600), work, tokens.clone(), content.cmds.clone());
+            while p.step(1.0 / 120.0) {
+                let t = std::time::Instant::now();
+                surface.render(&gfx, (768, 1320), 192, &tokens, 0, &p.cmds(), None).unwrap();
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        let (mid, p99) = (ms[ms.len() / 2], ms[ms.len() * 99 / 100]);
+        eprintln!("panel morph 344x600 at 200%: p50={mid:.2}ms p99={p99:.2}ms n={}", ms.len());
+        assert!(cfg!(debug_assertions) || mid <= 4.0, "panel morph p50={mid:.2}ms");
     }
 
     #[test]

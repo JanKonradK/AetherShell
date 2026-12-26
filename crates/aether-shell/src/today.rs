@@ -515,6 +515,13 @@ pub fn pump() {
     }
 }
 
+/// The list on screen already shows the change, so a note that did not reach the disk must say so.
+fn check_notes() {
+    if crate::app::with_app(|a| a.notes.take_failed()).unwrap_or(false) {
+        crate::app::set_bar_toast("Your notes couldn't be saved. They are gone when Snow closes".into(), false);
+    }
+}
+
 fn timer(f: impl FnOnce(&mut aether_system::PomodoroTimer)) {
     f(&mut crate::app::shared().pomodoro.lock());
     crate::app::arm_clock();
@@ -549,12 +556,15 @@ fn activate(a: TodayAction) -> bool {
         TodayAction::AddNote => {
             let text = with_state(|s| std::mem::take(&mut s.input)).unwrap_or_default();
             crate::app::with_app(|a| a.notes.add(&text));
+            check_notes();
         }
         TodayAction::DeleteNote(id) => {
             crate::app::with_app(|a| a.notes.delete(id));
+            check_notes();
         }
         TodayAction::ToggleNote(id) => {
             crate::app::with_app(|a| a.notes.toggle_done(id));
+            check_notes();
         }
         TodayAction::Notifications => {
             hide();
@@ -567,10 +577,17 @@ fn activate(a: TodayAction) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aether_types::Config;
     use aether_ui::scene::Cmd;
+
+    /// Today with sample notes, for render proofs.
+    pub(crate) fn sample(tokens: &DesignTokens) -> (Vec<Cmd>, f32) {
+        let notes = [QuickNote { id: 1, text: "Book the train for Friday".into(), done: false, created_epoch: 0 }];
+        let (c, h) = build(&view(&PomodoroSnapshot::default(), &notes, ""), tokens, None);
+        (c.cmds, h)
+    }
 
     fn texts(c: &Canvas<TodayAction>) -> Vec<String> {
         c.cmds.iter().filter_map(|c| if let Cmd::Text { text, .. } = c { Some(text.to_string()) } else { None }).collect()

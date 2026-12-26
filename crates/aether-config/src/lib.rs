@@ -465,7 +465,7 @@ pub fn preset_plan(id: PresetId, cfg: &Config) -> PresetPlan {
         },
     };
     let changes = before.diff(&after);
-    PresetPlan { preset: id, before, after, changes }
+    PresetPlan { preset: id, before, after, changes, ..PresetPlan::default() }
 }
 
 /// Atomically records `plan` as in flight; remove with [`clear_pending`] once applied.
@@ -473,9 +473,18 @@ pub fn write_pending(plan: &PresetPlan) -> Result<(), String> {
     write_pending_at(&pending_path(), plan)
 }
 
-/// The preset that was being applied when the shell last stopped, if any.
+/// The preset that was being applied when the shell last stopped, if any. A record that does not
+/// parse is moved to `preset_pending.bad.toml`, so the next preset never writes over it.
 pub fn read_pending() -> Option<PresetPlan> {
-    read_pending_at(&pending_path())
+    take_pending_at(&pending_path())
+}
+
+fn take_pending_at(path: &Path) -> Option<PresetPlan> {
+    let plan = read_pending_at(path);
+    if plan.is_none() && path.exists() {
+        let _ = move_file_atomic(path, &path.with_extension("bad.toml"));
+    }
+    plan
 }
 
 pub fn clear_pending() -> Result<(), String> {
@@ -721,7 +730,7 @@ impl ConfigStore {
         if self.unparseable_file.is_some() && !force_overwrite_conflict {
             return Ok(FlushStatus::SkippedUnparseable);
         }
-        let _lock = ConfigFileLock::acquire();
+        let _lock = ConfigFileLock::acquire().ok_or("config.v3.toml is in use by another AetherShell process")?;
         let disk_mtime = file_mtime(&self.v3);
         if !force_overwrite_conflict && self.last_mtime.is_some() && disk_mtime != self.last_mtime {
             self.conflict = true;
@@ -755,7 +764,7 @@ pub fn patch_string_key(key: &str, value: &str) -> Result<(), String> {
 }
 
 pub fn patch_string_key_at(v3: &Path, legacy: &Path, bak: &Path, key: &str, value: &str) -> Result<(), String> {
-    let _lock = ConfigFileLock::acquire();
+    let _lock = ConfigFileLock::acquire().ok_or("config.v3.toml is in use by another AetherShell process")?;
     let rep = load_readonly_from(v3, legacy);
     if let Some(bad) = rep.unparseable_file {
         return Err(format!("Refusing to overwrite invalid config {}", bad.display()));
@@ -891,6 +900,9 @@ fn atomic_write_with_backup(target: &Path, backup: &Path, bytes: &[u8]) -> Resul
     } else {
         move_file_atomic(&tmp, target)
     };
+    // `ReplaceFileW` can fail after it moved the target to the backup: finish the swap then, so
+    // the config never goes missing.
+    let res = if res.is_err() && !target.exists() { move_file_atomic(&tmp, target) } else { res };
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -956,6 +968,7 @@ impl Drop for ConfigFileLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aether_types::PlanPhase;
     use aether_types::{OsChange, ThemeName};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1295,6 +1308,114 @@ mod tests {
         assert_eq!(store.flush(false).unwrap(), FlushStatus::SkippedUnparseable);
         assert_eq!(fs::read_to_string(dir.join("config.v3.toml")).unwrap(), "theme = [broken");
         assert!(!backup_path_for(&dir.join("config.v3.toml"), PRE_V5).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn text(c: &Config) -> String {
+        toml::to_string(c).unwrap()
+    }
+
+    /// Every replacement, one at a time and all together: Restore ends with all of them off, twice in
+    /// a row, and leaves everything else alone.
+    #[test]
+    fn companion_turns_every_replacement_off_alone_and_together() {
+        let mut everything = Config::default();
+        everything.monitor = MonitorTarget::Secondary;
+        everything.dock.magnification_pct = 40;
+        everything.media.clipboard_disk_cache = true;
+        everything.wm.gap_dip = 9;
+        let quiet = everything.clone();
+        let all = OsSurfaceState {
+            replace_win_key: true,
+            replace_win_s: true,
+            taskbar_mode: TaskbarMode::Replace,
+            dock_enabled: true,
+            hot_corners_enabled: true,
+            win_n_button: true,
+            clipboard_disk_cache: true,
+            shell_chords: true,
+            replace_osd: true,
+            hide_desktop_icons: true,
+            bar_monitor: MonitorTarget::All,
+            hard_lock: true,
+            freeze_start: true,
+            freeze_search: true,
+            freeze_widgets: true,
+            settings_win_i: true,
+            wm_enabled: true,
+            wm_tiling_chords: true,
+            alt_tab: true,
+            keep_in_reach: true,
+        };
+        let off = OsSurfaceState::from_config(&quiet);
+        let single: Vec<OsSurfaceState> = off
+            .diff(&all)
+            .into_iter()
+            .map(|c| {
+                // One switch of `all` on top of `off`, through the same serde names a record uses.
+                let (from, to) = (toml::Table::try_from(&off).unwrap(), toml::Table::try_from(&all).unwrap());
+                let mut one = from.clone();
+                let key = to.keys().find(|k| {
+                    let mut t = from.clone();
+                    t.insert((*k).clone(), to[*k].clone());
+                    off.diff(&t.try_into().unwrap()) == [c]
+                });
+                let key = key.unwrap_or_else(|| panic!("no switch for {c:?}"));
+                one.insert(key.clone(), to[key].clone());
+                one.try_into().unwrap()
+            })
+            .collect();
+        assert_eq!(single.len(), toml::Table::try_from(&all).unwrap().len() - 1, "every field but the clipboard choice");
+        for on in single.into_iter().chain([all]) {
+            let mut cfg = quiet.clone();
+            on.apply_to(&mut cfg);
+            assert!(!OsSurfaceState::from_config(&cfg).windows_untouched(), "{on:?}");
+            for _ in 0..2 {
+                preset_plan(PresetId::Companion, &cfg).after.apply_to(&mut cfg);
+                assert_eq!(text(&cfg), text(&quiet), "{on:?}");
+            }
+            assert!(preset_plan(PresetId::Companion, &cfg).is_noop());
+        }
+    }
+
+    #[test]
+    fn an_interrupted_plan_ends_where_its_phase_says() {
+        let mut cfg = Config::default();
+        cfg.monitor = MonitorTarget::Secondary;
+        let start = cfg.clone();
+        let plan = PresetPlan { dock_auto_hide: Some(true), ..preset_plan(PresetId::FullShell, &cfg) };
+        let after = {
+            let mut c = cfg.clone();
+            plan.after.apply_to(&mut c);
+            c.dock.auto_hide = false;
+            c
+        };
+        // Cut short before, in the middle of and after the changes; recovery itself cut short too.
+        let mut half = cfg.clone();
+        half.replace_win_key = true;
+        half.dock.auto_hide = false;
+        for state in [start.clone(), half, after.clone()] {
+            for (phase, want) in [(PlanPhase::Unconfirmed, &start), (PlanPhase::Kept, &after)] {
+                let plan = PresetPlan { phase, ..plan.clone() };
+                let mut c = state.clone();
+                plan.settle(&mut c);
+                assert_eq!(text(&c), text(want), "{phase:?}");
+                plan.settle(&mut c);
+                assert_eq!(text(&c), text(want), "{phase:?} twice");
+            }
+        }
+        // A record of an older build: no phase, no Dock, no v6.3 switches. It means "go back".
+        let dir = temp_dir("old-pending");
+        let path = dir.join("preset_pending.toml");
+        fs::write(&path, "preset = \"full_shell\"\nchanges = [{ dock = true }]\n[before]\n[after]\ndock_enabled = true\n").unwrap();
+        let old = read_pending_at(&path).expect("older records still load");
+        assert_eq!((old.phase, old.dock_auto_hide), (PlanPhase::Unconfirmed, None));
+        assert!(old.before.all_off());
+        // A damaged record is set aside, not written over.
+        fs::write(&path, "before = [broken").unwrap();
+        assert_eq!(take_pending_at(&path), None);
+        assert!(!path.exists());
+        assert_eq!(fs::read_to_string(path.with_extension("bad.toml")).unwrap(), "before = [broken");
         let _ = fs::remove_dir_all(&dir);
     }
 

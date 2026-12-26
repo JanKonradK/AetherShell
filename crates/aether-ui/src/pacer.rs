@@ -138,6 +138,9 @@ const LOST_FRAME_SECS: f64 = 1.0;
 const REANCHOR_SECS: f64 = 0.25;
 const PROBE_SECS: f64 = 1.0;
 
+/// How long the parked thread stays before it ends (short in tests).
+const PARK_MS: u32 = if cfg!(test) { 200 } else { 5_000 };
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
@@ -371,6 +374,7 @@ fn handles() -> Option<Handles> {
         Handles { wake, timer }
     };
     if std::thread::Builder::new().name("aether-pacer".into()).stack_size(256 * 1024).spawn(move || run(h)).is_err() {
+        // SAFETY: both handles are ours; no one else can reach them now (`THREAD` is empty).
         unsafe {
             let _ = CloseHandle(HANDLE(h.wake as *mut _));
             let _ = CloseHandle(HANDLE(h.timer as *mut _));
@@ -381,10 +385,21 @@ fn handles() -> Option<Handles> {
     Some(h)
 }
 
+/// After a pause: the thread may have ended meanwhile although subscriptions are still there.
+fn resume() {
+    if paused() || STATE.lock().subs.is_empty() {
+        return;
+    }
+    if handles().is_some() {
+        wake();
+    }
+}
+
 fn wake() {
-    let h = *THREAD.lock();
-    if let Some(h) = h {
-        // SAFETY: event stays valid while `THREAD` holds `Some(h)`.
+    // The lock is held across the call: the thread clears `THREAD` before it closes the handles.
+    let guard = THREAD.lock();
+    if let Some(h) = *guard {
+        // SAFETY: event stays valid while `THREAD` holds `Some(h)`, which the guard keeps.
         unsafe {
             let _ = SetEvent(HANDLE(h.wake as *mut _));
         }
@@ -394,6 +409,7 @@ fn wake() {
 /// Pacing thread: deliver due frames, sleep until next vblank, or auto-exit after 5 s idle.
 fn run(h: Handles) {
     let (wake_ev, timer) = (HANDLE(h.wake as *mut _), HANDLE(h.timer as *mut _));
+    // SAFETY: the pseudo handle of this thread.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
@@ -404,14 +420,16 @@ fn run(h: Handles) {
         match next {
             None => {
                 vsync = None;
-                // Park for up to 5 s; if still idle, tear down the thread & handles cleanly.
-                let wait = unsafe { WaitForSingleObject(wake_ev, 5_000) };
+                // Park for a while; if still idle, tear down the thread & handles cleanly.
+                // SAFETY: this thread owns both handles until it closes them below.
+                let wait = unsafe { WaitForSingleObject(wake_ev, PARK_MS) };
                 if wait.0 == 258 {
                     let mut tg = THREAD.lock();
                     let idle = paused() || STATE.lock().subs.is_empty();
                     if idle {
                         *tg = None;
                         drop(tg);
+                        // SAFETY: both handles are ours; no one else can reach them now (`THREAD` is empty).
                         unsafe {
                             let _ = CloseHandle(wake_ev);
                             let _ = CloseHandle(timer);
@@ -423,6 +441,7 @@ fn run(h: Handles) {
             Some(at) => {
                 let ticks = (at - qpc()).max(0) as i128 * 10_000_000 / freq as i128;
                 let due = -(ticks.max(1) as i64);
+                // SAFETY: this thread owns both handles until it ends.
                 unsafe {
                     if SetWaitableTimer(timer, &due, 0, None, None, false).is_err() {
                         WaitForSingleObject(wake_ev, 1);
@@ -611,14 +630,14 @@ pub fn paused() -> bool {
 /// `WM_WTSSESSION_CHANGE` lock / unlock.
 pub fn notify_session_lock(locked: bool) {
     if SESSION_LOCKED.swap(locked, Ordering::Relaxed) != locked {
-        wake();
+        if locked { wake() } else { resume() }
     }
 }
 
 /// `GUID_SESSION_DISPLAY_STATUS` / `GUID_CONSOLE_DISPLAY_STATE` on / off (dimmed counts as on).
 pub fn notify_display_power(on: bool) {
     if DISPLAY_OFF.swap(!on, Ordering::Relaxed) != !on {
-        wake();
+        if on { resume() } else { wake() }
     }
 }
 
@@ -637,6 +656,7 @@ pub(crate) mod test_util {
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> windows::Win32::Foundation::LRESULT {
+        // SAFETY: forwards messages received by this window procedure to DefWindowProcW.
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
@@ -826,6 +846,20 @@ mod tests {
     }
 
     #[test]
+    fn frames_return_after_a_long_lock() {
+        let _g = test_guard();
+        let win = test_util::TestWindow::new(64, 64);
+        let _token = subscribe(win.0, RateCap::Monitor);
+        assert!(win.pump_frames(200, true).0 > 0);
+        notify_session_lock(true);
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(PARK_MS) * 3));
+        assert!(THREAD.lock().is_none(), "nothing runs while locked");
+        win.pump_frames(50, true); // a frame posted just before the lock
+        notify_session_lock(false);
+        assert!(win.pump_frames(300, true).0 > 0, "the same subscription gets frames again");
+    }
+
+    #[test]
     fn frames_flow_at_the_capped_rate_without_backlog() {
         let _g = test_guard();
         let win = TestWindow::new(64, 64);
@@ -846,5 +880,23 @@ mod tests {
         set_cap(&t, RateCap::Max(30));
         assert_eq!(rate_of(&t), Some(30.0f32.min(display_hz())));
         drop(t);
+    }
+
+    #[test]
+    fn destroyed_and_invalid_windows_cancel_cleanly_without_stalling_peers() {
+        let _g = test_guard();
+        // Invalid HWND subscription never panics and drops cleanly.
+        let invalid = subscribe(HWND::default(), RateCap::Monitor);
+        drop(invalid);
+        // Subscribing to a window that is then destroyed never stalls another live subscriber.
+        let doomed = TestWindow::new(32, 32);
+        let doomed_token = subscribe(doomed.0, RateCap::Monitor);
+        let alive = TestWindow::new(32, 32);
+        let alive_token = subscribe(alive.0, RateCap::Monitor);
+        drop(doomed);
+        let (frames, _) = alive.pump_frames(200, true);
+        assert!(frames >= 3, "live subscriber keeps getting frames after peer destruction: {frames}");
+        drop(doomed_token);
+        drop(alive_token);
     }
 }

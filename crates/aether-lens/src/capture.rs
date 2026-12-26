@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use image::{ImageFormat, RgbImage};
@@ -51,6 +52,7 @@ pub fn capture_cursor_monitor() -> Result<CapturedScreen, String> {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: `mi.cbSize` is set and `mi` is a valid out-pointer.
     let ok = unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() };
     if !ok {
         return Err("GetMonitorInfoW failed".into());
@@ -60,6 +62,7 @@ pub fn capture_cursor_monitor() -> Result<CapturedScreen, String> {
     let height = (bottom - top).max(1);
 
     let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    // SAFETY: two valid out-pointers.
     if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_err() {
         dpi_x = 96;
     }
@@ -191,29 +194,60 @@ pub fn copy_image_clipboard(bgra: &[u8], w: u32, h: u32) -> Result<(), String> {
     .map_err(|e| format!("Clipboard image: {e}"))
 }
 
+/// Encodes first, then writes a file that did not exist before: a full disk or a second capture of
+/// the same moment never costs an older picture, and a half-written one is removed.
+fn save_new(img: &image::DynamicImage, format: ImageFormat, dir: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut bytes, format).map_err(|e| format!("Encode {ext}: {e}"))?;
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    for n in 0..1000 {
+        let path = dir.join(if n == 0 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") });
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Create {}: {e}", path.display())),
+        };
+        if let Err(e) = file.write_all(bytes.get_ref()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(format!("Write {}: {e}", path.display()));
+        }
+        return Ok(path);
+    }
+    Err(format!("No free name in {}", dir.display()))
+}
+
 pub fn save_crop_jpg(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Result<PathBuf, String> {
     if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return Err("Empty crop".into());
-    }
-    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let mut path = dir.join(format!("AetherLens_{stamp}.jpg"));
-    if path.exists() {
-        let ms = chrono::Local::now().timestamp_subsec_millis();
-        path = dir.join(format!("AetherLens_{stamp}_{ms}.jpg"));
     }
     let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
     for px in bgra.as_chunks::<4>().0 {
         rgb.extend_from_slice(&[px[2], px[1], px[0]]);
     }
     let img = RgbImage::from_raw(w, h, rgb).ok_or_else(|| "Invalid image dimensions".to_string())?;
-    img.save_with_format(&path, ImageFormat::Jpeg)
-        .map_err(|e| format!("Save JPG: {e}"))?;
-    Ok(path)
+    let stem = format!("AetherLens_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+    save_new(&img.into(), ImageFormat::Jpeg, dir, &stem, "jpg")
 }
 
+/// A picture for another program (LocalSend), which reads it whenever the user picks a device.
+/// Ones older than a day are removed on the way.
 pub fn save_crop_png_temp(bgra: &[u8], w: u32, h: u32) -> Result<PathBuf, String> {
-    save_crop_png(bgra, w, h, &std::env::temp_dir())
+    let dir = std::env::temp_dir();
+    remove_old_temp(&dir, std::time::Duration::from_secs(86_400));
+    save_crop_png(bgra, w, h, &dir)
+}
+
+fn remove_old_temp(dir: &Path, age: std::time::Duration) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let old = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a >= age));
+        if name.starts_with("AetherLens_") && name.ends_with(".png") && old() {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Saves the crop as a lossless `AetherLens_<stamp>.png` in `dir` (created when missing).
@@ -221,19 +255,9 @@ pub fn save_crop_png(bgra: &[u8], w: u32, h: u32, dir: &Path) -> Result<PathBuf,
     if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
         return Err("Empty crop".into());
     }
-    fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
-    let mut path = dir.join(format!("AetherLens_{stamp}.png"));
-    let mut n = 1;
-    while path.exists() {
-        path = dir.join(format!("AetherLens_{stamp} ({n}).png"));
-        n += 1;
-    }
-    let rgba = bgra_to_rgba(bgra);
-    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "Invalid PNG buffer".to_string())?;
-    img.save_with_format(&path, ImageFormat::Png)
-        .map_err(|e| format!("Save PNG: {e}"))?;
-    Ok(path)
+    let img = image::RgbaImage::from_raw(w, h, bgra_to_rgba(bgra)).ok_or_else(|| "Invalid PNG buffer".to_string())?;
+    let stem = format!("AetherLens_{}", chrono::Local::now().format("%Y%m%d_%H%M%S_%3f"));
+    save_new(&img.into(), ImageFormat::Png, dir, &stem, "png")
 }
 
 /// Where Lens saves captures: `screenshots_dir` when set, else `FOLDERID_Screenshots`, else
@@ -297,6 +321,28 @@ mod tests {
         assert_eq!(encode_hex(0x1E, 0xAF, 0x05), "#1EAF05");
         assert_eq!(bgra_to_rgba(&[10, 20, 30, 0]), vec![30, 20, 10, 255]);
         assert_eq!(as_bgra_bytes(&[0xFF11_2233, 0xFF44_5566]), &[0x33, 0x22, 0x11, 0xFF, 0x66, 0x55, 0x44, 0xFF]);
+    }
+
+    #[test]
+    fn saves_never_replace_a_file_and_old_temp_pictures_go() {
+        let dir = std::env::temp_dir().join(format!("aether-lens-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let img: image::DynamicImage = image::RgbaImage::new(2, 1).into();
+        let a = save_new(&img, ImageFormat::Png, &dir, "AetherLens_x", "png").unwrap();
+        std::fs::write(&a, b"mine").unwrap();
+        let b = save_new(&img, ImageFormat::Png, &dir, "AetherLens_x", "png").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"mine");
+        // A folder that cannot be made is an error, not a silent loss.
+        assert!(save_new(&img, ImageFormat::Png, &a, "AetherLens_x", "png").is_err());
+
+        let other = dir.join("holiday.png");
+        std::fs::write(&other, b"x").unwrap();
+        remove_old_temp(&dir, std::time::Duration::from_secs(3600));
+        assert!(a.exists() && b.exists());
+        remove_old_temp(&dir, std::time::Duration::ZERO);
+        assert!(!a.exists() && !b.exists() && other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

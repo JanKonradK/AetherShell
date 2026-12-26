@@ -241,6 +241,7 @@ pub fn trim_idle_working_sets() -> usize {
         return 0;
     }
     pids.truncate((needed / 4) as usize);
+    // SAFETY: `pid` is a valid out-pointer; a stale window leaves it 0.
     let fg_pid = unsafe {
         let mut pid = 0u32;
         let h = GetForegroundWindow();

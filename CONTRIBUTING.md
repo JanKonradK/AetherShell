@@ -44,9 +44,10 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
   Test persistence of `appearance.winter_scene`, custom accents, `clock_date`, `twelve_hour_clock`, `dock.pinned_only` and
   `dock.magnification_pct`. See [native display and appearance checks](docs/design/displays.md).
 - **OS replacements are OFF by default:** `replace_win_key`, `replace_win_s`, `taskbar_mode`,
-  `dock.enabled`, `hot_corners.enabled`, `win_n_button`, `clipboard_disk_cache`, `shell.*`, `wm.*`
-  and `apps.*`. A fresh install must leave Windows behaving exactly as before.
-- **No global `VK_TAB` bindings.** Alt+Tab, Win+Tab and Alt+F4 always belong to Windows.
+  `dock.enabled`, `hot_corners.enabled`, `win_n_button`, `clipboard_disk_cache`, `desktop.alt_tab`,
+  `desktop.keep_in_reach`, `shell.*`, `wm.*` and `apps.*`. A fresh install must leave Windows behaving exactly as before.
+- **No global `VK_TAB` bindings**, with one exception: `desktop.alt_tab` (off by default) gives Alt+Tab
+  and Alt+Shift+Tab to the window switcher. Win+Tab, Ctrl+Tab and Ctrl+Alt+Tab always belong to Windows.
 - **Host / taskbar guard confinement:** `NtSuspendProcess` / `NtResumeProcess` appear only in
   `crates/aether-system/src/host_freeze.rs` (`NEVER` list skips `ShellExperienceHost`, `explorer`,
   etc.), `TerminateProcess` never sits near shell host names, and `EnableWindow` is confined to
@@ -61,10 +62,19 @@ PRs that break any of these will not be merged. CI enforces the greppable ones.
   `UpdateLayeredWindow*`.
 - **Taskbar journal:** `%LOCALAPPDATA%\AetherShell\taskbar-journal.json` keeps its name; schema
   changes are additive only (`tray_lock` and `frozen` in v6.0), so older builds can still restore it.
+- **Every OS change is undone by its owner:** a new switch joins `OsSurfaceState` (capture, compare,
+  apply, all-off). The previous state is on disk before the first change. Window styles are recorded in
+  `%LOCALAPPDATA%\AetherShell\styled-windows.json` and put back only where our value is still set.
+- **No false success:** `--restore-windows` and `--preset` wait for an answer with their own request id
+  and exit `0` only when the desktop is verified and the config is saved (`roles::exit`).
 - **No built-in file explorer, photo editor or media player:** folders, Reveal and the Recycle Bin
   go to the configured file manager (`aether_files::open_in_file_manager`: `auto` = File Pilot when
   installed, else Explorer); files open with their Windows default handler (`ShellExecuteW` "open",
-  path as its own argument). Never register default apps or write `UserChoice`.
+  path as its own argument). Shortcuts and `shell:AppsFolder` items use no verb at all
+  (`aether_types::opens_without_verb`): with "open" Windows leaks registry handles on every launch. Never register default apps or write `UserChoice`.
+- **Readable by assistive tools:** each surface publishes its texts and hit targets through
+  `aether_ui::uia` after a paint. A new hit target needs drawn text or a name in its `describe` function
+  (`*_name_for_a_screen_reader` tests). An invoke is a click, never a second code path.
 - **Config tolerance:** keys of removed features stay loadable (no `deny_unknown_fields`; retired
   bar modules round-trip as `BarModuleId::Unknown`) and never make `config.v3.toml` unparseable.
 
@@ -98,8 +108,20 @@ read-only measurement on the local drives (crawls into a temp folder):
 
 ```powershell
 cargo test --release -p aether-files --locked -- --nocapture query_latency_three_million
+cargo test --release -p aether-files --locked -- --ignored --nocapture query_classes
 cargo test --release -p aether-files --locked -- --ignored --nocapture real_drives
 ```
+
+Release checks and packaging (see the [test list](docs/quality/tests.md) and the [release plan](docs/release-plan.md)):
+
+| Script | Does |
+|---|---|
+| `scripts\Test-Release.ps1` | Every check that needs no installed shell, timing gates three times in a row, logs in `target\release-checks` |
+| `scripts\Test-InstallScripts.ps1` | Setup, upgrade, interrupted copy, rollback, repair and removal in a sandbox |
+| `scripts\New-Package.ps1` / `Test-Package.ps1` | Builds the release archive / checks the extracted archive |
+
+The workspace version in `Cargo.toml` is the only version: `crates/aether-shell/build.rs` writes it into both
+executables, and the package script refuses a tag that differs.
 
 After installing a build (`scripts\Install-AetherShell.ps1`), `scripts\Verify-AetherShell-Live.ps1`
 checks integrity level, GPU DLLs, memory and handle budgets on the live process; add `-IdleCpu`
@@ -114,7 +136,7 @@ checks integrity level, GPU DLLs, memory and handle budgets on the live process;
 - [ ] No new `timeBeginPeriod`, DXGI, DComp, flat WIC, or GPU render targets; no Media Foundation / AVRT
 - [ ] Process suspend only in `host_freeze.rs`; `EnableWindow` only in `shell_guard/`
 - [ ] New OS-level behaviour is opt-in and reversible
-- [ ] No global `VK_TAB` binding
+- [ ] No global `VK_TAB` binding besides the opt-in `desktop.alt_tab`
 - [ ] No `ms-screenclip:`; no registry writes in `policy.rs`; taskbar journal changes are additive
 - [ ] `cargo test -p aether-ui --release --locked -- --test-threads=1`: redraw p99 `<= 4.0 ms`
 - [ ] UI follows the apple-craft rules; checked at 100/150/200% DPI and across all themes

@@ -50,6 +50,7 @@ struct PdhGpu {
 impl PdhGpu {
     fn open(&mut self) {
         self.close();
+        // SAFETY: valid out-pointers; the query is closed in `close` and counters belong to it.
         unsafe {
             let mut q = PDH_HQUERY(std::ptr::null_mut());
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut q) != ERROR_SUCCESS.0 {
@@ -83,6 +84,7 @@ impl PdhGpu {
 
     fn close(&mut self) {
         if let Some(q) = self.query.take() {
+            // SAFETY: `take` hands the open query over, so it is closed once.
             unsafe {
                 let _ = PdhCloseQuery(q);
             }
@@ -104,6 +106,7 @@ impl PdhGpu {
         let Some(q) = self.query else {
             return (0.0, None, 0);
         };
+        // SAFETY: `q` is open until `close`.
         unsafe {
             if PdhCollectQueryData(q) != ERROR_SUCCESS.0 {
                 return (self.last_load, self.last_top_pid, 0);
@@ -126,6 +129,7 @@ impl PdhGpu {
         };
         let mut items: Vec<(String, f64)> = Vec::with_capacity(64);
         read_pdh_array(c, PDH_FMT_DOUBLE.0, |name, val| {
+            // SAFETY: the counter was read in the format that fills this member of the union.
             let v = unsafe { val.Anonymous.doubleValue };
             items.push((name, v));
         });
@@ -138,6 +142,7 @@ impl PdhGpu {
         };
         let mut total = 0u64;
         read_pdh_array(c, PDH_FMT_LARGE.0, |_, val| {
+            // SAFETY: the counter was read in the format that fills this member of the union.
             let v = unsafe { val.Anonymous.largeValue };
             if v > 0 {
                 total = total.saturating_add(v as u64);
@@ -158,6 +163,7 @@ fn read_pdh_array(
     fmt: u32,
     mut on_item: impl FnMut(String, &windows::Win32::System::Performance::PDH_FMT_COUNTERVALUE),
 ) {
+    // SAFETY: the buffer has the byte size passed with it, and names inside it are read before it is dropped.
     unsafe {
         let mut bytes = 0u32;
         let mut count = 0u32;

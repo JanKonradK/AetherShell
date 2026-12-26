@@ -683,22 +683,6 @@ pub fn app_icon_job(identity: String, spec: Option<String>, first: Option<DockAp
     }))
 }
 
-/// Newest screenshot decoded at the Dock tile size.
-pub fn thumb_job(path: String) -> IconSource {
-    IconSource::Custom(Box::new(move |px| {
-        let p = Path::new(&path);
-        let mtime = std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-        let size = aether_system::ThumbSize::Dock;
-        let (w, h, bgra) = aether_system::ScreenshotStore::new().thumbnail(p, mtime, size, px as f32 / size.dip().0 as f32)?;
-        Some((w, h, bgra.to_vec()))
-    }))
-}
-
-/// Shell icon of a file (Downloads pile, stack popover).
-pub fn file_icon_job(path: String) -> IconSource {
-    IconSource::Custom(Box::new(move |px| ui_icons::extract_shell_item(&path, px).or_else(|| ui_icons::extract_icon_bgra(&path))))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

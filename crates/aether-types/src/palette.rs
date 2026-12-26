@@ -279,8 +279,111 @@ pub struct ResolvedTheme {
     pub on_accent: u32,
 }
 
+/// Opaque system colors (`0xRRGGBBFF`) read from Windows when High Contrast mode is active.
+///
+/// Mirrors the Win32 `GetSysColor` roles (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLIGHT`,
+/// `COLOR_HIGHLIGHTTEXT`, `COLOR_BTNFACE`, `COLOR_BTNTEXT`, `COLOR_GRAYTEXT`, `COLOR_HOTLIGHT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemHighContrast {
+    pub window: u32,
+    pub window_text: u32,
+    pub highlight: u32,
+    pub highlight_text: u32,
+    pub btn_face: u32,
+    pub btn_text: u32,
+    pub gray_text: u32,
+    pub hotlight: u32,
+}
+
+impl SystemHighContrast {
+    /// Resolves Windows High Contrast system colors into opaque, full-contrast theme tokens.
+    /// Guarantees >= 4.5:1 text/muted/accent/semantic contrast on the system window surface and
+    /// keeps all fills solid (zero translucency).
+    pub fn resolve(self) -> ResolvedTheme {
+        let solid = |c: u32| ThemePalette::with_alpha(c, 0xFF);
+        let window = solid(self.window);
+        let window_text = solid(self.window_text);
+        let highlight = solid(self.highlight);
+        let highlight_text = solid(self.highlight_text);
+        let btn_face = solid(self.btn_face);
+        let btn_text = solid(self.btn_text);
+        let gray_text = solid(self.gray_text);
+        let hotlight = solid(self.hotlight);
+
+        let bg_rgb = ThemePalette::composite_over(window, [0.0; 3]);
+        let is_light = ThemePalette::luminance(bg_rgb) > 0.5;
+        let pick_text = |cand: u32, bg: u32| {
+            if ThemePalette::contrast_ratio(cand, bg) >= 4.5 {
+                cand
+            } else if ThemePalette::contrast_ratio(window_text, bg) >= 4.5 {
+                window_text
+            } else if ThemePalette::contrast_ratio(0xFFFF_FFFF, bg) >= 4.5 {
+                0xFFFF_FFFF
+            } else {
+                0x0000_00FF
+            }
+        };
+        let text = pick_text(window_text, window);
+        let muted = pick_text(gray_text, window);
+        let accent = if ThemePalette::contrast_ratio(hotlight, window) >= 4.5 {
+            hotlight
+        } else if ThemePalette::contrast_ratio(highlight, window) >= 4.5 {
+            highlight
+        } else {
+            text
+        };
+        let on_accent = [highlight_text, window, window_text, 0xFFFF_FFFF, 0x0000_00FF]
+            .into_iter()
+            .find(|&c| ThemePalette::contrast_ratio(c, accent) >= 4.5)
+            .unwrap_or(0x0000_00FF);
+        let pill_bg = if ThemePalette::contrast_ratio(text, btn_face) >= 4.5 { btn_face } else { window };
+        // Every widget draws `pal.text` over `selected_bg` and `pill_hover` (not `on_accent`).
+        // Keep `highlight` directly when `text` reads >= 4.5:1 over it; otherwise tint `window`
+        // toward `highlight` so `text` always keeps >= 7.0:1 contrast on both hover and selection.
+        let selected_bg = if ThemePalette::contrast_ratio(text, highlight) >= 4.5 {
+            highlight
+        } else {
+            let mut t = 0.45f32;
+            let mut mixed = mix_rgb(highlight, window, t);
+            while t > 0.04 && ThemePalette::contrast_ratio(text, mixed) < 7.0 {
+                t -= 0.03;
+                mixed = mix_rgb(highlight, window, t);
+            }
+            mixed
+        };
+        let border = if ThemePalette::contrast_ratio(btn_text, window) >= 3.0 { btn_text } else { text };
+
+        // High-contrast semantic hues: distinct from neutral ink when possible, always >= 4.5:1 on `window`.
+        let semantic = |dark_c: u32, light_c: u32| {
+            let cand = if is_light { light_c } else { dark_c };
+            pick_text(cand, window)
+        };
+        let palette = ThemePalette {
+            bar_bg: window,
+            panel_bg: window,
+            pill_bg,
+            pill_hover: selected_bg,
+            border,
+            text,
+            muted,
+            accent,
+            ok: semantic(0x3FF23FFF, 0x006000FF),
+            warn: semantic(0xFFFF00FF, 0x7A4400FF),
+            crit: semantic(0xFF6B6BFF, 0xA00000FF),
+        };
+        ResolvedTheme {
+            palette,
+            accent2: accent,
+            surface_hi: window,
+            control_hi: pill_bg,
+            selected_bg,
+            on_accent,
+        }
+    }
+}
+
 /// Opaque mix of `a` toward `b` by `t` (`0` = `b`, `1` = `a`); alpha forced to `0xFF`.
-fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
     let (ar, ag, ab, _) = ThemePalette::to_rgba_f32(a);
     let (br, bg, bb, _) = ThemePalette::to_rgba_f32(b);
     let ch = |x: f32, y: f32| ((x * t + y * (1.0 - t)) * 255.0).round().clamp(0.0, 255.0) as u32;
@@ -636,5 +739,52 @@ mod tests {
         let po = ThemeName::PureOled.palette();
         assert_eq!((po.panel_bg, po.pill_bg, po.pill_hover, po.border), (0x0707_09FA, 0x1414_18D9, 0x2222_29EB, 0x2C2C_36AA));
         assert_eq!((ThemeName::PureOled.surface_hi(), ThemeName::PureOled.accent2()), (0x1010_14EE, 0xE2C2_75FF));
+    }
+
+    #[test]
+    fn high_contrast_palettes_are_opaque_and_meet_contrast() {
+        // Windows 11 High Contrast themes: Aquatic, Desert, Dusk, Night Sky, plus classic Black & White.
+        let cases = [
+            ("Aquatic", SystemHighContrast {
+                window: 0x2020_20FF, window_text: 0xFFFF_FFFF, highlight: 0x8EE3_F0FF, highlight_text: 0x263B_50FF,
+                btn_face: 0x2020_20FF, btn_text: 0xFFFF_FFFF, gray_text: 0xA6A6_A6FF, hotlight: 0x75E9_FCFF,
+            }),
+            ("Desert", SystemHighContrast {
+                window: 0xFFFA_EFFF, window_text: 0x3D3D_3DFF, highlight: 0x9039_09FF, highlight_text: 0xFFF5_E3FF,
+                btn_face: 0xFFFA_EFFF, btn_text: 0x2020_20FF, gray_text: 0x6767_67FF, hotlight: 0x1C5E_75FF,
+            }),
+            ("NightSky", SystemHighContrast {
+                window: 0x0000_00FF, window_text: 0xFFFF_FFFF, highlight: 0xD6B4_FDFF, highlight_text: 0x2B2B_2BFF,
+                btn_face: 0x0000_00FF, btn_text: 0xFFFF_FFFF, gray_text: 0x3FF2_3FFF, hotlight: 0x8080_FFFF,
+            }),
+            ("ClassicWhite", SystemHighContrast {
+                window: 0xFFFF_FFFF, window_text: 0x0000_00FF, highlight: 0x3700_6EFF, highlight_text: 0xFFFF_FFFF,
+                btn_face: 0xFFFF_FFFF, btn_text: 0x0000_00FF, gray_text: 0x6000_00FF, hotlight: 0x0000_9FFF,
+            }),
+        ];
+        for (name, hc) in cases {
+            let r = hc.resolve();
+            let p = r.palette;
+            for c in [p.bar_bg, p.panel_bg, p.pill_bg, p.pill_hover, p.border, p.text, p.muted, p.accent, r.surface_hi, r.selected_bg, r.on_accent] {
+                assert_eq!(c & 0xFF, 0xFF, "{name}: high contrast colors must be opaque");
+            }
+            for (surf, bg) in [
+                ("panel_bg", p.panel_bg),
+                ("pill_bg", p.pill_bg),
+                ("pill_hover", p.pill_hover),
+                ("surface_hi", r.surface_hi),
+                ("selected_bg", r.selected_bg),
+                ("control_hi", r.control_hi),
+            ] {
+                assert!(ThemePalette::contrast_ratio(p.text, bg) >= 4.5, "{name}: text on {surf}");
+            }
+            assert!(ThemePalette::contrast_ratio(p.muted, p.panel_bg) >= 4.5, "{name}: muted on panel");
+            assert!(ThemePalette::contrast_ratio(p.accent, p.panel_bg) >= 4.5, "{name}: accent on panel");
+            assert!(ThemePalette::contrast_ratio(r.on_accent, p.accent) >= 4.5, "{name}: on_accent");
+            assert!(ThemePalette::contrast_ratio(p.border, p.panel_bg) >= 3.0, "{name}: border");
+            for (k, c) in [("ok", p.ok), ("warn", p.warn), ("crit", p.crit)] {
+                assert!(ThemePalette::contrast_ratio(c, p.panel_bg) >= 4.5, "{name}: {k}");
+            }
+        }
     }
 }

@@ -14,6 +14,7 @@ use crate::present::RectPx;
 use crate::scene::{BitmapData, Cmd, Rect};
 
 unsafe extern "system" fn shadow_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: passes on the message this window procedure was called with.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
@@ -631,6 +632,7 @@ mod tests {
     #[test]
     fn shadow_dib_builds_cleanly() {
         let entry = build_shadow_dib(120, 80, SHADOW_SPREAD, 8, 1.0).unwrap();
+        // SAFETY: restores the original bitmap into the memory DC before deleting both GDI objects.
         unsafe {
             let _ = SelectObject(entry.0, entry.2);
             let _ = DeleteObject(entry.1.into());

@@ -410,7 +410,7 @@ fn open_menu(id: &str, at: (f32, f32)) {
     with_state(|s| {
         let Some(p) = s.pop.as_mut() else { return };
         let Some(pt) = p.to_screen(Rect::new(at.0, at.1, 0.0, 0.0)) else { return };
-        let (work, dpi) = crate::quick_captures::monitor_work((pt.left, pt.top));
+        let (work, dpi) = pop::monitor_work((pt.left, pt.top));
         // The panel stays while its own menu has the focus.
         p.set_locked(true);
         s.menu_actions = actions;

@@ -4,11 +4,17 @@
     rollback, an optional `HKCU\Run` autostart entry and Start Menu shortcuts.
 
 .DESCRIPTION
+    The new binary is copied next to the old one, compared, and swapped in; the old one and the
+    settings of that moment go to `.prev`. `-Rollback` puts the old binary back, with
+    `-RestoreConfig` also the settings. A running shell is closed first and its recovery guard may
+    finish, so the Windows taskbar is back before anything is replaced. Only the installed copy in
+    this session is stopped.
+
     `-SourceDir` defaults to the folder holding `aether-shell.exe`: this script's folder or its parent
     (release zip), else `..\target\release` (source checkout). The Debloat / Restore / Uninstall
     scripts are copied to `<install dir>\scripts` so the launcher's `> debloat` command works.
     A Start Menu shortcut "AetherShell - Restore Windows" runs `aether-shell.exe --restore-taskbar`.
-    `-NoAutostart` skips the `HKCU\Run` entry.
+    `-NoAutostart` skips the `HKCU\Run` entry, `-NoShortcuts` the Start Menu shortcuts.
 
     `-Build` (source checkout only) runs `cargo build --release -p aether-shell --locked` first, so
     the installed binary always matches the sources. Without it, installing from `target\release`
@@ -27,6 +33,8 @@ param(
     [switch]$NoLaunch,
     [switch]$NoAutostart,
     [switch]$Rollback,
+    [switch]$RestoreConfig,
+    [switch]$NoShortcuts,
     [switch]$IncludeElevated,
     [switch]$RegisterElevatedTask,
     [switch]$UninstallElevated,
@@ -42,6 +50,7 @@ $repoManifest = Join-Path $repoRoot 'Cargo.toml'
 $releaseDir = Join-Path $repoRoot 'target\release'
 if ($env:CARGO_TARGET_DIR) { $releaseDir = Join-Path $env:CARGO_TARGET_DIR 'release' }
 
+if ($RestoreConfig -and -not $Rollback) { throw '-RestoreConfig belongs to -Rollback.' }
 if ($Build) {
     if ($Rollback) { throw '-Build and -Rollback cannot be combined.' }
     if (-not (Test-Path -LiteralPath $repoManifest)) {
@@ -70,6 +79,8 @@ $prevDir     = Join-Path $installDir '.prev'
 $runKeyPath  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $backupNames = @('aether-shell.exe', 'aether-lens.exe')
 $installedShell = Join-Path $installDir 'aether-shell.exe'
+$configFile  = Join-Path $env:APPDATA 'AetherShell\config.v3.toml'
+$prevConfig  = Join-Path $prevDir 'config.v3.toml'
 
 $elevDir      = Join-Path $env:ProgramFiles 'AetherShell'
 $elevExe      = Join-Path $elevDir 'aether-elevated.exe'
@@ -201,30 +212,81 @@ function Install-StartMenuShortcuts {
     }
 }
 
-function Stop-AllRoles {
-    foreach ($procName in @('aether-shell', 'aether-lens')) {
-        $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
-        foreach ($p in $procs) {
-            try {
-                if ($p.MainWindowHandle -ne 0) {
-                    $null = $p.CloseMainWindow()
-                }
-            } catch {}
+# ---- Shell processes (this block is the same in Install- and Uninstall-AetherShell.ps1) ----
+# Only the installed copy in this session counts. The guard ("--guard") waits for the shell to end
+# and then puts the taskbar back: it is never stopped while it may still have to do that.
+$script:roleNames = @('aether-shell.exe', 'aether-lens.exe')
+
+function Get-InstalledRole([string]$Dir) {
+    $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    $prefix = [System.IO.Path]::GetFullPath($Dir).TrimEnd('\') + '\'
+    foreach ($name in $script:roleNames) {
+        foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter "Name='$name'" -ErrorAction SilentlyContinue)) {
+            if ($p.SessionId -ne $session) { continue }
+            # An elevated copy does not tell its path; it is reported, not touched.
+            $known = [bool]$p.ExecutablePath
+            if ($known -and -not $p.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            [pscustomobject]@{ Id = [int]$p.ProcessId; Known = $known; Guard = ([string]$p.CommandLine) -match '\s--guard(\s|$)' }
         }
     }
-    $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $deadline) {
-        $alive = @(Get-Process -Name 'aether-shell','aether-lens' -ErrorAction SilentlyContinue)
-        if ($alive.Count -eq 0) { break }
+}
+
+function Send-ShellClose([int[]]$Ids) {
+    if (-not ('AetherShellSetup.Native' -as [type])) {
+        Add-Type -Namespace AetherShellSetup -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr FindWindowEx(System.IntPtr parent, System.IntPtr after, string cls, string title);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint pid);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool PostMessage(System.IntPtr hwnd, uint msg, System.IntPtr wp, System.IntPtr lp);
+'@
+    }
+    $h = [IntPtr]::Zero
+    while ($true) {
+        $h = [AetherShellSetup.Native]::FindWindowEx([IntPtr]::Zero, $h, 'AetherShellBar', $null)
+        if ($h -eq [IntPtr]::Zero) { break }
+        $owner = [uint32]0
+        $null = [AetherShellSetup.Native]::GetWindowThreadProcessId($h, [ref]$owner)
+        if ($Ids -contains [int]$owner) { $null = [AetherShellSetup.Native]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    }
+}
+
+function Wait-RoleExit([string]$Dir, [int]$Seconds, [switch]$Guards) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $left = @(Get-InstalledRole $Dir | Where-Object { $_.Known -and ($Guards -or -not $_.Guard) })
+        if ($left.Count -eq 0 -or (Get-Date) -ge $deadline) { return $left }
         Start-Sleep -Milliseconds 150
     }
-    foreach ($procName in @('aether-shell', 'aether-lens')) {
-        foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-        }
+}
+
+# Closes the shell, then lets the guard finish. Returns the ids that still run.
+function Stop-InstalledRole([string]$Dir) {
+    $shell = @(Get-InstalledRole $Dir | Where-Object { $_.Known -and -not $_.Guard })
+    if ($shell.Count -gt 0) {
+        Send-ShellClose ([int[]]@($shell | ForEach-Object { $_.Id }))
+        foreach ($p in @(Wait-RoleExit $Dir 8)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
     }
-    Start-Sleep -Milliseconds 250
-    [int[]]@(Get-Process -Name 'aether-shell','aether-lens' -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
+    # The guard tries for up to 30 s while Explorer is away.
+    foreach ($p in @(Wait-RoleExit $Dir 35 -Guards)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    $null = Wait-RoleExit $Dir 2 -Guards
+    @(Get-InstalledRole $Dir | ForEach-Object { $_.Id })
+}
+# ---- End of the common block ----
+
+# Swaps `$Source` in as `$Target`: a cut-short or damaged copy never replaces a working binary.
+function Copy-Verified([string]$Source, [string]$Target) {
+    $new = "$Target.new"
+    try {
+        Copy-Item -LiteralPath $Source -Destination $new -Force
+        if ((Get-FileHash -LiteralPath $new -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash) {
+            throw "The copy of $Source is damaged."
+        }
+        Move-Item -LiteralPath $new -Destination $Target -Force
+    } finally {
+        if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 if ($UninstallElevated) {
@@ -255,7 +317,7 @@ if ($Rollback) {
     if (-not (Test-Path -LiteralPath $prevShell)) {
         throw "No rollback binary found at $prevShell"
     }
-    $remainingPids = @([int[]]@(Stop-AllRoles))
+    $remainingPids = @([int[]]@(Stop-InstalledRole $installDir))
     if ($remainingPids.Count -gt 0) {
         $msg = "Process PID(s) [$($remainingPids -join ', ')] could not be stopped (likely running elevated / High IL). Exit AetherShell via tray -> 'Exit AetherShell' first."
         if ($NoLaunch) { Write-Warning $msg } else { throw $msg }
@@ -264,9 +326,23 @@ if ($Rollback) {
         $src = Join-Path $prevDir $name
         $dst = Join-Path $installDir $name
         if (Test-Path -LiteralPath $src) {
-            Copy-Item -LiteralPath $src -Destination $dst -Force
+            Copy-Verified $src $dst
         } elseif (Test-Path -LiteralPath $dst) {
             Remove-Item -LiteralPath $dst -Force
+        }
+    }
+    if ($RestoreConfig) {
+        if (Test-Path -LiteralPath $prevConfig) {
+            if (Test-Path -LiteralPath $configFile) {
+                Copy-Item -LiteralPath $configFile -Destination "$configFile.before-rollback" -Force
+            }
+            Copy-Verified $prevConfig $configFile
+            # A desktop change the newer build left half done means nothing to the older one.
+            $pending = Join-Path (Split-Path -Parent $configFile) 'preset_pending.toml'
+            if (Test-Path -LiteralPath $pending) { Move-Item -LiteralPath $pending -Destination "$pending.before-rollback" -Force }
+            Write-Host "Settings restored; the newer ones are in $configFile.before-rollback" -ForegroundColor Yellow
+        } else {
+            Write-Warning "No settings saved in $prevDir; the current ones stay."
         }
     }
     Remove-UserHelperCopies
@@ -288,25 +364,34 @@ if ($Rollback) {
                 "(e.g. $($newer.FullName)). It may not contain your latest changes; re-run with -Build to rebuild before installing.")
         }
     }
-    $remainingPids = @([int[]]@(Stop-AllRoles))
+    $remainingPids = @([int[]]@(Stop-InstalledRole $installDir))
     if ($remainingPids.Count -gt 0) {
         $msg = "Process PID(s) [$($remainingPids -join ', ')] could not be stopped from Medium IL (likely elevated High IL) and hold Global\AetherShellSingleInstance. Exit AetherShell via tray -> 'Exit AetherShell' before launching AetherShell."
         if ($NoLaunch) { Write-Warning $msg } else { throw $msg }
     }
 
-    # Archive previous installed set before replacing
+    # Archive previous installed set before replacing. Installing the same binary again keeps the
+    # older one: a repair must not use up the way back.
+    $sameBinary = (Test-Path -LiteralPath $installedShell) -and
+        (Get-FileHash -LiteralPath $installedShell -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $shellSrc -Algorithm SHA256).Hash
+    if ($sameBinary) { $backupNames = @() }
+    elseif ((Test-Path -LiteralPath $installedShell) -and (Test-Path -LiteralPath $configFile)) {
+        Copy-Item -LiteralPath $configFile -Destination $prevConfig -Force
+    }
     foreach ($name in $backupNames) {
         $cur = Join-Path $installDir $name
         $bak = Join-Path $prevDir $name
         if (Test-Path -LiteralPath $cur) {
-            Copy-Item -LiteralPath $cur -Destination $bak -Force
+            Copy-Verified $cur $bak
         } elseif (Test-Path -LiteralPath $bak) {
             Remove-Item -LiteralPath $bak -Force
         }
     }
 
-    Copy-Item -LiteralPath $shellSrc -Destination $installedShell -Force
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\Snow.ico') -Destination $installDir -Force
+    Copy-Verified $shellSrc $installedShell
+    $icon = Join-Path $repoRoot 'assets\Snow.ico'
+    if (Test-Path -LiteralPath $icon) { Copy-Item -LiteralPath $icon -Destination $installDir -Force }
+    else { Write-Warning "Shortcut icon not found: $icon" }
 
     # Retire the old standalone aether-lens.exe (archived in .prev); Lens runs inside aether-shell.exe
     $retiredLens = Join-Path $installDir 'aether-lens.exe'
@@ -326,11 +411,11 @@ if ($Rollback) {
 }
 
 Copy-InstallScripts
-try {
+if (-not $NoShortcuts) { try {
     Install-StartMenuShortcuts
 } catch {
     Write-Warning "Could not create Start Menu shortcuts: $($_.Exception.Message)"
-}
+} }
 
 if ($NoAutostart) {
     Write-Host 'Autostart not configured (-NoAutostart).' -ForegroundColor Yellow

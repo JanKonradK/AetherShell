@@ -232,6 +232,7 @@ mod tests {
     fn census_opens_no_handles() {
         let count = || {
             let mut n = 0u32;
+            // SAFETY: queries current process handle count into local `n`.
             unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }.unwrap();
             n
         };

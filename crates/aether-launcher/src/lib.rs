@@ -1010,7 +1010,9 @@ fn shell_open(target: &str, args: Option<&str>) -> Result<(), String> {
     let file = HSTRING::from(target);
     let params = args.map(HSTRING::from);
     let params_ptr = params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr()));
-    let result = unsafe { ShellExecuteW(None, w!("open"), &file, params_ptr, PCWSTR::null(), SW_SHOWNORMAL) };
+    let verb = if aether_types::opens_without_verb(target) { PCWSTR::null() } else { w!("open") };
+    // SAFETY: NUL-terminated strings that outlive the call.
+    let result = unsafe { ShellExecuteW(None, verb, &file, params_ptr, PCWSTR::null(), SW_SHOWNORMAL) };
     // Per Win32 docs, values <= 32 indicate failure.
     if result.0 as isize > 32 {
         Ok(())
@@ -1337,6 +1339,7 @@ fn empty_recycle_bin() -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND};
     let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
+    // SAFETY: no owner and no root (all drives); no other pointers.
     unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags) }.map_err(|e| e.to_string())
 }
 

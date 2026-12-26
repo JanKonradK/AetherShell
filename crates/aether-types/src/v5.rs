@@ -389,6 +389,10 @@ pub struct OsSurfaceState {
     pub wm_enabled: bool,
     /// v6.0: `wm.tiling_chords`.
     pub wm_tiling_chords: bool,
+    /// v6.3: `desktop.alt_tab`.
+    pub alt_tab: bool,
+    /// v6.3: `desktop.keep_in_reach` (moves other apps' windows).
+    pub keep_in_reach: bool,
 }
 
 impl OsSurfaceState {
@@ -412,6 +416,8 @@ impl OsSurfaceState {
             settings_win_i: cfg.apps.settings_win_i,
             wm_enabled: cfg.wm.enabled,
             wm_tiling_chords: cfg.wm.tiling_chords,
+            alt_tab: cfg.desktop.alt_tab,
+            keep_in_reach: cfg.desktop.keep_in_reach,
         }
     }
 
@@ -435,6 +441,8 @@ impl OsSurfaceState {
         cfg.apps.settings_win_i = self.settings_win_i;
         cfg.wm.enabled = self.wm_enabled;
         cfg.wm.tiling_chords = self.wm_tiling_chords;
+        cfg.desktop.alt_tab = self.alt_tab;
+        cfg.desktop.keep_in_reach = self.keep_in_reach;
         let (was_all, now_all) = (cfg.monitor == MonitorTarget::All, self.bar_monitor == MonitorTarget::All);
         if now_all && !was_all {
             cfg.desktop.restore_monitor = Some(cfg.monitor.clone());
@@ -466,6 +474,8 @@ impl OsSurfaceState {
             settings_win_i,
             wm_enabled,
             wm_tiling_chords,
+            alt_tab,
+            keep_in_reach,
         } = self;
         ![
             *replace_win_key,
@@ -484,10 +494,18 @@ impl OsSurfaceState {
             *settings_win_i,
             *wm_enabled,
             *wm_tiling_chords,
+            *alt_tab,
+            *keep_in_reach,
         ]
         .contains(&true)
             && *taskbar_mode == TaskbarMode::Untouched
             && *bar_monitor != MonitorTarget::All
+    }
+
+    /// Whether Windows behaves as without AetherShell: [`Self::all_off`], whatever the clipboard
+    /// privacy choice says (presets keep it, so it never means "something is left to restore").
+    pub fn windows_untouched(&self) -> bool {
+        Self { clipboard_disk_cache: false, ..self.clone() }.all_off()
     }
 
     /// Changes needed to go from `self` to `to`, in a safe apply order (hooks before taskbar).
@@ -517,6 +535,7 @@ impl OsSurfaceState {
         push(self.replace_osd != to.replace_osd, OsChange::ReplaceOsd(to.replace_osd));
         push(self.settings_win_i != to.settings_win_i, OsChange::SettingsWinI(to.settings_win_i));
         push(self.wm_tiling_chords != to.wm_tiling_chords, OsChange::WmTilingChords(to.wm_tiling_chords));
+        push(self.alt_tab != to.alt_tab, OsChange::AltTab(to.alt_tab));
         push(self.win_n_button != to.win_n_button, OsChange::WinNButton(to.win_n_button));
         push(self.hot_corners_enabled != to.hot_corners_enabled, OsChange::HotCorners(to.hot_corners_enabled));
         push(self.dock_enabled != to.dock_enabled, OsChange::Dock(to.dock_enabled));
@@ -528,6 +547,7 @@ impl OsSurfaceState {
             push(differs && change.enables() == Some(true), change);
         }
         push(self.wm_enabled != to.wm_enabled, OsChange::WmEnabled(to.wm_enabled));
+        push(self.keep_in_reach != to.keep_in_reach, OsChange::KeepInReach(to.keep_in_reach));
         push(self.clipboard_disk_cache != to.clipboard_disk_cache, OsChange::ClipboardDiskCache(to.clipboard_disk_cache));
         out
     }
@@ -567,6 +587,10 @@ pub enum OsChange {
     WmEnabled(bool),
     /// v6.0: `wm.tiling_chords`.
     WmTilingChords(bool),
+    /// v6.3: `desktop.alt_tab`.
+    AltTab(bool),
+    /// v6.3: `desktop.keep_in_reach`.
+    KeepInReach(bool),
 }
 
 impl OsChange {
@@ -590,9 +614,23 @@ impl OsChange {
             | Self::FreezeWidgets(on)
             | Self::SettingsWinI(on)
             | Self::WmEnabled(on)
-            | Self::WmTilingChords(on) => Some(on),
+            | Self::WmTilingChords(on)
+            | Self::AltTab(on)
+            | Self::KeepInReach(on) => Some(on),
         }
     }
+}
+
+/// How far a recorded [`PresetPlan`] got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanPhase {
+    /// Being applied, or waiting for Keep: an interruption goes back to `before`. Records of older
+    /// builds have no phase and mean this.
+    #[default]
+    Unconfirmed,
+    /// Kept (or an explicit restore): an interruption finishes going to `after`.
+    Kept,
 }
 
 /// What applying a preset changes; persisted as `preset_pending.toml` while it is applied so an
@@ -603,12 +641,26 @@ pub struct PresetPlan {
     pub preset: PresetId,
     pub before: OsSurfaceState,
     pub after: OsSurfaceState,
+    pub phase: PlanPhase,
+    /// `dock.auto_hide` before the preset pinned the Dock open; `None` when it did not.
+    pub dock_auto_hide: Option<bool>,
     pub changes: Vec<OsChange>,
 }
 
 impl PresetPlan {
     pub fn is_noop(&self) -> bool {
         self.changes.is_empty()
+    }
+
+    /// Brings `cfg` to where an interrupted plan has to end. Running it again changes nothing.
+    pub fn settle(&self, cfg: &mut Config) {
+        match self.phase {
+            PlanPhase::Unconfirmed => self.before.apply_to(cfg),
+            PlanPhase::Kept => self.after.apply_to(cfg),
+        }
+        if let Some(auto_hide) = self.dock_auto_hide {
+            cfg.dock.auto_hide = self.phase == PlanPhase::Unconfirmed && auto_hide;
+        }
     }
 }
 
@@ -706,6 +758,8 @@ mod tests {
             settings_win_i: false,
             wm_enabled: false,
             wm_tiling_chords: false,
+            alt_tab: false,
+            keep_in_reach: false,
         };
         assert_eq!(
             before.diff(&full),
@@ -743,7 +797,7 @@ mod tests {
         let mut cfg = Config::default();
         let off = OsSurfaceState::from_config(&cfg);
         assert!(off.all_off());
-        let flips: [fn(&mut OsSurfaceState); 7] = [
+        let flips: [fn(&mut OsSurfaceState); 9] = [
             |s| s.hard_lock = true,
             |s| s.freeze_start = true,
             |s| s.freeze_search = true,
@@ -751,6 +805,8 @@ mod tests {
             |s| s.settings_win_i = true,
             |s| s.wm_enabled = true,
             |s| s.wm_tiling_chords = true,
+            |s| s.alt_tab = true,
+            |s| s.keep_in_reach = true,
         ];
         let mut all = off.clone();
         for flip in flips {

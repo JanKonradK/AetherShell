@@ -16,7 +16,8 @@
 
 use std::time::Instant;
 
-use aether_types::{MonitorTarget, OsChange, PresetId, PresetPlan, TaskbarMode};
+use aether_config::FlushStatus;
+use aether_types::{MonitorTarget, OsChange, OsSurfaceState, PlanPhase, PresetId, PresetPlan, TaskbarMode};
 
 use crate::app;
 use crate::confirm;
@@ -24,17 +25,16 @@ use crate::confirm;
 /// Keep/Revert window after a preset is applied (single v6.0 window owned by [`crate::confirm`]).
 pub const CONFIRM_SECS: u64 = confirm::CONFIRM_SECS;
 
-thread_local! {
-    /// Previous `dock.auto_hide` saved when `PresetId::FullShell` pins the open-apps Dock visible.
-    static PREV_DOCK_AUTOHIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Startup: rolls back an interrupted (or never confirmed) preset apply. Runs before any OS
-/// surface is synced, so the first sync already uses `before`.
+/// Startup: finishes a preset change that was cut short. One that was never confirmed goes back to
+/// `before`, a kept one goes on to `after`. The record stays until the config with the result is on
+/// disk, so another interruption here only repeats the same step. Runs before any OS surface is
+/// synced.
 pub fn startup_recover() {
     if let Some(plan) = aether_config::read_pending() {
-        app::edit_config(|c| plan.before.apply_to(c));
-        let _ = aether_config::clear_pending();
+        app::edit_config(|c| plan.settle(c));
+        if let Err(e) = settle_on_disk() {
+            app::set_bar_toast(e, false);
+        }
     }
     // `main` already replayed any crash journal (icons shown): bring them back in line with config.
     if app::config().desktop.hide_desktop_icons {
@@ -43,6 +43,26 @@ pub fn startup_recover() {
         }
     }
 }
+
+/// The change on record is over: saves the config, then drops the record. Without a saved config the
+/// record stays, and the next successful save drops it.
+pub(crate) fn settle_on_disk() -> Result<(), String> {
+    let shared = app::shared();
+    shared.set_plan_settled(true);
+    save_result(shared.flush_config(false))
+}
+
+fn save_result(status: Result<FlushStatus, String>) -> Result<(), String> {
+    match status {
+        Ok(FlushStatus::Written | FlushStatus::Clean) => Ok(()),
+        Ok(FlushStatus::ConflictExternalEdit) => Err(CONFLICT_TEXT.into()),
+        Ok(FlushStatus::SkippedUnparseable) => Err("Not saved: the config file does not parse".into()),
+        Err(e) => Err(format!("Could not save config: {e}")),
+    }
+}
+
+/// The config changed on disk while Snow held its own edits.
+pub const CONFLICT_TEXT: &str = "Not saved: config.v3.toml was changed by another program";
 
 /// Hides or shows the desktop icons to match `config.desktop.hide_desktop_icons`.
 pub fn sync_desktop_icons() -> Result<(), String> {
@@ -61,13 +81,14 @@ pub fn apply_rank(change: &OsChange) -> u8 {
         | OsChange::ShellChords(_)
         | OsChange::ReplaceOsd(_)
         | OsChange::SettingsWinI(_)
-        | OsChange::WmTilingChords(_) => 1,
+        | OsChange::WmTilingChords(_)
+        | OsChange::AltTab(_) => 1,
         OsChange::WinNButton(_) | OsChange::HotCorners(_) | OsChange::Dock(_) => 2,
         OsChange::HideDesktopIcons(_) => 3,
         OsChange::BarAllMonitors(_) => 4,
         OsChange::TaskbarMode(_) => 5,
         OsChange::HardLock(true) | OsChange::FreezeStart(true) | OsChange::FreezeSearch(true) | OsChange::FreezeWidgets(true) => 6,
-        OsChange::WmEnabled(_) => 7,
+        OsChange::WmEnabled(_) | OsChange::KeepInReach(_) => 7,
         OsChange::ClipboardDiskCache(_) => 8,
     }
 }
@@ -121,15 +142,17 @@ pub fn apply(id: PresetId) -> Result<(), String> {
     if confirm::is_pending() {
         confirm::revert();
     }
-    let plan = plan(id);
+    let mut plan = plan(id);
     if plan.is_noop() {
+        app::edit_config(|c| plan.after.apply_to(c));
         return Ok(());
     }
     check_probe(&plan, probe())?;
+    let pin_dock = id == PresetId::FullShell && app::config().dock.auto_hide;
+    plan.dock_auto_hide = pin_dock.then_some(true);
+    app::shared().set_plan_settled(false);
     aether_config::write_pending(&plan)?;
-    let prev_autohide = (id == PresetId::FullShell && app::config().dock.auto_hide).then_some(true);
-    PREV_DOCK_AUTOHIDE.set(prev_autohide);
-    if prev_autohide.is_some() {
+    if pin_dock {
         app::edit_config(|c| c.dock.auto_hide = false);
     }
     for change in ordered(&plan.changes) {
@@ -138,12 +161,79 @@ pub fn apply(id: PresetId) -> Result<(), String> {
             return Err(format!("Preset not applied: {e}"));
         }
     }
-    if prev_autohide.is_some() {
+    // The plan starts from the taskbar mode Windows really has; the config may have asked for more.
+    app::edit_config(|c| plan.after.apply_to(c));
+    if pin_dock {
         app::sync_dock();
         app::sync_hot_corners();
     }
     confirm::arm(plan);
     Ok(())
+}
+
+/// `--restore-windows`: every replacement off and kept. Unlike [`apply`] it never goes back: a
+/// switch that fails is reported and the others still go off. `Ok` only once Windows shows its own
+/// desktop again and the config says so on disk.
+pub fn restore_windows() -> Result<(), RestoreError> {
+    confirm::discard();
+    let plan = PresetPlan { phase: PlanPhase::Kept, ..plan(PresetId::Companion) };
+    let mut errors = Vec::new();
+    app::shared().set_plan_settled(false);
+    // On record before the first change: a crash from here on still ends with Windows restored.
+    errors.extend(aether_config::write_pending(&plan).err());
+    crate::shell_guard::resume_now();
+    for change in ordered(&plan.changes) {
+        errors.extend(apply_change(change).err());
+    }
+    app::edit_config(|c| plan.after.apply_to(c));
+    errors.extend(verify_restored());
+    // Saving is the last step, so a conflict is only reported when the desktop itself is fine.
+    match settle_on_disk() {
+        Ok(()) if errors.is_empty() => Ok(()),
+        Err(e) if errors.is_empty() && e == CONFLICT_TEXT => Err(RestoreError::Conflict),
+        saved => {
+            errors.extend(saved.err());
+            Err(RestoreError::Partial(errors.join("; ")))
+        }
+    }
+}
+
+/// Why [`restore_windows`] did not finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The desktop is back; the config on disk was edited by someone else and still differs.
+    Conflict,
+    /// Something is still not as Windows would have it.
+    Partial(String),
+}
+
+/// What is still replaced after a restore, read from Windows where it can tell.
+fn verify_restored() -> Vec<String> {
+    let mut left = Vec::new();
+    if !OsSurfaceState::from_config(&app::config()).windows_untouched() {
+        left.push("some replacements are still on".to_string());
+    }
+    if app::with_app(|a| a.taskbar.current_mode()) != Some(TaskbarMode::Untouched) {
+        left.push("the taskbar is still replaced".into());
+    } else if !tray_shown() {
+        left.push("the Windows taskbar is not visible".into());
+    }
+    if crate::shell_guard::host_freeze::frozen_count() > 0 {
+        left.push("a Windows shell process is still paused".into());
+    }
+    left
+}
+
+/// Explorer shows its taskbar asynchronously: a hidden one is asked again, for up to a second.
+fn tray_shown() -> bool {
+    for _ in 0..10 {
+        if probe().tray_visible == Some(true) {
+            return true;
+        }
+        crate::taskbar_ctl::show_hidden_trays();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    probe().tray_visible == Some(true)
 }
 
 /// Flips one switch, syncs its surface and verifies it.
@@ -172,6 +262,12 @@ fn apply_change(change: OsChange) -> Result<(), String> {
             app::sync_shell_guard()
         }
         OsChange::SettingsWinI(_) | OsChange::WmTilingChords(_) => app::sync_win_key(),
+        OsChange::AltTab(on) => {
+            app::sync_win_key();
+            verify_hook(on)?;
+        }
+        // Read live by `reach`.
+        OsChange::KeepInReach(_) => {}
         OsChange::WmEnabled(_) => app::sync_wm(),
     }
     Ok(())
@@ -219,6 +315,8 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
         OsChange::SettingsWinI(v) => cfg.apps.settings_win_i = v,
         OsChange::WmEnabled(v) => cfg.wm.enabled = v,
         OsChange::WmTilingChords(v) => cfg.wm.tiling_chords = v,
+        OsChange::AltTab(v) => cfg.desktop.alt_tab = v,
+        OsChange::KeepInReach(v) => cfg.desktop.keep_in_reach = v,
         // Same monitor memory as `OsSurfaceState::apply_to` (T4).
         OsChange::BarAllMonitors(true) => {
             if cfg.monitor != MonitorTarget::All {
@@ -237,13 +335,8 @@ fn set_change(cfg: &mut aether_types::Config, change: OsChange) {
 /// shell guard re-synced, taskbar, bar, icons, hooks, styler) and clears the plan. `apply_to` also
 /// restores `restore_monitor` (T4).
 pub(crate) fn rollback(plan: &PresetPlan) {
-    let restore_ah = PREV_DOCK_AUTOHIDE.take();
-    app::edit_config(|c| {
-        plan.before.apply_to(c);
-        if let Some(ah) = restore_ah {
-            c.dock.auto_hide = ah;
-        }
-    });
+    let undo = PresetPlan { phase: PlanPhase::Unconfirmed, ..plan.clone() };
+    app::edit_config(|c| undo.settle(c));
     crate::shell_guard::resume_now();
     app::sync_shell_guard();
     app::sync_taskbar();
@@ -255,12 +348,13 @@ pub(crate) fn rollback(plan: &PresetPlan) {
     app::sync_hot_corners();
     app::sync_win_key();
     app::sync_wm();
-    let _ = aether_config::clear_pending();
+    if let Err(e) = settle_on_disk() {
+        app::set_bar_toast(e, false);
+    }
 }
 
 /// "Keep changes": the pending change becomes permanent and the plan is cleared.
 pub fn keep() -> bool {
-    PREV_DOCK_AUTOHIDE.set(None);
     confirm::keep()
 }
 
@@ -314,6 +408,8 @@ mod tests {
             settings_win_i: true,
             wm_enabled: true,
             wm_tiling_chords: true,
+            alt_tab: true,
+            keep_in_reach: true,
         };
         cfg.monitor = MonitorTarget::Secondary;
         let off = OsSurfaceState::from_config(&cfg);
@@ -375,7 +471,7 @@ mod tests {
     #[test]
     fn apply_rank_matches_the_v60_table_and_diff_is_sorted() {
         use OsChange as C;
-        let table: [(C, u8); 21] = [
+        let table: [(C, u8); 23] = [
             (C::HardLock(false), 0),
             (C::FreezeStart(false), 0),
             (C::FreezeSearch(false), 0),
@@ -397,6 +493,8 @@ mod tests {
             (C::FreezeSearch(true), 6),
             (C::FreezeWidgets(true), 6),
             (C::WmEnabled(true), 7),
+            (C::AltTab(true), 1),
+            (C::KeepInReach(false), 7),
         ];
         for (c, rank) in table {
             assert_eq!(apply_rank(&c), rank, "{c:?}");
@@ -422,10 +520,12 @@ mod tests {
             settings_win_i: true,
             wm_enabled: true,
             wm_tiling_chords: true,
+            alt_tab: true,
+            keep_in_reach: true,
         };
         let off = OsSurfaceState::default();
         for changes in [off.diff(&full), full.diff(&off)] {
-            assert_eq!(changes.len(), 18);
+            assert_eq!(changes.len(), 20);
             let ranks: Vec<u8> = changes.iter().map(apply_rank).collect();
             assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{changes:?}");
             assert_eq!(ordered(&changes), changes);

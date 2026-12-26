@@ -30,7 +30,11 @@ software Direct2D). It reads and writes only per-user locations (`%APPDATA%\Aeth
   `RegDelete*` / `RegCreateKey*` in `policy.rs`.
 - **Hiding the taskbar is journaled and reversible.** Full Shell records the original state in
   `%LOCALAPPDATA%\AetherShell\taskbar-journal.json`; `aether-shell.exe --restore-windows` (or the
-  `--guard` watchdog after a crash) restores it.
+  `--guard` watchdog after a crash) restores it. Changed window styles are recorded the same way in
+  `styled-windows.json`. [Recovery without the UI](docs/recovery.md) needs no network and no valid config.
+- **Credentials of AI tools** are read for accounts you add, and for local Claude Code and Codex logins when you press
+  **Refresh** (**Find AI accounts** turns that off). A refreshed token goes back to the
+  vendor tool's own file and nowhere else.
 
 The one privileged component is the **optional** elevated helper described below. It is not
 installed unless you explicitly pass `-IncludeElevated` / `-RegisterElevatedTask` to the installer

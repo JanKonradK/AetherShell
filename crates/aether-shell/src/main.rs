@@ -17,8 +17,10 @@ mod d2d;
 mod deelevate;
 mod desktop_preset;
 mod dock;
+mod folders;
 mod frame;
 mod gaming_flyout;
+mod glass;
 mod guard_role;
 mod hearth;
 mod hot_corners;
@@ -36,7 +38,9 @@ mod osd;
 mod power_ui;
 mod power_user_menu;
 mod quick_action;
-mod quick_captures;
+mod reach;
+mod recent;
+mod shelf;
 mod roles;
 mod scene;
 mod settings_ui;
@@ -47,6 +51,7 @@ mod start_deck;
 mod taskbar_ctl;
 mod today;
 mod tray;
+mod alt_tab;
 mod win_key;
 mod window_move;
 mod worker;
@@ -157,6 +162,7 @@ fn main() {
 
 fn run(running_elevated: bool) -> windows::core::Result<()> {
     let _ = taskbar_ctl::restore_from_journal();
+    aether_wm::restore_recorded();
     let store = app::load_config_store();
     let unparseable = store.unparseable_file().map(|p| p.to_path_buf());
     let shared = app::init_shared(store, running_elevated);
@@ -225,8 +231,10 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     // Before any OS surface syncs: roll back a preset apply that was cut short.
     desktop_preset::startup_recover();
     app::reposition_bar();
+    shelf::load();
     app::register_hotkeys();
     app::arm_clock();
+    glass::sync(true);
     app::sync_hot_corners();
     // Start background worker lanes BEFORE syncing the Dock so initial window enumeration and
     // Recycle Bin state jobs are never dropped before `shared.jobs` opens.
@@ -240,7 +248,7 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
         app::warn_config_unparseable(bad);
     }
     // Game focus pacing and power-plan changes, both delivered to this thread.
-    let focus_hook = app::install_focus_hook();
+    let focus_hooks = app::install_focus_hooks();
     // SAFETY: own window handle; the notification is unregistered after the loop.
     let power = unsafe {
         RegisterPowerSettingNotification(HANDLE(bar.0), &GUID_ACTIVE_POWERSCHEME, DEVICE_NOTIFY_WINDOW_HANDLE).ok()
@@ -248,7 +256,9 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
     // SAFETY: plain query.
     app::refresh_game_focus(unsafe { GetForegroundWindow() });
     match roles::preset_arg(&std::env::args().collect::<Vec<_>>()) {
-        Some(Ok(req)) => roles::run_request(req),
+        Some(Ok(req)) => {
+            roles::run_request(req);
+        }
         _ => app::maybe_discovery_hint(),
     }
 
@@ -259,8 +269,8 @@ fn run(running_elevated: bool) -> windows::core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if !focus_hook.is_invalid() {
-            let _ = UnhookWinEvent(focus_hook);
+        for hook in focus_hooks.into_iter().filter(|h| !h.is_invalid()) {
+            let _ = UnhookWinEvent(hook);
         }
         if let Some(p) = power {
             let _ = UnregisterPowerSettingNotification(p);
@@ -370,6 +380,7 @@ fn on_timer(hwnd: HWND, id: usize) {
         app::TIMER_CLOCK => app::clock_tick(),
         app::TIMER_LAYOUT => app::refresh_layout(),
         app::TIMER_REPOSITION => app::reposition_bar(),
+        app::TIMER_REACH => reach::on_timer(),
         app::TIMER_DISPLAY_SYNC if !frame::is_paused() => {
             let next = DISPLAY_RETRY.get() + 1;
             app::reposition_bar();
@@ -471,6 +482,7 @@ fn is_controller(hwnd: HWND) -> bool {
 /// Messages every bar slot handles (paint, input, AppBar). `None` = not a slot message.
 unsafe fn slot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     match msg {
+        WM_GETOBJECT => aether_ui::uia::get_object(hwnd, wp, lp, || app::invalidate(hwnd)),
         WM_PAINT => {
             app::paint_bar(hwnd);
             Some(LRESULT(0))
@@ -497,11 +509,17 @@ unsafe fn slot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
         }
         WM_LBUTTONDOWN => {
             with_app(|a| a.bar_press(hwnd, lp));
+            // Held files can be dragged: that has to be told from a click while the button is down.
+            if let Some(anchor) = with_app(|a| a.bar_files_at(hwnd, lp)).flatten() {
+                shelf::pressed(hwnd, &anchor);
+            }
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
             if let Some((action, anchor)) = with_app(|a| a.bar_click(hwnd, lp)).flatten() {
                 app::bar_action_at(action, &anchor);
+            } else {
+                app::hide_all_popovers();
             }
             Some(LRESULT(0))
         }
@@ -535,7 +553,7 @@ unsafe fn slot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRES
             }
             None
         }
-        WM_COPYDATA => Some(LRESULT(roles::on_copydata(lp) as isize)),
+        WM_COPYDATA => Some(LRESULT(roles::on_copydata(lp))),
         _ => None,
     }
 }
@@ -609,6 +627,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_APP_NET => {
                 app::invalidate_bars();
                 control_center::refresh();
+                island::media_changed();
                 sound_flyout::refresh();
                 launcher_window::widget_data_changed();
             }
@@ -621,10 +640,10 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             WM_APP_SEARCH => launcher_window::search_ready(),
             WM_APP_LAUNCHED => launcher_window::launched(),
             WM_APP_SHOTS => {
-                quick_captures::refresh();
+                recent::refresh();
                 app::drain_quick_signals();
             }
-            WM_APP_CLIPBOARD => quick_captures::refresh(),
+            WM_APP_CLIPBOARD => {}
             WM_APP_GAMES => {
                 app::invalidate_bars();
                 gaming_flyout::refresh();
@@ -666,10 +685,29 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 return LRESULT(1);
             }
             WM_SETTINGCHANGE => {
+                if wp.0 as u32 == SPI_SETWORKAREA.0 {
+                    reach::schedule();
+                }
                 if wp.0 as u32 == SPI_SETWORKAREA.0 || setting_is_tray_settings(lp) {
                     shell_guard::request_sync();
                 }
+                if wp.0 as u32 == SPI_SETDESKWALLPAPER.0 {
+                    glass::sync(true);
+                }
+                if wp.0 as u32 == SPI_SETHIGHCONTRAST.0 {
+                    app::invalidate_tokens();
+                    app::invalidate_bars();
+                    dock::repaint();
+                    app::invalidate(settings_window::hwnd());
+                }
             }
+            WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                app::invalidate_tokens();
+                app::invalidate_bars();
+                dock::repaint();
+                app::invalidate(settings_window::hwnd());
+            }
+            WM_APP_GLASS => glass::on_ready(wp.0),
             WM_APP_DOCK => app::toggle_dock(),
             WM_APP_DOCK_REVEAL if !frame::is_paused() && !settings_window::editing_corners() => dock::show(),
             WM_APP_HUB_MENU => {}
@@ -720,6 +758,7 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 app::stop_timer(hwnd, app::TIMER_CARD);
                 // One slot per display (`MonitorTarget::All`), re-homed / created / destroyed.
                 app::reposition_bar();
+                glass::sync(true);
                 schedule_display_recheck();
                 app::refresh_game_focus(GetForegroundWindow());
                 app::sync_hot_corners();
@@ -765,6 +804,8 @@ extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                 app::shared().flush_config_now(false);
                 unregister_bars();
                 osd::hide();
+                alt_tab::sync(false);
+            shelf::teardown();
                 // Extra slot windows go with the controller.
                 let extra = with_app(|a| {
                     let _ = a.bar.shared.quick.flush();

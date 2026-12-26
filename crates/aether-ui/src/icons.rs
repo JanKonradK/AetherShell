@@ -199,6 +199,7 @@ fn spawn_executor() -> Option<Executor> {
         .name("aether-icons".into())
         .stack_size(512 * 1024)
         .spawn(move || {
+            // SAFETY: initialises COM on this thread; the matching CoUninitialize runs only if this succeeded.
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
             while let Ok((gen, source, px)) = req_rx.recv() {
                 let out = extract_source(source, px);
@@ -207,6 +208,7 @@ fn spawn_executor() -> Option<Executor> {
                 }
             }
             if com {
+                // SAFETY: balances the successful CoInitializeEx on this thread.
                 unsafe { CoUninitialize() };
             }
         })
@@ -513,6 +515,9 @@ pub fn extract_icon_bgra(path: &str) -> Option<RawIcon> {
 /// `SHCreateItemFromParsingName` + `IShellItemImageFactory::GetImage(SIIGBF_ICONONLY)` at exactly
 /// `px`×`px`. Works for paths, `.lnk` (custom icons) and `shell:AppsFolder\{AUMID}` (plated UWP
 /// logos). Requires COM on the calling thread (the icon thread is STA).
+///
+/// For an app without artwork that large, Windows draws the small icon in the middle of a thin
+/// frame; the small icon alone is returned then, so it fills its tile.
 pub fn extract_shell_item(parsing_name: &str, px: u32) -> Option<RawIcon> {
     let name = parsing_name.trim();
     if name.is_empty() {
@@ -523,10 +528,34 @@ pub fn extract_shell_item(parsing_name: &str, px: u32) -> Option<RawIcon> {
     // SAFETY: COM calls with valid arguments; the returned HBITMAP is owned by `OwnedBitmap`.
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None::<&IBindCtx>).ok()?;
-        let hbmp = factory.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?;
-        let bmp = OwnedBitmap(hbmp);
-        hbitmap_to_bgra(bmp.0)
+        let at = |px: i32| {
+            let bmp = OwnedBitmap(factory.GetImage(SIZE { cx: px, cy: px }, SIIGBF_ICONONLY).ok()?);
+            hbitmap_to_bgra(bmp.0)
+        };
+        let icon = at(px)?;
+        if !framed(&icon) {
+            return Some(icon);
+        }
+        let smaller = [48, 32].into_iter().filter(|s| *s < px).filter_map(at).find(|i| !framed(i));
+        Some(smaller.unwrap_or(icon))
     }
+}
+
+/// Whether this is a small icon inside the shell's thin frame: something along all four edges,
+/// then an empty band around the middle.
+fn framed((w, h, bgra): &RawIcon) -> bool {
+    /// Frame and its soft edge, and the empty band inside it that no real artwork leaves.
+    const FRAME: usize = 3;
+    const BAND: usize = 3;
+    let (w, h) = (*w as usize, *h as usize);
+    if w != h || w <= 48 {
+        return false;
+    }
+    let seen = |x: usize, y: usize| bgra[(y * w + x) * 4 + 3] > 0;
+    let along = |f: &dyn Fn(usize) -> bool| (w / 8..w - w / 8).all(f);
+    let edge = |at: &dyn Fn(usize, usize) -> bool| along(&|i| (0..FRAME).any(|d| at(i, d)));
+    let empty = (FRAME..FRAME + BAND).all(|d| (d..w - d).all(|i| !seen(i, d) && !seen(i, h - 1 - d) && !seen(d, i) && !seen(w - 1 - d, i)));
+    empty && edge(&seen) && edge(&|i, d| seen(i, h - 1 - d)) && edge(&|i, d| seen(d, i)) && edge(&|i, d| seen(w - 1 - d, i))
 }
 
 /// Icon of a live top-level window: `WM_GETICON(ICON_BIG)` → `ICON_SMALL2` → class icons.
@@ -806,6 +835,20 @@ mod tests {
         assert!(icon.2.chunks_exact(4).any(|p| p[3] == 255));
         // Premultiplied invariant: no channel exceeds alpha.
         assert!(icon.2.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+    }
+
+    #[test]
+    fn only_a_small_icon_in_the_shells_frame_counts_as_framed() {
+        let icon = |on: &dyn Fn(usize, usize) -> bool| -> RawIcon {
+            (64, 64, (0..64 * 64).flat_map(|i| [0, 0, 0, if on(i % 64, i / 64) { 90 } else { 0 }]).collect())
+        };
+        let middle = |x: usize, y: usize| (8..56).contains(&x) && (8..56).contains(&y);
+        let edge = |x: usize, y: usize| x == 0 || y == 0 || x == 63 || y == 63;
+        assert!(framed(&icon(&|x, y| middle(x, y) || edge(x, y))));
+        assert!(!framed(&icon(&middle)), "a small logo without a frame");
+        assert!(!framed(&icon(&|_, _| true)), "a full square");
+        assert!(!framed(&icon(&|x, y| x < 4 || y < 4 || x > 59 || y > 59)), "a bold outline");
+        assert!(!framed(&icon(&|x, y| middle(x, y) || y == 0)), "one line");
     }
 
     #[test]

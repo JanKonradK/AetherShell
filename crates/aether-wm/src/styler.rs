@@ -12,12 +12,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use aether_types::{TileCmd, WmConfig, WmCorners};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -28,14 +30,15 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, KillTimer, PeekMessageW,
+    DispatchMessageW, EnumWindows, GetForegroundWindow, GetLayeredWindowAttributes, GetMessageW, GetWindowLongPtrW, KillTimer, PeekMessageW,
     PostThreadMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage,
     CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, GWL_STYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, OBJID_WINDOW, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    HWND_NOTOPMOST, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, MSG, OBJID_WINDOW, PM_NOREMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER,
 };
 
 use crate::facts::{self, ProcCache};
+use crate::journal::{self, Entry};
 use crate::{eligible, eligible_for, tiling, WinAction, WmColors, COLOR_DEFAULT};
 
 /// Posted to the wm thread when requests are queued.
@@ -98,19 +101,34 @@ impl Handle {
     }
 }
 
-/// Attributes the styler changed on one window, with what restore needs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// One changed value: what was there and what we put there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Mark {
+    pub was: u32,
+    pub ours: u32,
+}
+
+impl Mark {
+    /// The value to put back, or `None` when the window has another value than ours by now: someone
+    /// else changed it since, and that stays. DWM does not tell every attribute; `now` is `None` then.
+    fn back(self, now: Option<u32>) -> Option<u32> {
+        now.is_none_or(|n| n == self.ours).then_some(self.was)
+    }
+}
+
+/// What the styler changed on one window.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct Touched {
-    pub border: bool,
-    pub caption: bool,
-    pub text: bool,
-    pub corners: bool,
-    /// Original dark-mode flag when we turned dark mode on.
-    pub dark: Option<bool>,
-    /// Original `GWL_STYLE` while borderless.
-    pub style: Option<u32>,
-    /// Original `GWL_EXSTYLE` while made translucent.
-    pub ex_style: Option<u32>,
+    pub border: Option<Mark>,
+    pub caption: Option<Mark>,
+    pub text: Option<Mark>,
+    pub corners: Option<Mark>,
+    pub dark: Option<Mark>,
+    /// `GWL_STYLE` while borderless.
+    pub style: Option<Mark>,
+    /// Opacity (0..=255) while translucent; the window was not layered before.
+    pub alpha: Option<Mark>,
 }
 
 impl Touched {
@@ -145,13 +163,13 @@ pub(crate) fn plan(cfg: &WmConfig, colors: WmColors, focused: bool) -> Plan {
 /// Styling attributes of `t` that `p` no longer wants (to reset to the system default).
 pub(crate) fn stale(t: &Touched, p: &Plan) -> Touched {
     Touched {
-        border: t.border && p.border.is_none(),
-        caption: t.caption && p.caption.is_none(),
-        text: t.text && p.text.is_none(),
-        corners: t.corners && p.corners.is_none(),
+        border: t.border.filter(|_| p.border.is_none()),
+        caption: t.caption.filter(|_| p.caption.is_none()),
+        text: t.text.filter(|_| p.text.is_none()),
+        corners: t.corners.filter(|_| p.corners.is_none()),
         dark: t.dark.filter(|_| !p.dark),
         style: None,
-        ex_style: None,
+        alpha: None,
     }
 }
 
@@ -169,48 +187,72 @@ fn corner_value(c: WmCorners) -> u32 {
     }
 }
 
-fn dark_now(hwnd: HWND) -> Option<bool> {
-    let mut v = BOOL(0);
-    // SAFETY: BOOL-sized out-buffer.
-    unsafe {
-        DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw mut v).cast(), 4)
-            .ok()
-            .map(|_| v.as_bool())
+/// What DWM says `attr` is. It answers for dark mode; most builds refuse the colours and corners.
+fn attr_now(hwnd: HWND, attr: DWMWINDOWATTRIBUTE) -> Option<u32> {
+    let mut v = 0u32;
+    // SAFETY: 4-byte out-buffer of the size passed.
+    unsafe { DwmGetWindowAttribute(hwnd, attr, (&raw mut v).cast(), 4).ok().map(|()| v) }
+}
+
+/// The mark for putting `ours` on `attr`: keeps the first original, else asks DWM, else `default`.
+fn mark(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, old: Option<Mark>, ours: u32, default: u32) -> Mark {
+    Mark { was: old.map_or_else(|| attr_now(hwnd, attr).unwrap_or(default), |m| m.was), ours }
+}
+
+/// The DWM attributes of `t` with their marks.
+fn attrs(t: &Touched) -> [(DWMWINDOWATTRIBUTE, Option<Mark>); 5] {
+    [
+        (DWMWA_BORDER_COLOR, t.border),
+        (DWMWA_CAPTION_COLOR, t.caption),
+        (DWMWA_TEXT_COLOR, t.text),
+        (DWMWA_WINDOW_CORNER_PREFERENCE, t.corners),
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, t.dark),
+    ]
+}
+
+/// Puts back every DWM attribute marked in `r` that still has our value.
+fn reset_styling(hwnd: HWND, r: &Touched) {
+    for (attr, m) in attrs(r) {
+        if let Some(was) = m.and_then(|m| m.back(attr_now(hwnd, attr))) {
+            set_attr(hwnd, attr, was);
+        }
     }
 }
 
-/// Resets the styling attributes flagged in `r` to the system defaults.
-fn reset_styling(hwnd: HWND, r: &Touched) {
-    if r.border {
-        set_attr(hwnd, DWMWA_BORDER_COLOR, COLOR_DEFAULT);
-    }
-    if r.caption {
-        set_attr(hwnd, DWMWA_CAPTION_COLOR, COLOR_DEFAULT);
-    }
-    if r.text {
-        set_attr(hwnd, DWMWA_TEXT_COLOR, COLOR_DEFAULT);
-    }
-    if r.corners {
-        set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, corner_value(WmCorners::Default));
-    }
-    if let Some(orig) = r.dark {
-        set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(orig));
-    }
+/// The frame bits a borderless window lost, on top of whatever style it has now; `None` when it has
+/// a frame again already.
+fn framed(now: u32, m: Mark) -> Option<u32> {
+    const FRAME: u32 = WS_CAPTION | WS_THICKFRAME;
+    (now & FRAME == 0).then_some(now | m.was & FRAME)
+}
+
+fn alpha_now(hwnd: HWND) -> Option<u32> {
+    let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS::default());
+    // SAFETY: out-pointers to locals.
+    unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).ok()? };
+    (flags & LWA_ALPHA == LWA_ALPHA).then_some(u32::from(alpha))
 }
 
 /// Puts back a borderless window's frame and a translucent window's opacity.
 fn reset_actions(hwnd: HWND, t: &Touched) {
     // SAFETY: restores style bits we changed on a top-level window; frame change notification.
     unsafe {
-        if let Some(style) = t.style {
+        if let Some(style) = t.style.and_then(|m| framed(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32, m)) {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
             let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        if let Some(ex) = t.ex_style {
+        if t.alpha.is_some_and(|m| alpha_now(hwnd) == Some(m.ours)) {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as isize);
         }
     }
+}
+
+/// Everything `t` says we changed, back as it was.
+pub(crate) fn give_back(hwnd: HWND, t: &Touched) {
+    reset_styling(hwnd, t);
+    reset_actions(hwnd, t);
 }
 
 /// All state of the wm thread.
@@ -221,9 +263,11 @@ struct State {
     hooks: Vec<HWINEVENTHOOK>,
     /// Game-end poll timer while paused.
     timer: usize,
-    touched: HashMap<isize, Touched>,
+    touched: HashMap<isize, Entry>,
     focused: isize,
     procs: ProcCache,
+    /// The record on disk (`None` in unit tests).
+    record: Option<PathBuf>,
 }
 
 thread_local! {
@@ -240,7 +284,7 @@ fn game_active(game: &AtomicU8) -> bool {
 
 impl State {
     fn new(cfg: WmConfig, colors: WmColors, game: Arc<AtomicU8>) -> Self {
-        Self { cfg, colors, game, hooks: Vec::new(), timer: 0, touched: HashMap::new(), focused: 0, procs: ProcCache::default() }
+        Self { cfg, colors, game, hooks: Vec::new(), timer: 0, touched: HashMap::new(), focused: 0, procs: ProcCache::default(), record: None }
     }
 
     fn paused(&self) -> bool {
@@ -340,47 +384,73 @@ impl State {
         let p = plan(&self.cfg, self.colors, hwnd == self.focused);
         if !eligible_for(&f, &self.cfg) {
             // Became ineligible (fullscreen, excluded): give it back.
-            if let Some(t) = self.touched.get_mut(&hwnd) {
-                reset_styling(h, t);
-                let actions = Touched { style: t.style, ex_style: t.ex_style, ..Touched::default() };
-                *t = actions;
-                if t.is_empty() {
-                    self.touched.remove(&hwnd);
-                }
+            if let Some(t) = self.known(hwnd) {
+                reset_styling(h, &t);
+                self.remember(h, Touched { style: t.style, alpha: t.alpha, ..Touched::default() });
             }
             return;
         }
-        let t = self.touched.entry(hwnd).or_default();
-        let s = stale(t, &p);
-        reset_styling(h, &s);
-        t.border &= !s.border;
-        t.caption &= !s.caption;
-        t.text &= !s.text;
-        t.corners &= !s.corners;
-        if s.dark.is_some() {
-            t.dark = None;
+        let old = self.known(hwnd).unwrap_or_default();
+        reset_styling(h, &stale(&old, &p));
+        let next = Touched {
+            border: p.border.map(|c| mark(h, DWMWA_BORDER_COLOR, old.border, c, COLOR_DEFAULT)),
+            caption: p.caption.map(|c| mark(h, DWMWA_CAPTION_COLOR, old.caption, c, COLOR_DEFAULT)),
+            text: p.text.map(|c| mark(h, DWMWA_TEXT_COLOR, old.text, c, COLOR_DEFAULT)),
+            corners: p.corners.map(|c| mark(h, DWMWA_WINDOW_CORNER_PREFERENCE, old.corners, corner_value(c), corner_value(WmCorners::Default))),
+            dark: p.dark.then(|| mark(h, DWMWA_USE_IMMERSIVE_DARK_MODE, old.dark, 1, u32::from(aether_system::input_spi::is_windows_dark_mode()))),
+            style: old.style,
+            alpha: old.alpha,
+        };
+        // On record first: a crash right after this still finds the way back.
+        if !self.remember(h, next.clone()) {
+            return;
         }
-        if let Some(c) = p.border {
-            t.border |= set_attr(h, DWMWA_BORDER_COLOR, c);
-        }
-        if let Some(c) = p.caption {
-            t.caption |= set_attr(h, DWMWA_CAPTION_COLOR, c);
-        }
-        if let Some(c) = p.text {
-            t.text |= set_attr(h, DWMWA_TEXT_COLOR, c);
-        }
-        if let Some(c) = p.corners {
-            t.corners |= set_attr(h, DWMWA_WINDOW_CORNER_PREFERENCE, corner_value(c));
-        }
-        if p.dark && t.dark.is_none() {
-            let orig = dark_now(h).unwrap_or_else(aether_system::input_spi::is_windows_dark_mode);
-            if set_attr(h, DWMWA_USE_IMMERSIVE_DARK_MODE, 1) {
-                t.dark = Some(orig);
+        for (attr, m) in attrs(&next) {
+            if let Some(m) = m {
+                set_attr(h, attr, m.ours);
             }
         }
-        if t.is_empty() {
-            self.touched.remove(&hwnd);
+    }
+
+    /// What we changed on `hwnd`, unless another process owns that handle by now.
+    fn known(&mut self, hwnd: isize) -> Option<Touched> {
+        let e = self.touched.get(&hwnd)?;
+        if e.is_same() {
+            return Some(e.touched.clone());
         }
+        self.touched.remove(&hwnd);
+        None
+    }
+
+    /// Records `t` for `h`, in memory and on disk. `false` when it cannot be recorded: the window
+    /// must not be changed then.
+    fn remember(&mut self, h: HWND, t: Touched) -> bool {
+        let hwnd = h.0 as isize;
+        let before = if t.is_empty() {
+            let Some(e) = self.touched.remove(&hwnd) else { return true };
+            Some(e)
+        } else {
+            let pid = facts::window_pid(h);
+            let Some(created) = facts::created(pid) else { return false };
+            let e = Entry { hwnd, pid, created, touched: t };
+            if self.touched.get(&hwnd) == Some(&e) {
+                return true;
+            }
+            self.touched.insert(hwnd, e)
+        };
+        if self.save() {
+            return true;
+        }
+        match before {
+            Some(e) => self.touched.insert(hwnd, e),
+            None => self.touched.remove(&hwnd),
+        };
+        false
+    }
+
+    fn save(&self) -> bool {
+        let Some(path) = &self.record else { return true };
+        journal::write(path, &self.touched.values().cloned().collect::<Vec<_>>()).is_ok()
     }
 
     fn restyle_all(&mut self) {
@@ -403,14 +473,10 @@ impl State {
         for k in keys {
             if self.cfg.enabled && !self.paused() {
                 self.style(k);
-            } else if let Some(t) = self.touched.get_mut(&k) {
-                let p = plan(&self.cfg, self.colors, false);
-                let s = stale(t, &p);
-                reset_styling(HWND(k as *mut _), &s);
-                *t = Touched { style: t.style, ex_style: t.ex_style, ..Touched::default() };
-                if t.is_empty() {
-                    self.touched.remove(&k);
-                }
+            } else if let Some(t) = self.known(k) {
+                let h = HWND(k as *mut _);
+                reset_styling(h, &stale(&t, &plan(&self.cfg, self.colors, false)));
+                self.remember(h, Touched { style: t.style, alpha: t.alpha, ..Touched::default() });
             }
         }
         let had_hooks = !self.hooks.is_empty();
@@ -442,7 +508,7 @@ impl State {
 
     fn action(&mut self, hwnd: isize, a: WinAction) {
         let Some(h) = self.target(hwnd) else { return };
-        let key = h.0 as isize;
+        let t = self.known(h.0 as isize).unwrap_or_default();
         // SAFETY: plain style / z-order requests on an eligible top-level window.
         unsafe {
             match a {
@@ -455,40 +521,39 @@ impl State {
                     tiling::apply(h, TileCmd::Center, self.cfg.gap_dip);
                 }
                 WinAction::Opacity(alpha) => {
-                    let t = self.touched.entry(key).or_default();
                     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-                    match (t.ex_style, alpha) {
+                    match (t.alpha, alpha) {
                         (Some(_), 255) => {
-                            let orig = Touched { ex_style: t.ex_style.take(), ..Touched::default() };
-                            reset_actions(h, &orig);
+                            reset_actions(h, &Touched { alpha: t.alpha, ..Touched::default() });
+                            self.remember(h, Touched { alpha: None, ..t });
                         }
                         // Windows that are already layered (they present with ULW) are left alone.
                         (None, _) if ex & WS_EX_LAYERED != 0 => {}
                         (None, 255) => {}
-                        (orig, a) => {
-                            let orig = orig.unwrap_or(ex);
-                            t.ex_style = Some(orig);
-                            SetWindowLongPtrW(h, GWL_EXSTYLE, (orig | WS_EX_LAYERED) as isize);
-                            let _ = SetLayeredWindowAttributes(h, COLORREF(0), a.max(26), LWA_ALPHA);
+                        (_, a) => {
+                            let ours = a.max(26);
+                            let next = Touched { alpha: Some(Mark { was: 255, ours: u32::from(ours) }), ..t };
+                            if self.remember(h, next) {
+                                SetWindowLongPtrW(h, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as isize);
+                                let _ = SetLayeredWindowAttributes(h, COLORREF(0), ours, LWA_ALPHA);
+                            }
                         }
                     }
                 }
                 WinAction::ToggleBorderless => {
-                    let t = self.touched.entry(key).or_default();
                     if t.style.is_some() {
-                        let orig = Touched { style: t.style.take(), ..Touched::default() };
-                        reset_actions(h, &orig);
+                        reset_actions(h, &Touched { style: t.style, ..Touched::default() });
+                        self.remember(h, Touched { style: None, ..t });
                     } else {
-                        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
-                        t.style = Some(style);
-                        SetWindowLongPtrW(h, GWL_STYLE, (style & !(WS_CAPTION | WS_THICKFRAME)) as isize);
-                        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        let was = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+                        let ours = was & !(WS_CAPTION | WS_THICKFRAME);
+                        if self.remember(h, Touched { style: Some(Mark { was, ours }), ..t }) {
+                            SetWindowLongPtrW(h, GWL_STYLE, ours as isize);
+                            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
                     }
                 }
             }
-        }
-        if self.touched.get(&key).is_some_and(Touched::is_empty) {
-            self.touched.remove(&key);
         }
     }
 
@@ -502,13 +567,10 @@ impl State {
             }
             self.timer = 0;
         }
-        for (k, t) in self.touched.drain() {
-            let h = HWND(k as *mut _);
-            if facts::is_root(h) {
-                reset_styling(h, &t);
-                reset_actions(h, &t);
-            }
+        for e in self.touched.drain().map(|(_, e)| e).filter(Entry::is_same) {
+            give_back(HWND(e.hwnd as *mut _), &e.touched);
         }
+        self.save();
     }
 }
 
@@ -571,7 +633,8 @@ fn run(cfg: WmConfig, colors: WmColors, game: Arc<AtomicU8>, shared: Arc<Shared>
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         let _ = ready.send(GetCurrentThreadId());
     }
-    STATE.with(|s| *s.borrow_mut() = Some(State::new(cfg, colors, game)));
+    let record = if cfg!(test) { None } else { journal::default_path() };
+    STATE.with(|s| *s.borrow_mut() = Some(State { record, ..State::new(cfg, colors, game) }));
     with_state(State::sync_hooks);
     loop {
         // SAFETY: standard message loop of this thread.
@@ -625,17 +688,6 @@ fn top_level_windows() -> Vec<isize> {
     out
 }
 
-pub(crate) fn restore_all_best_effort() {
-    let mut procs = ProcCache::default();
-    let all = Touched { border: true, caption: true, text: true, corners: true, ..Touched::default() };
-    for k in top_level_windows() {
-        let h = HWND(k as *mut _);
-        if eligible(&facts::gather(h, &mut procs, false)) {
-            reset_styling(h, &all);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,17 +718,77 @@ mod tests {
 
     #[test]
     fn stale_resets_only_what_the_new_plan_drops() {
-        let t = Touched { border: true, caption: true, text: true, corners: true, dark: Some(false), style: Some(1), ex_style: Some(2) };
+        let m = |ours| Some(Mark { was: 7, ours });
+        let t = Touched { border: m(1), caption: m(2), text: m(3), corners: m(4), dark: Some(Mark { was: 0, ours: 1 }), style: m(5), alpha: m(6) };
         let off = plan(&WmConfig::default(), colors(), false);
-        let s = stale(&t, &off);
-        assert_eq!(s, Touched { border: true, caption: true, text: true, corners: true, dark: Some(false), style: None, ex_style: None });
+        assert_eq!(stale(&t, &off), Touched { style: None, alpha: None, ..t.clone() });
         let borders_only = WmConfig { enabled: true, focus_border: true, ..WmConfig::default() };
         let s = stale(&t, &plan(&borders_only, colors(), false));
-        assert!(!s.border && s.caption && s.text && s.corners && s.dark == Some(false));
+        assert!(s.border.is_none() && s.caption.is_some() && s.text.is_some() && s.corners.is_some() && s.dark.is_some());
         assert!(stale(&Touched::default(), &off).is_empty());
         assert!(!t.is_empty() && Touched::default().is_empty());
         assert_eq!(corner_value(WmCorners::Default), DWMWCP_DEFAULT.0 as u32);
         assert_eq!(corner_value(WmCorners::Square), DWMWCP_DONOTROUND.0 as u32);
+    }
+
+    #[test]
+    fn only_our_own_values_are_put_back() {
+        let m = Mark { was: 1, ours: 2 };
+        assert_eq!(m.back(Some(2)), Some(1));
+        assert_eq!(m.back(Some(3)), None, "the app or the user set another value since");
+        assert_eq!(m.back(None), Some(1), "DWM does not tell: undo our own write");
+        let frame = WS_CAPTION | WS_THICKFRAME;
+        let m = Mark { was: frame | 0x10, ours: 0x10 };
+        assert_eq!(framed(0x1000_0000, m), Some(0x1000_0000 | frame), "other style changes stay");
+        assert_eq!(framed(WS_CAPTION, m), None, "the app gave itself a frame again");
+    }
+
+    /// Styles a window of this process through the record, then replays the record: the same end
+    /// state as before, twice, and nothing for a record that names another process.
+    #[test]
+    fn a_crash_record_gives_back_exactly_what_was_changed() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+        let path = std::env::temp_dir().join(format!("aether-wm-record-{}.json", std::process::id()));
+        // SAFETY: creates, changes and destroys our own hidden window on this thread.
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Static"), w!("wm record"), WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, None, None).unwrap();
+            let look = |h| (GetWindowLongPtrW(h, GWL_STYLE), GetWindowLongPtrW(h, GWL_EXSTYLE), attr_now(h, DWMWA_USE_IMMERSIVE_DARK_MODE));
+            let before = look(hwnd);
+            let mut s = State { record: Some(path.clone()), ..State::new(WmConfig::default(), colors(), Arc::new(AtomicU8::new(0))) };
+            let (was, ours) = (before.0 as u32, before.0 as u32 & !(WS_CAPTION | WS_THICKFRAME));
+            let dark = mark(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, None, 1, 0);
+            let t = Touched { dark: Some(dark), style: Some(Mark { was, ours }), alpha: Some(Mark { was: 255, ours: 100 }), ..Touched::default() };
+            assert!(s.remember(hwnd, t));
+            assert!(path.exists(), "on disk before the window changes");
+            let restyle = || {
+                set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, ours as isize);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, before.1 | WS_EX_LAYERED as isize);
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 100, LWA_ALPHA).unwrap();
+            };
+            restyle();
+            let raw = std::fs::read(&path).unwrap();
+            assert_eq!(journal::replay(&path), 1);
+            assert_eq!(look(hwnd), before);
+            assert!(!path.exists());
+            assert_eq!(journal::replay(&path), 0, "nothing left to do");
+            // The handle belongs to another process now: hands off.
+            let mut other: Vec<Entry> = serde_json::from_slice(&raw).unwrap();
+            other[0].created += 1;
+            journal::write(&path, &other).unwrap();
+            restyle();
+            let changed = look(hwnd);
+            assert_eq!(journal::replay(&path), 0);
+            assert_eq!(look(hwnd), changed);
+            // The running styler forgets such a window as well.
+            s.touched.insert(hwnd.0 as isize, other[0].clone());
+            assert_eq!(s.known(hwnd.0 as isize), None);
+            let _ = DestroyWindow(hwnd);
+            // No place for the record: nothing may be changed.
+            s.record = Some(PathBuf::from("Z:\\no\\such\\drive?\\r.json"));
+            assert!(!s.save() || s.touched.is_empty());
+        }
     }
 
     #[test]
@@ -722,6 +834,7 @@ mod tests {
             WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         };
         unsafe extern "system" fn wp(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+            // SAFETY: forwards messages received by this window procedure to DefWindowProcW.
             unsafe { DefWindowProcW(h, m, w, l) }
         }
         // SAFETY: creates, inspects and destroys our own window on this thread.

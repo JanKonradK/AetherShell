@@ -9,7 +9,6 @@ use std::fs;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
 
 use aether_types::ScreenshotItem;
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, RgbImage};
@@ -42,14 +41,10 @@ pub enum ThumbSize {
     Card,
     /// Hub Captures hero (748×421).
     Hero,
-    /// Dock stack tile (48×48).
-    Dock,
     /// Bar pill (28×18).
     Pill,
     /// Capture pop-up (256×144).
     Popup,
-    /// Quick Captures popover tile (152×86).
-    Quick,
     /// Legacy 160×90.
     Legacy,
 }
@@ -59,10 +54,8 @@ impl ThumbSize {
         match self {
             Self::Card => (368, 207),
             Self::Hero => (748, 421),
-            Self::Dock => (48, 48),
             Self::Pill => (28, 18),
             Self::Popup => (256, 144),
-            Self::Quick => (152, 86),
             Self::Legacy => (THUMB_W, THUMB_H),
         }
     }
@@ -131,10 +124,6 @@ impl Default for ScreenshotStore {
     }
 }
 
-fn mtime_secs(md: &fs::Metadata) -> u64 {
-    md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
-}
-
 impl ScreenshotStore {
     pub fn new() -> Self {
         Self::default()
@@ -172,19 +161,6 @@ impl ScreenshotStore {
         Some(t)
     }
 
-    /// Aspect-preserved thumbnail scaled to fit within `(max_w, max_h)` WITHOUT baked transparent
-    /// letterboxing (for `Cmd::BitmapCover` cards — zero dark pillars and zero portrait squashing).
-    pub fn thumbnail_natural(&mut self, path: &Path, mtime: u64, max_w: u32, max_h: u32) -> Option<Thumb> {
-        let (mw, mh) = (max_w.max(16), max_h.max(16));
-        let key = (format!("nat:{}", path.to_string_lossy()), mtime, (mw, mh));
-        if let Some(t) = self.cache.get(&key) {
-            return Some(t);
-        }
-        let t = make_thumb_natural(path, mw, mh)?;
-        self.cache.insert(key, t.clone());
-        Some(t)
-    }
-
     fn item_for(&mut self, p: &Path, mtime: u64, size: u64) -> ScreenshotItem {
         let (tw, th) = self.size.px(self.dpi_scale);
         let thumb = self
@@ -201,32 +177,10 @@ impl ScreenshotStore {
         }
     }
 
-    /// Rescans `dir` (empty = `FOLDERID_Screenshots`) for the newest images; decodes only
+    /// Shows the newest images among `files` (path, changed in Unix seconds, size); decodes only
     /// new/changed files.
-    pub fn refresh(&mut self, dir: &str) -> &[ScreenshotItem] {
-        let dir = if dir.trim().is_empty() {
-            resolve_screenshots_dir().unwrap_or_default()
-        } else {
-            PathBuf::from(dir)
-        };
-        let mut files: Vec<(PathBuf, u64, u64)> = Vec::new();
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if !is_image(&p) {
-                    continue;
-                }
-                // FindNextFileW data: no extra open per file.
-                let Ok(md) = e.metadata() else { continue };
-                if md.is_file() {
-                    files.push((p, mtime_secs(&md), md.len()));
-                }
-            }
-        }
-        self.set_items(files)
-    }
-
-    fn set_items(&mut self, mut files: Vec<(PathBuf, u64, u64)>) -> &[ScreenshotItem] {
+    pub fn refresh(&mut self, mut files: Vec<(PathBuf, u64, u64)>) -> &[ScreenshotItem] {
+        files.retain(|(p, ..)| is_image(p));
         files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         files.truncate(MAX_ITEMS);
         self.items = files.into_iter().map(|(p, mtime, size)| self.item_for(&p, mtime, size)).collect();
@@ -269,49 +223,6 @@ fn make_thumb_sized(p: &Path, w: u32, h: u32) -> Option<Thumb> {
     }
     let img = image::open(p).ok()?;
     Some(fit_bgra(&img, w, h))
-}
-
-/// Shell thumbnail first, `image` decode fallback (images only), keeping natural aspect ratio
-/// without baked transparent letterboxing so `BitmapCover` fills cards cleanly.
-fn make_thumb_natural(p: &Path, max_w: u32, max_h: u32) -> Option<Thumb> {
-    if let Some(t) = shell_thumb_natural(p, max_w, max_h) {
-        return Some(t);
-    }
-    if !is_image(p) {
-        return None;
-    }
-    let img = image::open(p).ok()?;
-    Some(natural_bgra(&img, max_w, max_h))
-}
-
-/// `IShellItemImageFactory::GetImage` keeping the bitmap's natural aspect dimensions.
-fn shell_thumb_natural(p: &Path, max_w: u32, max_h: u32) -> Option<Thumb> {
-    let _com = ComScope::enter();
-    let wide = HSTRING::from(p.as_os_str());
-    // SAFETY: COM calls with valid arguments; HBITMAP is deleted after pixel readback.
-    unsafe {
-        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None::<&IBindCtx>).ok()?;
-        let edge = max_w.max(max_h) as i32;
-        let flags = SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY;
-        let hbmp = factory.GetImage(SIZE { cx: edge, cy: edge }, flags).ok()?;
-        let out = hbitmap_bgra(hbmp);
-        let _ = DeleteObject(hbmp.into());
-        let (bw, bh, px) = out?;
-        Some((bw, bh, px.into()))
-    }
-}
-
-/// Aspect-preserving premultiplied BGRA thumbnail without transparent padding.
-pub(crate) fn natural_bgra(img: &DynamicImage, max_w: u32, max_h: u32) -> Thumb {
-    let small = img.thumbnail(max_w, max_h).to_rgba8();
-    let (w, h) = small.dimensions();
-    let mut out = Vec::with_capacity((w * h * 4) as usize);
-    for px in small.pixels() {
-        let [r, g, b, a] = px.0;
-        let pm = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
-        out.extend_from_slice(&[pm(b), pm(g), pm(r), a]);
-    }
-    (w, h, out.into())
 }
 
 /// Balanced COM initialisation for shell calls on threads that may not have COM yet.
@@ -557,7 +468,9 @@ pub fn convert_to_jpg(path: &str) -> Result<String, String> {
             Err(e) => return Err(format!("create {}: {e}", out.display())),
         };
         let mut bw = BufWriter::new(file);
-        if let Err(e) = JpegEncoder::new_with_quality(&mut bw, 92).encode_image(&rgb) {
+        let encoded = JpegEncoder::new_with_quality(&mut bw, 92).encode_image(&rgb).map_err(|e| e.to_string());
+        // Dropping the buffer would hide a full disk.
+        if let Err(e) = encoded.and_then(|()| std::io::Write::flush(&mut bw).map_err(|e| e.to_string())) {
             drop(bw);
             let _ = fs::remove_file(&out);
             return Err(format!("encode jpeg: {e}"));
@@ -620,11 +533,8 @@ mod tests {
     fn thumb_sizes_scale_with_dpi() {
         assert_eq!(ThumbSize::Card.px(1.0), (368, 207));
         assert_eq!(ThumbSize::Hero.px(1.5), (1122, 632));
-        assert_eq!(ThumbSize::Dock.px(2.0), (96, 96));
         assert_eq!(ThumbSize::Pill.px(1.25), (35, 23));
         assert_eq!(ThumbSize::Popup.px(f32::NAN), (256, 144));
-        assert_eq!(ThumbSize::Quick.px(1.0), (152, 86));
-        assert_eq!(ThumbSize::Quick.px(1.5), (228, 129));
     }
 
     #[test]
@@ -666,15 +576,17 @@ mod tests {
     #[test]
     fn refresh_lists_newest_images_only() {
         let d = tmpdir("scan");
+        let mut files = vec![(d.join("clip.mp4"), 99, 1)];
         for i in 0..14 {
-            RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255])).save(d.join(format!("s{i}.png"))).unwrap();
+            let p = d.join(format!("s{i}.png"));
+            RgbaImage::from_pixel(8, 8, Rgba([1, 2, 3, 255])).save(&p).unwrap();
+            files.push((p, i, 1));
         }
-        fs::write(d.join("notes.txt"), "x").unwrap();
         let mut s = ScreenshotStore::new();
-        let items = s.refresh(d.to_str().unwrap());
-        assert_eq!(items.len(), MAX_ITEMS);
+        let items = s.refresh(files);
+        assert_eq!((items.len(), items[0].name.as_str()), (MAX_ITEMS, "s13.png"));
         assert!(items.iter().all(|i| i.name.ends_with(".png") && i.thumb_bgra.len() == 160 * 90 * 4));
-        assert!(s.refresh("Z:\\definitely\\missing").is_empty());
+        assert!(s.refresh(Vec::new()).is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 }

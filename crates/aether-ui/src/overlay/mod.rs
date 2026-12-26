@@ -13,6 +13,8 @@ pub mod osd;
 pub mod popover;
 pub mod toast;
 pub mod tooltip;
+pub mod joint;
+mod unfold;
 
 pub use capture_card::{
     build_capture_card_scene, place_card, Anchor, CardAction, CaptureCard, CaptureCardHost, CaptureKind, CardHit,
@@ -58,6 +60,57 @@ pub(crate) const POPUP_MS: u64 = 120;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// One-shot wake timer of an overlay window ([`OverlayWindow::wake_after`]).
 const WAKE_TIMER_ID: usize = 0xAE71;
+/// Looks for presses outside an open popup ([`OverlayWindow::watch_presses`]).
+const PRESS_TIMER_ID: usize = 0xAE72;
+/// Interval of that look. A press shorter than this still counts: Windows remembers it.
+pub const PRESS_POLL_MS: u32 = 16;
+
+/// Notices mouse presses anywhere on screen without taking them from the window they go to.
+///
+/// Losing the foreground closes a popup in most cases, but not when it never got the foreground,
+/// or when the press lands on a window that does not take it (the bar, the Dock, the desktop).
+#[derive(Debug, Default)]
+pub struct PressWatch(Cell<bool>);
+
+impl PressWatch {
+    /// Starts over: a button that is down now (a click or a drag that opened the popup) is not a press.
+    pub fn arm(&self) {
+        self.0.set(Self::down().0);
+    }
+
+    /// `(held now, pressed since the last look)`.
+    fn down() -> (bool, bool) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().fold((false, false), |(held, since), k| {
+            // SAFETY: plain key state query.
+            let v = unsafe { GetAsyncKeyState(i32::from(k.0)) };
+            (held | (v < 0), since | (v & 1 != 0))
+        })
+    }
+
+    /// The window under a press that started since the last look.
+    pub fn pressed(&self) -> Option<HWND> {
+        let (held, since) = Self::down();
+        let before = self.0.replace(held);
+        if before || !(held || since) {
+            return None;
+        }
+        let mut p = windows::Win32::Foundation::POINT::default();
+        // SAFETY: plain queries into a sized local.
+        unsafe {
+            GetCursorPos(&mut p).ok()?;
+            Some(WindowFromPoint(p))
+        }
+    }
+}
+
+/// The bar and the Dock answer presses themselves: the button a panel hangs from closes it.
+fn is_frame_window(hwnd: HWND) -> bool {
+    let mut cls = [0u16; 24];
+    // SAFETY: bounded buffer.
+    let n = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
+    matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "AetherShellBar" | "AetherShellDock")
+}
 
 thread_local! {
     static THREAD_GFX: RefCell<Option<Rc<Gfx>>> = const { RefCell::new(None) };
@@ -250,6 +303,9 @@ struct OverlayShared {
     cap: Cell<RateCap>,
     /// `dt` of the latest paced frame, in seconds.
     last_dt: Cell<f32>,
+    presses: PressWatch,
+    /// Presses on the bar and the Dock are theirs to answer.
+    frame_answers: Cell<bool>,
 }
 
 impl OverlayShared {
@@ -317,6 +373,8 @@ impl OverlayWindow {
                 frames: RefCell::new(None),
                 cap: Cell::new(RateCap::Monitor),
                 last_dt: Cell::new(0.0),
+                presses: PressWatch::default(),
+                frame_answers: Cell::new(false),
             }),
         }
     }
@@ -554,6 +612,38 @@ impl OverlayWindow {
         }
     }
 
+    /// Shows on top without activating anything.
+    pub(crate) fn show_passive(&self) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: `hwnd` is owned by `self`.
+            unsafe {
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+    }
+
+    /// Reports a press outside this window as [`OverlayEvent::Dismiss`] until it hides. With
+    /// `frame_answers`, presses on the bar and the Dock are left to them.
+    pub(crate) fn watch_presses(&self, frame_answers: bool) {
+        if let Some(hwnd) = self.hwnd() {
+            self.shared.presses.arm();
+            self.shared.frame_answers.set(frame_answers);
+            // SAFETY: timer on our own window; handled by `overlay_wndproc`.
+            unsafe {
+                SetTimer(Some(hwnd), PRESS_TIMER_ID, PRESS_POLL_MS, None);
+            }
+        }
+    }
+
+    pub(crate) fn stop_watching(&self) {
+        if let Some(hwnd) = self.hwnd() {
+            // SAFETY: our own window's timer; a missing timer only fails.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), PRESS_TIMER_ID);
+            }
+        }
+    }
+
     pub(crate) fn is_shown(&self) -> bool {
         // SAFETY: plain query on our own window.
         self.hwnd().is_some_and(|h| unsafe { IsWindowVisible(h) }.as_bool())
@@ -565,6 +655,7 @@ impl OverlayWindow {
         self.cancel_transit();
         self.stop_frames();
         self.cancel_wake();
+        self.stop_watching();
         if let Some(hwnd) = self.hwnd() {
             // SAFETY: `hwnd` is owned by `self`.
             unsafe {
@@ -630,16 +721,19 @@ fn lparam_point(lp: LPARAM) -> (i32, i32) {
 
 unsafe fn is_own_overlay(hwnd: HWND) -> bool {
     let mut pid = 0u32;
+    // SAFETY: valid out-buffer; a stale window makes the call fail.
     let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if pid != std::process::id() {
         return false;
     }
     let mut cls = [0u16; 32];
+    // SAFETY: valid out-buffer; a stale window makes the call fail.
     let n = unsafe { GetClassNameW(hwnd, &mut cls) } as usize;
     n > 0 && String::from_utf16_lossy(&cls[..n]) == "AetherUiOverlay"
 }
 
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: runs on the thread that owns the overlay, which clears the pointer before the value goes.
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const OverlayShared;
         // SAFETY: set by `ensure_created` to a live boxed value, zeroed before it is dropped.
@@ -648,6 +742,11 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
         };
         let (x, y) = lparam_point(lp);
         match msg {
+            WM_GETOBJECT => {
+                if let Some(r) = crate::uia::get_object(hwnd, wp, lp, || {}) {
+                    return r;
+                }
+            }
             WM_MOUSEACTIVATE if shared.kind != OverlayKind::Activating => {
                 return LRESULT(MA_NOACTIVATE as isize);
             }
@@ -686,15 +785,10 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 shared.sync_frames(hwnd);
                 return LRESULT(0);
             }
-            WM_TIMER if wp.0 == menu::OUTSIDE_TIMER => {
-                // A no-activate surface (Dock, bar or desktop) may never send WA_INACTIVE.
-                // Observe the press without capturing it or consuming the destination click.
-                use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON,VK_RBUTTON,VK_MBUTTON};
-                if [VK_LBUTTON,VK_RBUTTON,VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
-                    let mut p = windows::Win32::Foundation::POINT::default();
-                    let mut r = RECT::default();
-                    if GetCursorPos(&mut p).is_ok() && GetWindowRect(hwnd,&mut r).is_ok()
-                        && (p.x < r.left || p.x >= r.right || p.y < r.top || p.y >= r.bottom) {
+            WM_TIMER if wp.0 == PRESS_TIMER_ID => {
+                if let Some(at) = shared.presses.pressed() {
+                    let theirs = shared.frame_answers.get() && is_frame_window(at);
+                    if at != hwnd && !theirs && !is_own_overlay(at) {
                         shared.push(OverlayEvent::Dismiss);
                     }
                 }
@@ -796,7 +890,11 @@ pub(crate) fn popup_card<A>(c: &mut Canvas<A>, rect: Rect, border: u32) {
     } else { c.tokens.surface_hi };
     let bg = ThemePalette::with_alpha(surface, ((surface & 0xFF) as u8).max(0xF2));
     let (radius, width) = (c.tokens.corner_radius, c.tokens.border_width.max(1.0));
-    c.fill(rect, radius, bg);
+    if crate::frost::wanted(&c.tokens) {
+        c.frost(rect, radius, bg);
+    } else {
+        c.fill(rect, radius, bg);
+    }
     c.stroke(rect, radius, border, width);
 }
 

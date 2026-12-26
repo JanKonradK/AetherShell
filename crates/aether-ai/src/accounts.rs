@@ -61,6 +61,17 @@ struct AccountsFile {
     accounts: Vec<AiAccountConfig>,
 }
 
+/// The user listed at least one enabled account, in the config or in `ai_accounts.toml`. Only then is
+/// anything polled unasked.
+pub fn has_accounts(cfg: &Config) -> bool {
+    has_accounts_at(cfg, &accounts_file_path())
+}
+
+fn has_accounts_at(cfg: &Config, file: &Path) -> bool {
+    let on = |list: &[AiAccountConfig]| list.iter().any(|a| a.enabled);
+    on(&cfg.ai_accounts) || load_accounts(file).is_ok_and(|a| on(&a))
+}
+
 /// Path of the optional extra accounts file.
 pub fn accounts_file_path() -> PathBuf {
     Config::app_dir().join("ai_accounts.toml")
@@ -149,6 +160,14 @@ mod tests {
     fn load_missing_and_invalid() {
         let dir = TempDir::new();
         assert!(load_accounts(&dir.path().join("none.toml")).unwrap().is_empty());
+        assert!(!has_accounts_at(&Config::default(), &dir.path().join("none.toml")));
+        let one = |on: bool| format!("[[accounts]]\nlabel = \"A\"\nprovider = \"claude\"\nsource = \"claude_o_auth\"\nenabled = {on}\n");
+        for on in [true, false] {
+            let file = dir.path().join(format!("{on}.toml"));
+            std::fs::write(&file, one(on)).unwrap();
+            assert_eq!(load_accounts(&file).unwrap().len(), 1);
+            assert_eq!(has_accounts_at(&Config::default(), &file), on);
+        }
         let bad = dir.write("bad.toml", "token = SECRET");
         assert!(!load_accounts(&bad).unwrap_err().contains("SECRET"));
     }

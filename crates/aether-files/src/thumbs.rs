@@ -10,8 +10,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 use windows::core::{HSTRING, PCWSTR};
@@ -24,7 +25,7 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    SIIGBF_RESIZETOFIT, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, PostMessageW, HICON, ICONINFO};
 
@@ -36,6 +37,8 @@ pub const WORKERS: usize = 2;
 pub const PX_BUCKETS: [u32; 9] = [32, 48, 64, 96, 128, 192, 256, 384, 512];
 /// Queued (not started) jobs beyond this drop the oldest.
 pub const MAX_QUEUED: usize = 1024;
+/// Idle duration after which a thumbnail worker exits cleanly and releases its STA COM apartment.
+const WORKER_IDLE_EXIT: Duration = Duration::from_secs(20);
 
 /// Round a requested edge in device pixels up to the nearest [`PX_BUCKETS`] entry.
 pub fn px_bucket(px: u32) -> u32 {
@@ -191,6 +194,8 @@ struct Queue {
     jobs: VecDeque<Job>,
     queued: HashSet<ThumbKey>,
     in_flight: HashSet<ThumbKey>,
+    active_workers: usize,
+    next_worker_id: u64,
 }
 
 struct Shared {
@@ -200,21 +205,29 @@ struct Shared {
     gen: AtomicU64,
     shutdown: AtomicBool,
     notify: Option<ThumbNotify>,
+    idle_exit: Duration,
 }
 
-/// Thumbnail service: [`WORKERS`] STA threads, a shared LRU and a result channel.
+/// Thumbnail service: up to [`WORKERS`] lazy, idle-exiting STA threads, a shared LRU and a bounded
+/// result channel.
 pub struct ThumbService {
     shared: Arc<Shared>,
+    tx: SyncSender<ThumbResult>,
     rx: Receiver<ThumbResult>,
 }
 
 impl ThumbService {
-    /// Starts the workers. `notify` is posted after every result.
+    /// Creates a lazy thumbnail service (0 threads until the first request). `notify` is posted
+    /// after every result.
     pub fn new(notify: Option<ThumbNotify>) -> Self {
         Self::with_budget(notify, CACHE_BUDGET_BYTES)
     }
 
     pub fn with_budget(notify: Option<ThumbNotify>, budget: usize) -> Self {
+        Self::with_budget_and_idle(notify, budget, WORKER_IDLE_EXIT)
+    }
+
+    fn with_budget_and_idle(notify: Option<ThumbNotify>, budget: usize, idle_exit: Duration) -> Self {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
             ready: Condvar::new(),
@@ -222,13 +235,39 @@ impl ThumbService {
             gen: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             notify,
+            idle_exit,
         });
-        let (tx, rx) = mpsc::channel();
-        for i in 0..WORKERS {
-            let (shared, tx) = (shared.clone(), tx.clone());
-            let _ = std::thread::Builder::new().name(format!("aether-thumbs-{i}")).spawn(move || worker(&shared, &tx));
+        let (tx, rx) = mpsc::sync_channel(MAX_QUEUED);
+        Self { shared, tx, rx }
+    }
+
+    /// Number of currently live STA worker threads (0 at rest).
+    pub fn active_workers(&self) -> usize {
+        self.shared.queue.lock().active_workers
+    }
+
+    fn maybe_spawn_worker(&self, q: &mut Queue) {
+        if self.shared.shutdown.load(Ordering::Acquire) || q.active_workers >= WORKERS {
+            return;
         }
-        Self { shared, rx }
+        // Only spawn an additional worker when backlog exceeds idle capacity.
+        let busy = q.in_flight.len();
+        let wanted = (busy + q.jobs.len()).min(WORKERS);
+        if q.active_workers >= wanted {
+            return;
+        }
+        let id = q.next_worker_id;
+        q.next_worker_id = q.next_worker_id.wrapping_add(1);
+        q.active_workers += 1;
+        let (shared, tx) = (self.shared.clone(), self.tx.clone());
+        let ok = std::thread::Builder::new()
+            .name(format!("aether-thumbs-{}", id % WORKERS as u64))
+            .stack_size(512 * 1024)
+            .spawn(move || worker(&shared, &tx))
+            .is_ok();
+        if !ok {
+            q.active_workers = q.active_workers.saturating_sub(1);
+        }
     }
 
     /// Current generation (stamped on new requests).
@@ -263,6 +302,7 @@ impl ThumbService {
                 q.queued.remove(&old.key);
             }
         }
+        self.maybe_spawn_worker(&mut q);
         drop(q);
         self.shared.ready.notify_one();
         None
@@ -319,13 +359,14 @@ impl Drop for Sta {
     }
 }
 
-fn worker(shared: &Shared, tx: &Sender<ThumbResult>) {
+fn worker(shared: &Shared, tx: &SyncSender<ThumbResult>) {
     let _sta = Sta::enter();
     loop {
         let job = {
             let mut q = shared.queue.lock();
             loop {
                 if shared.shutdown.load(Ordering::Acquire) {
+                    q.active_workers = q.active_workers.saturating_sub(1);
                     return;
                 }
                 if let Some(job) = q.jobs.pop_front() {
@@ -336,7 +377,12 @@ fn worker(shared: &Shared, tx: &Sender<ThumbResult>) {
                     q.in_flight.insert(job.key.clone());
                     break job;
                 }
-                shared.ready.wait(&mut q);
+                if shared.ready.wait_for(&mut q, shared.idle_exit).timed_out()
+                    && q.jobs.is_empty()
+                {
+                    q.active_workers = q.active_workers.saturating_sub(1);
+                    return;
+                }
             }
         };
         let thumb = make_thumb(&job.key.path, job.key.px_bucket);
@@ -345,8 +391,13 @@ fn worker(shared: &Shared, tx: &Sender<ThumbResult>) {
         }
         shared.queue.lock().in_flight.remove(&job.key);
         let gen = job.gen;
-        if tx.send(ThumbResult { key: job.key, gen, thumb }).is_err() {
-            return;
+        match tx.try_send(ThumbResult { key: job.key, gen, thumb }) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                let mut q = shared.queue.lock();
+                q.active_workers = q.active_workers.saturating_sub(1);
+                return;
+            }
         }
         if let Some((hwnd, msg)) = shared.notify {
             // SAFETY: posting to a caller-supplied window; a stale handle only fails.
@@ -359,22 +410,39 @@ fn worker(shared: &Shared, tx: &Sender<ThumbResult>) {
 
 /// Content thumbnail at most `px × px`, else the file-type icon. Needs COM on this thread.
 pub fn make_thumb(path: &Path, px: u32) -> Option<Thumb> {
-    shell_thumbnail(path, px).or_else(|| file_icon(path))
+    // A picture of a file that is only in the cloud would download it.
+    let picture = if in_cloud(path) { None } else { shell_image(path, px, false) };
+    picture.or_else(|| shell_image(path, px, true)).or_else(|| file_icon(path))
 }
 
-/// `IShellItemImageFactory::GetImage(SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT)`.
+/// Whether the content of `path` is not on this PC (an online-only OneDrive file).
+fn in_cloud(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0)
+}
+
+/// Content thumbnail of `path`, never an icon.
 pub fn shell_thumbnail(path: &Path, px: u32) -> Option<Thumb> {
+    shell_image(path, px, false)
+}
+
+/// `IShellItemImageFactory::GetImage`: the content thumbnail, or the file-type icon at that size.
+fn shell_image(path: &Path, px: u32, icon: bool) -> Option<Thumb> {
+    let what = if icon { SIIGBF_ICONONLY } else { SIIGBF_THUMBNAILONLY };
     let px = px.clamp(16, 1024) as i32;
     let wide = HSTRING::from(path.as_os_str());
     // SAFETY: COM calls with valid arguments on a COM-initialised thread; the HBITMAP is owned
     // here and deleted after conversion.
     unsafe {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None::<&IBindCtx>).ok()?;
-        let hbmp = factory.GetImage(SIZE { cx: px, cy: px }, SIIGBF_THUMBNAILONLY | SIIGBF_RESIZETOFIT).ok()?;
+        let hbmp = factory.GetImage(SIZE { cx: px, cy: px }, what | SIIGBF_RESIZETOFIT).ok()?;
         let out = hbitmap_bgra(hbmp);
         let _ = DeleteObject(hbmp.into());
         let (width, height, bgra) = out?;
-        Some(Thumb { width, height, bgra: bgra.into(), is_icon: false })
+        Some(Thumb { width, height, bgra: bgra.into(), is_icon: icon })
     }
 }
 
@@ -584,6 +652,33 @@ mod tests {
         // Stale generations are dropped before work.
         let _ = svc.request(&dir.join("other.txt"), 1, 1, 48);
         svc.bump_generation();
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn service_is_lazy_and_idle_exits_cleanly() {
+        let dir = std::env::temp_dir().join(format!("aether-thumbs-idle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("one.txt");
+        let f2 = dir.join("two.txt");
+        std::fs::write(&f1, b"a").unwrap();
+        std::fs::write(&f2, b"b").unwrap();
+
+        let svc = ThumbService::with_budget_and_idle(None, CACHE_BUDGET_BYTES, Duration::from_millis(80));
+        assert_eq!(svc.active_workers(), 0, "no threads at construction");
+        assert_eq!(svc.request(&f1, 1, 1, 48), None);
+        let _ = svc.recv_timeout(Duration::from_secs(15)).expect("first thumb");
+        // Wait for the worker to idle-exit and release its STA apartment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while svc.active_workers() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(svc.active_workers(), 0, "worker must exit after idle timeout");
+        // A later request spawns cleanly again.
+        assert_eq!(svc.request(&f2, 2, 1, 48), None);
+        let res = svc.recv_timeout(Duration::from_secs(15)).expect("second thumb after respawn");
+        assert_eq!(res.key, ThumbKey::new(&f2, 2, 1, 48));
         drop(svc);
         let _ = std::fs::remove_dir_all(&dir);
     }

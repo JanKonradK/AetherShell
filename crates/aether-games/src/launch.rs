@@ -952,6 +952,7 @@ mod tests {
         let mut token = HANDLE::default();
         let mut e = TOKEN_ELEVATION::default();
         let mut len = 0;
+        // SAFETY: reads this process's token elevation into a local out-struct and always closes the handle.
         unsafe {
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
                 return false;

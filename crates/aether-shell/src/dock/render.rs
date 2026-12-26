@@ -10,24 +10,18 @@ use std::hash::{Hash, Hasher};
 
 use aether_types::{DesignTokens, ThemePalette};
 use aether_ui::icons::CachedIcon;
-use aether_ui::scene::{mix, Align, BitmapData, Canvas, Cmd, FontRole, Rect};
-use aether_ui::AuraFrame;
+use aether_ui::scene::{Align, BitmapData, Canvas, Cmd, FontRole, Rect};
+
+use crate::folders::Mark;
 
 use super::activity::Sound;
-use super::layout::{DockGeom, IND_R, LABEL_R, MARGIN};
+use super::layout::{DockGeom, LABEL_R, LIFT, MARGIN};
+use super::ring::{RingView, GLOW, RING};
 use super::state::TileKey;
-
-/// Extra room around a tile for its luminous aura (rim + softened bloom), in DIP.
-pub const AURA_PAD: f32 = 6.0;
-/// The Dock aura blooms at this share of a full surface bloom, so it stays inside [`AURA_PAD`].
-pub const AURA_BLOOM_SCALE: f32 = 0.3;
 
 /// Unseen badge: a rounded rect (never a circle).
 pub const BADGE_H: f32 = 16.0;
 pub const BADGE_R: f32 = 6.0;
-/// Length of a further window's indicator pip, and the gap between pips.
-pub const PIP: f32 = 4.0;
-pub const PIP_GAP: f32 = 3.0;
 /// Width of the rim that separates a badge or mark from the icon under it.
 pub const MARK_RIM: f32 = 1.5;
 /// Scale lost at a full press.
@@ -37,9 +31,6 @@ pub const PRESS_SQUISH: f32 = 0.08;
 /// spread and the layout never animates; text is never scaled.
 pub const MAG_PEAK: f32 = 1.15;
 pub const MAG_NEIGHBOR: f32 = 1.06;
-/// Strength of the plate behind the active app, and behind one asking for attention.
-pub const ACTIVE_FILL: u8 = 0x1C;
-pub const ATTENTION_FILL: u8 = 0x38;
 /// Opacity of a tile being dragged, and of a pinned tile pulled out far enough to be removed.
 pub const DRAG_ALPHA: f32 = 0.92;
 pub const REMOVE_ALPHA: f32 = 0.5;
@@ -94,10 +85,8 @@ pub enum TileArt {
     Placeholder,
     Monogram { initial: char, color: u32 },
     Glyph { glyph: &'static str, ink: u32 },
-    /// Screenshots: a pile topped by the newest capture.
-    Pile(Option<CachedIcon>),
-    /// A folder with an arrow into it.
-    Downloads,
+    /// A folder, by what tells it apart.
+    Folder(Mark),
 }
 
 impl TileArt {
@@ -107,8 +96,7 @@ impl TileArt {
             Self::Placeholder => 2u8.hash(h),
             Self::Monogram { initial, color } => (3u8, initial, color).hash(h),
             Self::Glyph { glyph, ink } => (4u8, glyph, ink).hash(h),
-            Self::Pile(i) => (5u8, i.as_ref().map(|i| i.id)).hash(h),
-            Self::Downloads => 6u8.hash(h),
+            Self::Folder(m) => (5u8, m).hash(h),
         }
     }
 }
@@ -126,28 +114,19 @@ pub struct TileView {
     pub scale: f32,
     /// Hover magnification (`1..=MAG_PEAK`) of the fill and icon only.
     pub magnify: f32,
-    /// Hover feedback stays visible even when the user turns off zoom.
-    pub wash: f32,
     pub alpha: f32,
     pub art: TileArt,
     /// Dark icon on a dark theme: a subtle `pill_bg` squircle behind it.
     pub plate: bool,
-    /// Plate behind the active app, or one asking for attention (`0` = none).
-    pub fill: u32,
-    /// Running indicator `(width, color)`.
-    pub indicator: Option<(f32, u32)>,
-    /// Open window count (`0` = not running, `1` = single bar, `2+` = stacked multi-window pips).
-    pub window_count: u8,
+    /// Ring around the icon: open, active, asking for attention, or under the pointer or keyboard.
+    pub ring: Option<RingView>,
+    pub running: bool,
     /// Optional compact inline label drawn beneath the icon when `dock.show_labels` is enabled.
     pub inline_label: Option<std::sync::Arc<str>>,
     pub badge: u32,
     pub sound: Option<Sound>,
     /// Digit of the Win+1..9 shortcut, while Win is held.
     pub digit: Option<u8>,
-    /// Keyboard focus ring.
-    pub selected: bool,
-    /// Luminous aura on launch / activation (`intensity == 0` draws nothing).
-    pub aura: AuraFrame,
 }
 
 impl TileView {
@@ -155,24 +134,21 @@ impl TileView {
     pub fn sig(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.key.hash(&mut h);
-        for v in [self.main, self.lift, self.scale, self.magnify, self.wash, self.alpha] {
+        for v in [self.main, self.lift, self.scale, self.magnify, self.alpha] {
             ((v * 64.0).round() as i32).hash(&mut h);
         }
         self.art.sig(&mut h);
-        (self.plate, self.fill, self.badge, self.sound, self.digit, self.selected, self.window_count).hash(&mut h);
+        (self.plate, self.running, self.badge, self.sound, self.digit).hash(&mut h);
         self.inline_label.hash(&mut h);
-        self.indicator.map(|(w, c)| (((w * 64.0).round()) as i32, c)).hash(&mut h);
-        for v in [self.aura.intensity, self.aura.angle_deg, self.aura.bloom] {
-            ((v * 256.0).round() as i32).hash(&mut h);
-        }
+        self.ring.as_ref().map(RingView::sig).hash(&mut h);
         h.finish()
     }
 
     /// Everything this tile may paint this frame: its slot column from the screen edge to past
-    /// the lifted icon, badge and aura.
+    /// the lifted icon, its badge and the glow of its ring.
     pub fn bounds(&self, g: &DockGeom) -> Rect {
-        let pad = 4.0 + AURA_PAD;
-        g.place(0.0, self.main - pad, MARGIN + g.thick + self.lift.max(0.0) + 8.0 + AURA_PAD, g.slot() + 2.0 * pad)
+        let pad = GLOW + RING;
+        g.place(0.0, self.main - pad, MARGIN + g.thick + self.lift.max(0.0) + pad, g.slot() + 2.0 * pad)
     }
 }
 
@@ -219,8 +195,14 @@ pub fn build(
     }
     let r = surface_radius(tokens, g);
     let hearth = tokens.theme == aether_types::ThemeName::Hearth;
-    if g.flush {
+    let glass = aether_ui::frost::wanted(tokens);
+    if g.flush && glass {
+        c.frost(g.body, 0.0, pal.bar_bg | 0xFF);
+    } else if g.flush {
         c.fill(g.body, 0.0, pal.bar_bg | 0xFF);
+    } else if glass {
+        c.frost(g.body, r, pal.panel_bg | 0xFF);
+        c.stroke(g.body, r, pal.border, 1.0);
     } else if hearth {
         c.fill(g.body, r, pal.panel_bg);
         let rim = |a| ThemePalette::with_alpha(pal.text, a);
@@ -228,6 +210,9 @@ pub fn build(
     } else {
         c.fill(g.body, r, ThemePalette::with_alpha(pal.panel_bg, 0xF0));
         c.stroke(g.body, r, ThemePalette::with_alpha(pal.border, 0x60), 1.0);
+    }
+    if let Some((cell, corner)) = g.joint() {
+        c.fillet(cell, corner, pal.bar_bg | 0xFF);
     }
     for s in &g.seps {
         c.fill(g.separator_rect(*s), 0.0, ThemePalette::with_alpha(pal.border, 0x80));
@@ -258,57 +243,77 @@ pub fn build(
     c
 }
 
+/// Corner radius of a tile's artwork.
+pub fn icon_radius(g: &DockGeom) -> f32 {
+    (g.icon * 0.30).round()
+}
+
+/// The artwork a ring traces; `None` when the tile shows a rounded square.
+pub fn traced(art: &TileArt, plate: bool) -> Option<&CachedIcon> {
+    match art {
+        TileArt::Icon(i) if !plate && !super::ring::fills_square(i) => Some(i),
+        _ => None,
+    }
+}
+
+fn draw_ring(c: &mut Canvas<TileKey>, ir: Rect, ring: &RingView) {
+    match ring {
+        RingView::Still { pad, bitmap } => c.push(Cmd::Bitmap { rect: ir.inset(-pad, -pad), bitmap: bitmap.clone() }),
+        RingView::Turning { pad, slot, gen, bitmap } => c.bitmap_live(ir.inset(-pad, -pad), None, *slot, *gen, bitmap.clone()),
+    }
+}
+
+/// `r` moved inside a flush strip, so a mark on an icon's corner is never cut off.
+fn kept(g: &DockGeom, r: Rect) -> Rect {
+    if !g.flush {
+        return r;
+    }
+    let (lo, hi) = (g.body.x + MARK_RIM, g.body.right() - MARK_RIM - r.w);
+    Rect::new(r.x.clamp(lo, hi.max(lo)), r.y, r.w, r.h)
+}
+
 fn draw_tile(c: &mut Canvas<TileKey>, tokens: &DesignTokens, g: &DockGeom, t: &TileView) {
     let pal = c.pal;
     let ir = g.icon_rect(t.main, 0.0);
-    let icon_r = (g.icon * 0.30).round();
-    // A restrained wash follows the existing magnification spring. The slot,
-    // indicator and hit region remain at rest as the artwork lifts.
-    let hover = t.wash.clamp(0.0, 1.0);
-    let pad = super::layout::plate_pad(g.icon);
-    let plate = ir.inset(-pad, -pad);
-    if t.fill & 0xFF > 0 {
-        c.fill(plate, icon_r + pad, t.fill);
-    }
-    if hover > 0.01 && !t.selected {
-        if tokens.theme == aether_types::ThemeName::Hearth {
-            let glow = |a: f32| ThemePalette::with_alpha(pal.text, (hover * a) as u8);
-            c.grad(plate, icon_r + pad, glow(10.), glow(36.), true);
-        } else {
-            c.fill(plate, icon_r + pad, ThemePalette::with_alpha(pal.text, (hover * 22.0) as u8));
-        }
-    }
-    if t.selected {
-        aether_ui::widgets::focus_ring(c, ir, icon_r, pal.accent);
-    }
+    let icon_r = icon_radius(g);
     let scale = (t.scale * t.magnify).clamp(0.5, MAG_PEAK);
     let off = g.inward(t.lift);
     c.with_opacity(t.alpha, |c| {
+        if let Some(ring) = &t.ring {
+            // The glow stays inside the Dock; a tile hopping or dragged out of it takes its ring along.
+            let inside = t.lift <= LIFT;
+            if inside {
+                c.push(Cmd::PushClip(g.body));
+            }
+            c.with_transform(ir, scale, off, |c| draw_ring(c, ir, ring));
+            if inside {
+                c.push(Cmd::PopClip);
+            }
+        }
         c.with_transform(ir, scale, off, |c| {
             if t.plate {
                 c.fill(ir, icon_r, pal.pill_bg);
             }
-            draw_art(c, tokens, &t.art, ir, icon_r);
+            match traced(&t.art, false) {
+                Some(ic) => c.bitmap(ir, ic.id, ic.width, ic.height, ic.bgra.clone()),
+                None => draw_art(c, tokens, &t.art, ir, icon_r),
+            }
         });
         // Text never scales: the monogram letter, inline label and badge draw at 1:1.
         let moved = transformed(ir, ir, scale, off);
-        // Only while it blooms: at rest the plate and the indicator already mark the active app.
-        if t.aura.intensity > 0.0 && t.aura.bloom > 0.0 {
-            // Rim on the icon edge; the bloom is softened so it stays inside the tile bounds.
-            let aura = AuraFrame { bloom: t.aura.bloom * AURA_BLOOM_SCALE, ..t.aura };
-            let rect = moved.inset(1.0, 1.0);
-            let r = (icon_r * scale).min(0.4 * rect.w.min(rect.h));
-            aether_ui::widgets::draw_luminous_aura(c, rect, r, aura, true);
-        }
         if let TileArt::Monogram { initial, color } = &t.art {
             c.text(moved, initial.to_string(), FontRole::Title, *color, Align::Center);
+        }
+        if let TileArt::Folder(Mark::Letter(l)) = &t.art {
+            let role = if ir.w < 40.0 { FontRole::Tiny } else { FontRole::BodyBold };
+            c.text(Rect::new(moved.x, moved.y + moved.h * 0.34, moved.w, moved.h * 0.45), l.to_string(), role, pal.text, Align::Center);
         }
         // Marks stand clear of the artwork: a rim in the Dock's own color separates them.
         let rim = if g.flush { pal.bar_bg | 0xFF } else { ThemePalette::with_alpha(pal.panel_bg, 0xFF) };
         // While Win is held the digit is the only mark: next to an unread count it would read as one number.
         let (badge, sound) = if t.digit.is_some() { (0, None) } else { (t.badge, t.sound) };
         if let Some(sound) = sound {
-            let r = sound_rect(moved);
+            let r = kept(g, sound_rect(moved));
             c.fill(r.inset(-MARK_RIM, -MARK_RIM), CHIP_R + MARK_RIM, rim);
             c.fill(r, CHIP_R, tokens.surface_hi);
             let (glyph, ink) = match sound {
@@ -318,50 +323,24 @@ fn draw_tile(c: &mut Canvas<TileKey>, tokens: &DesignTokens, g: &DockGeom, t: &T
             c.text(r, glyph, FontRole::Icon, ink, Align::Center);
         }
         if let Some(d) = t.digit {
-            let r = digit_rect(moved);
+            let r = kept(g, digit_rect(moved));
             c.fill(r.inset(-MARK_RIM, -MARK_RIM), CHIP_R + MARK_RIM, rim);
             c.fill(r, CHIP_R, tokens.surface_hi);
             c.text(r, d.to_string(), FontRole::BodyBold, pal.text, Align::Center);
         }
         if let Some((b, text)) = badge_rect(moved, badge) {
+            let b = kept(g, b);
             c.fill(b.inset(-MARK_RIM, -MARK_RIM), BADGE_R + MARK_RIM, rim);
             c.fill(b, BADGE_R, pal.accent);
             c.text(b, text, FontRole::Small, tokens.on_accent, Align::Center);
         }
         if g.show_labels() {
             if let Some(lbl) = &t.inline_label {
-                let ink = if t.indicator.is_some() { pal.text } else { pal.muted };
+                let ink = if t.running { pal.text } else { pal.muted };
                 c.text(g.inline_label_rect(t.main), lbl.clone(), FontRole::Small, ink, Align::Center);
             }
         }
     });
-    if let Some((w, color)) = t.indicator.filter(|(w, _)| *w > 0.5) {
-        let start = t.main + g.slot() * 0.5;
-        for (at, len, first) in indicator_bars(w, t.window_count) {
-            c.fill(g.indicator_rect(start + at, len), IND_R, if first { color } else { ThemePalette::with_alpha(color, 0xA0) });
-        }
-    }
-}
-
-/// Indicator bars `(centre offset, length, main)` for a running app: one bar for one window, equal
-/// pips for up to three. The active app's first bar grows with `w` (8 at rest, 16 active).
-pub fn indicator_bars(w: f32, windows: u8) -> Vec<(f32, f32, bool)> {
-    use super::layout::{IND_ACTIVE, IND_INACTIVE};
-    let pips = windows.clamp(1, 3) as usize - 1;
-    if pips == 0 {
-        return vec![(0.0, w, true)];
-    }
-    let grow = ((w - IND_INACTIVE) / (IND_ACTIVE - IND_INACTIVE)).clamp(0.0, 1.0);
-    let lead = PIP + PIP * grow;
-    let total = lead + pips as f32 * (PIP + PIP_GAP);
-    let mut at = -total * 0.5;
-    let mut out = Vec::with_capacity(pips + 1);
-    for i in 0..=pips {
-        let len = if i == 0 { lead } else { PIP };
-        out.push((at + len * 0.5, len, i == 0 || grow == 0.0));
-        at += len + PIP_GAP;
-    }
-    out
 }
 
 fn draw_art(c: &mut Canvas<TileKey>, tokens: &DesignTokens, art: &TileArt, ir: Rect, icon_r: f32) {
@@ -383,42 +362,33 @@ fn draw_art(c: &mut Canvas<TileKey>, tokens: &DesignTokens, art: &TileArt, ir: R
                 c.text(ir, *glyph, FontRole::Icon, *ink, Align::Center);
             }
         }
-        TileArt::Pile(front) => {
-            let [back, mid, card] = pile_rects(ir);
-            let r = (ir.w * 0.09).round();
-            c.fill(back, r, ThemePalette::with_alpha(pal.text, 0x14));
-            c.fill(mid, r, ThemePalette::with_alpha(pal.text, 0x26));
-            match front {
-                Some(ic) => {
-                    let f = fit_rect(card, ic.width, ic.height);
-                    c.bitmap_rounded(f, r, BitmapData { key: ic.id, width: ic.width, height: ic.height, bgra: ic.bgra.clone() });
-                }
-                None => {
-                    c.fill(card, r, pal.pill_bg);
-                    c.text(card, super::state::StackKind::Screenshots.glyph(), FontRole::Icon, pal.muted, Align::Center);
-                }
-            }
+        TileArt::Folder(mark) => {
+            c.fill(ir, icon_r, pal.pill_bg);
+            draw_folder(c, ir, *mark);
         }
-        TileArt::Downloads => draw_downloads(c, tokens, ir),
     }
 }
 
-/// Downloads folder in the theme's accent: a solid shape, so it holds its own next to app icons.
-fn draw_downloads(c: &mut Canvas<TileKey>, tokens: &DesignTokens, ir: Rect) {
-    let s = ir.w;
-    let at = |x: f32, y: f32, w: f32, h: f32| Rect::new(ir.x + s * x, ir.y + s * y, s * w, s * h);
-    let accent = c.pal.accent | 0xFF;
-    let back = mix(accent, tokens.on_accent | 0xFF, 0.28);
-    c.fill(at(0.04, 0.12, 0.46, 0.30), s * 0.09, back);
-    c.fill(at(0.04, 0.21, 0.92, 0.50), s * 0.10, back);
-    c.fill(at(0.04, 0.30, 0.92, 0.58), s * 0.12, accent);
-    let ink = tokens.on_accent | 0xFF;
-    let w = (s * 0.075).max(2.0);
-    let (cx, tip) = (ir.x + s * 0.5, ir.y + s * 0.70);
-    let head = s * 0.115;
-    c.fill(Rect::new(cx - w * 0.5, ir.y + s * 0.42, w, tip - ir.y - s * 0.42), w * 0.4, ink);
-    for side in [-1.0, 1.0] {
-        c.line((cx + side * head, tip - head), (cx - side * w * 0.35, tip + w * 0.35), ink, w);
+/// A framed picture, an arrow into a tray, or a folder (its letter is drawn by `draw_tile`), in
+/// lines like the Snow mark.
+fn draw_folder(c: &mut Canvas<TileKey>, ir: Rect, mark: Mark) {
+    let ink = c.pal.text;
+    let w = (ir.w * 0.06).max(1.5);
+    let mut path = |points: &[(f32, f32)]| {
+        let at = |(x, y): (f32, f32)| (ir.x + ir.w * x, ir.y + ir.h * y);
+        points.windows(2).for_each(|p| c.line(at(p[0]), at(p[1]), ink, w));
+    };
+    match mark {
+        Mark::Picture => {
+            path(&[(0.22, 0.27), (0.78, 0.27), (0.78, 0.73), (0.22, 0.73), (0.22, 0.27)]);
+            path(&[(0.22, 0.66), (0.40, 0.46), (0.54, 0.61), (0.63, 0.52), (0.78, 0.67)]);
+        }
+        Mark::Arrow => {
+            path(&[(0.50, 0.22), (0.50, 0.58)]);
+            path(&[(0.34, 0.43), (0.50, 0.59), (0.66, 0.43)]);
+            path(&[(0.24, 0.62), (0.24, 0.77), (0.76, 0.77), (0.76, 0.62)]);
+        }
+        Mark::Letter(_) => path(&[(0.17, 0.25), (0.40, 0.25), (0.47, 0.34), (0.83, 0.34), (0.83, 0.79), (0.17, 0.79), (0.17, 0.25)]),
     }
 }
 
@@ -442,28 +412,12 @@ pub fn sound_rect(tile: Rect) -> Rect {
     Rect::new(tile.right() - CHIP + 5.0, tile.bottom() - CHIP + 3.0, CHIP, CHIP)
 }
 
-/// Screenshots pile inside a tile: back layer, middle layer, front card (offset up and right).
-pub fn pile_rects(tile: Rect) -> [Rect; 3] {
-    let card = Rect::new(tile.x + tile.w * 0.06, tile.y + tile.h * 0.26, tile.w * 0.80, tile.h * 0.54);
-    let shifted = |k: f32| Rect::new(card.x + tile.w * 0.05 * k, card.y - tile.h * 0.08 * k, card.w, card.h);
-    [shifted(2.0), shifted(1.0), card]
-}
-
-/// `w`×`h` fitted inside `r`, anchored bottom-left so the pile layers peek out top-right.
-pub fn fit_rect(r: Rect, w: u32, h: u32) -> Rect {
-    if w == 0 || h == 0 || r.h <= 0.0 {
-        return r;
-    }
-    let a = w as f32 / h as f32;
-    let (fw, fh) = if r.w / r.h > a { (r.h * a, r.h) } else { (r.w, r.w / a) };
-    Rect::new(r.x, r.bottom() - fh, fw, fh)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dock::layout::{compute, Screen, IND_ACTIVE, LIFT};
-    use crate::dock::state::{Section, StackKind, Tile};
+    use crate::dock::layout::{compute, Screen, LIFT};
+    use crate::dock::ring::{Look, Rings};
+    use crate::dock::state::{Section, Tile};
     use aether_types::DockPosition;
     use std::sync::Arc;
     use windows::Win32::Foundation::RECT;
@@ -472,13 +426,17 @@ mod tests {
         CachedIcon { id, width: 2, height: 2, bgra: Arc::from(vec![255u8; 16]) }
     }
 
+    fn ring_of(g: &DockGeom, art: &TileArt, active: f32, ink: u32) -> Option<RingView> {
+        let look = Look { ink, active, colors: aether_types::RingColors::Google, offset: 0 };
+        Some(Rings::default().view(traced(art, false), (g.icon * g.scale()).round() as u32, icon_radius(g), g.scale(), look))
+    }
+
     fn scene(pos: DockPosition) -> (DockGeom, Canvas<TileKey>) {
         let tiles = vec![
             Tile { key: TileKey::Apps, section: Section::Running, group: None, pinned: false },
             Tile { key: TileKey::App(1), section: Section::Running, group: Some(0), pinned: true },
             Tile { key: TileKey::App(2), section: Section::Running, group: Some(1), pinned: false },
-            Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, pinned: false },
-            Tile { key: TileKey::Stack(StackKind::Screenshots), section: Section::Utility, group: None, pinned: false },
+            Tile { key: TileKey::Folder(1), section: Section::Utility, group: None, pinned: false },
             Tile { key: TileKey::Trash, section: Section::Utility, group: None, pinned: false },
         ];
         let screen = Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 144, seam: false };
@@ -488,8 +446,7 @@ mod tests {
             TileArt::Glyph { glyph: GLYPH_APPS, ink: 1 },
             TileArt::Icon(icon(7)),
             TileArt::Monogram { initial: 'A', color: 3 },
-            TileArt::Downloads,
-            TileArt::Pile(Some(icon(11))),
+            TileArt::Folder(Mark::Picture),
             TileArt::Glyph { glyph: GLYPH_TRASH, ink: 2 },
         ];
         let views: Vec<TileView> = g
@@ -503,21 +460,16 @@ mod tests {
                 rest: *m,
                 lift: if i == 1 { LIFT } else { 0.0 },
                 scale: 1.0 - PRESS_SQUISH * f32::from(u8::from(i == 2)),
-                wash: if i == 1 { 1.0 } else { 0.0 },
                 magnify: if i == 1 { MAG_PEAK } else { 1.0 },
                 alpha: if i == 2 { DRAG_ALPHA } else { 1.0 },
+                ring: if i == 1 || i == 2 { ring_of(&g, &art, f32::from(u8::from(i == 1)), 0xFFFF_FFFF) } else { None },
+                running: i == 1 || i == 2,
                 art,
                 plate: i == 1,
-                fill: if i == 2 { 0xFFFF_FF1C } else { 0 },
-                indicator: (i == 1 || i == 2).then_some((IND_ACTIVE, 5)),
-                window_count: if i == 2 { 3 } else if i == 1 { 2 } else { 0 },
                 inline_label: None,
-                badge: if i == 4 { 3 } else { 0 },
+                badge: if i == 3 { 3 } else { 0 },
                 sound: (i == 1).then_some(Sound::Playing),
                 digit: (i == 2).then_some(9),
-                selected: i == 0,
-                // The lifted, magnified tile is mid-bloom (worst case for its bounds).
-                aura: if i == 1 { AuraFrame { intensity: 1.0, angle_deg: 40.0, bloom: 1.0 } } else { AuraFrame::default() },
             })
             .collect();
         let label = LabelView { rect: g.label_rect(g.tiles[1].1 + g.slot() * 0.5, 120.0), text: "Terminal".into(), alpha: 1.0 };
@@ -553,7 +505,9 @@ mod tests {
             for (i, section) in [(0, Section::Running), (2, Section::Running), (3, Section::Running), (1, Section::Pinned)] {
                 tiles.push(Tile { key: TileKey::App((i + 1) as _), section, group: Some(i), pinned: true });
             }
-            tiles.push(Tile { key: TileKey::Stack(StackKind::Downloads), section: Section::Utility, group: None, pinned: false });
+            for id in 0..3 {
+                tiles.push(Tile { key: TileKey::Folder(id), section: Section::Utility, group: None, pinned: false });
+            }
             if theme != ThemeName::Hearth {
                 tiles.push(Tile { key: TileKey::Trash, section: Section::Utility, group: None, pinned: false });
             }
@@ -571,18 +525,20 @@ mod tests {
                     }
                     None if i == 0 => (TileArt::Glyph { glyph: GLYPH_APPS, ink: p.text }, "Apps"),
                     None if t.key == TileKey::Trash => (TileArt::Glyph { glyph: GLYPH_TRASH, ink: p.muted }, "Trash"),
-                    None => (TileArt::Downloads, "Downloads"),
+                    None => match t.key {
+                        TileKey::Folder(0) => (TileArt::Folder(Mark::Picture), "Screenshots"),
+                        TileKey::Folder(1) => (TileArt::Folder(Mark::Arrow), "Downloads"),
+                        _ => (TileArt::Folder(Mark::Letter('W')), "Work"),
+                    },
                 };
                 let wash = if zoom > 0 { mag_falloff(i.abs_diff(3)) } else { 0. };
                 let open = t.group.is_some() && t.section == Section::Running;
+                let ring = if open { ring_of(&g, &art, f32::from(u8::from(i == 3)), ThemePalette::with_alpha(p.text, 0xDC)) } else { None };
                 TileView {
-                    key: t.key, main: *m, rest: *m, lift: if i == 3 && zoom > 0 { LIFT } else { 0. }, scale: 1.,
-                    wash, magnify: 1. + wash * zoom as f32 * 0.01, alpha: 1., art, plate: false, fill: if open && i == 3 { ThemePalette::with_alpha(p.text, ACTIVE_FILL) } else { 0 },
-                    indicator: open.then_some((if i == 3 { IND_ACTIVE } else { 8. }, if i == 3 { p.accent } else { p.muted })),
-                    window_count: if i == 3 { 2 } else { u8::from(open) }, inline_label: labels.then(|| Arc::from(label)),
+                    key: t.key, main: *m, rest: *m, lift: if i == 3 && zoom > 0 { g.lift() } else { 0. }, scale: 1.,
+                    magnify: (1. + wash * zoom as f32 * 0.01).min(g.zoom_max()), alpha: 1., art, plate: false, ring, running: open, inline_label: labels.then(|| Arc::from(label)),
                     badge: if i == 1 { 3 } else { 0 }, sound: match i { 2 => Some(Sound::Playing), 4 => Some(Sound::Muted), _ => None },
                     digit: name.ends_with("numbers").then(|| crate::dock::state::digit_of(&tiles, t.key)).flatten(),
-                    selected: zoom == 0 && i == 2, aura: AuraFrame::default(),
                 }
             }).collect();
             let shadow = if g.flush { aether_ui::shadow::BakedShadow::new(30, dpi, 1.0).cmds(g.body) } else { Vec::new() };
@@ -652,10 +608,14 @@ mod tests {
         let sources = [
             include_str!("mod.rs"),
             include_str!("window.rs"),
+            include_str!("window/model.rs"),
+            include_str!("window/chrome.rs"),
+            include_str!("window/actions.rs"),
             include_str!("icons.rs"),
             include_str!("state.rs"),
             include_str!("layout.rs"),
             include_str!("render.rs"),
+            include_str!("ring.rs"),
             include_str!("input.rs"),
             include_str!("drag.rs"),
             include_str!("drop.rs"),
@@ -672,60 +632,31 @@ mod tests {
                 assert!(!src.contains(b), "dock source contains {b}");
             }
         }
-        assert!(BADGE_R <= 0.4 * BADGE_H && IND_R <= 0.4 * crate::dock::layout::IND_H + 1e-6);
+        assert!(BADGE_R <= 0.4 * BADGE_H);
     }
 
     #[test]
-    fn a_blooming_aura_stays_inside_its_tile_bounds() {
+    fn rings_stay_inside_the_dock_and_their_tile_bounds() {
         for pos in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
             let (g, c) = scene(pos);
-            let main = g.tiles[1].1;
+            let clips = c.cmds.iter().filter(|c| matches!(c, Cmd::PushClip(r) if *r == g.body)).count();
+            assert_eq!(clips, 2, "{pos:?}: one per ring");
+            let (t, main) = g.tiles[1];
+            let art = TileArt::Icon(icon(7));
             let view = TileView {
-                key: g.tiles[1].0.key,
-                main,
-                rest: main,
-                lift: LIFT,
-                scale: 1.0,
-                magnify: MAG_PEAK,
-                wash: 1.0,
-                alpha: 1.0,
-                art: TileArt::Placeholder,
-                plate: false,
-                fill: 0,
-                indicator: None,
-                window_count: 0,
-                inline_label: None,
-                badge: 0,
-                sound: None,
-                digit: None,
-                selected: false,
-                aura: AuraFrame { intensity: 1.0, angle_deg: 0.0, bloom: 1.0 },
+                key: t.key, main, rest: main, lift: LIFT, scale: 1.0, magnify: MAG_PEAK, alpha: 1.0,
+                ring: ring_of(&g, &art, 1.0, 1), art, plate: false, running: true, inline_label: None, badge: 0, sound: None, digit: None,
             };
+            let ir = g.icon_rect(main, 0.0);
+            let reach = transformed(ir, ir.inset(-RING, -RING), MAG_PEAK, g.inward(LIFT));
             let b = view.bounds(&g);
-            let strokes: Vec<(Rect, f32)> = c
-                .cmds
-                .iter()
-                .filter_map(|cmd| match cmd {
-                    // The static Dock rim follows the whole body. Only tile
-                    // strokes participate in the per-app bloom.
-                    Cmd::GradStrokeRect { rect, width, .. } if *rect != g.body => Some((*rect, *width)),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(strokes.len(), 3, "{pos:?}: bloom, glow and rim");
-            for (r, w) in strokes {
-                let outer = r.inset(-w * 0.5, -w * 0.5);
-                assert!(outer.x >= b.x - 0.5 && outer.y >= b.y - 0.5, "{pos:?}: {outer:?} outside {b:?}");
-                assert!(outer.right() <= b.right() + 0.5 && outer.bottom() <= b.bottom() + 0.5, "{pos:?}: {outer:?} outside {b:?}");
-            }
-            // At rest (no bloom) the rim is static (squircle path, not live).
-            let rest = TileView { aura: AuraFrame { intensity: 0.35, angle_deg: 0.0, bloom: 0.0 }, ..view.clone() };
-            assert_ne!(rest.sig(), view.sig());
-            assert_eq!(TileView { aura: AuraFrame::default(), ..view.clone() }.sig(), TileView { aura: AuraFrame::default(), ..view }.sig());
+            assert!(b.contains((reach.x, reach.y)) && b.contains((reach.right() - 0.01, reach.bottom() - 0.01)), "{pos:?}: {reach:?} outside {b:?}");
+            let still = TileView { ring: ring_of(&g, &view.art, 0.0, 1), ..view.clone() };
+            assert_ne!(still.sig(), view.sig());
         }
     }
 
-    #[test]
+        #[test]
     fn signatures_track_visual_changes() {
         let (g, _) = scene(DockPosition::Left);
         let base = TileView {
@@ -735,19 +666,15 @@ mod tests {
             lift: 0.0,
             scale: 1.0,
             magnify: 1.0,
-            wash: 0.0,
             alpha: 1.0,
             art: TileArt::Placeholder,
             plate: false,
-            fill: 0,
-            indicator: None,
-            window_count: 0,
+            ring: None,
+            running: false,
             inline_label: None,
             badge: 0,
             sound: None,
             digit: None,
-            selected: false,
-            aura: AuraFrame::default(),
         };
         let lifted = TileView { lift: 2.0, ..base.clone() };
         assert_ne!(base.sig(), lifted.sig());
@@ -790,20 +717,16 @@ mod tests {
                         rest: *m,
                         lift: if i == 2 { LIFT } else { 0.0 },
                         scale: 1.0,
-                        magnify: magnification(&hover, i),
-                        wash: hover[i],
+                        magnify: magnification(&hover, i).min(g.zoom_max()),
                         alpha: 1.0,
                         art: TileArt::Monogram { initial: 'M', color: 3 },
                         plate: false,
-                        fill: 0,
-                        indicator: Some((IND_ACTIVE, 5)),
-                        window_count: 1,
+                        ring: None,
+                        running: true,
                         inline_label: None,
                         badge: 0,
                         sound: None,
                         digit: None,
-                        selected: false,
-                        aura: AuraFrame::default(),
                     })
                     .collect();
                 let tokens = DesignTokens::from_config(&aether_types::Config::default());
@@ -816,8 +739,8 @@ mod tests {
                 let rects: Vec<Rect> = views.iter().map(|v| transformed(g.icon_rect(v.main, 0.0), g.icon_rect(v.main, 0.0), v.magnify, g.inward(v.lift))).collect();
                 for w in rects.windows(2) {
                     let (a, b) = (w[0], w[1]);
-                    let apart = if crate::dock::layout::is_vertical(pos) { a.bottom() <= b.y } else { a.right() <= b.x };
-                    assert!(apart, "{pos:?} {icon}: {a:?} overlaps {b:?}");
+                    let gap = if crate::dock::layout::is_vertical(pos) { b.y - a.bottom() } else { b.x - a.right() };
+                    assert!(gap >= 2.0 * RING, "{pos:?} {icon}: {a:?} and {b:?} have no room for two rings");
                 }
                 for (v, r) in views.iter().zip(&rects) {
                     assert!(v.bounds(&g).contains((r.x + 0.01, r.y + 0.01)) && v.bounds(&g).contains((r.right() - 0.01, r.bottom() - 0.01)), "{pos:?}: {r:?}");
@@ -841,36 +764,17 @@ mod tests {
     }
 
     #[test]
-    fn indicators_stay_centred_and_even() {
-        assert_eq!(indicator_bars(IND_ACTIVE, 1), [(0.0, 16.0, true)]);
-        for (w, n) in [(8.0, 2), (8.0, 3), (12.0, 2), (16.0, 2), (16.0, 9)] {
-            let bars = indicator_bars(w, n);
-            assert_eq!(bars.len(), usize::from(n.min(3)), "at most three");
-            let (a, b) = (bars[0], bars[bars.len() - 1]);
-            assert!((a.0 - a.1 * 0.5 + b.0 + b.1 * 0.5).abs() < 1e-4, "{w} {n}: centred");
-            assert!(bars.windows(2).all(|p| (p[1].0 - p[1].1 * 0.5 - p[0].0 - p[0].1 * 0.5 - PIP_GAP).abs() < 1e-4));
-            if w == 8.0 {
-                assert!(bars.iter().all(|p| p.1 == PIP && p.2), "inactive windows look alike");
-            }
-        }
-    }
-
-    #[test]
-    fn stack_art_geometry() {
+    fn folder_marks_and_badge_stay_in_the_tile() {
         let tile = Rect::new(20.0, 12.0, 48.0, 48.0);
         let (b, t) = badge_rect(tile, 3).unwrap();
         assert_eq!((t.as_str(), b.h), ("3", BADGE_H));
         assert_eq!(badge_rect(tile, 42).unwrap().1, "9+");
         assert!(badge_rect(tile, 0).is_none());
-        let pile = pile_rects(tile);
-        assert!(pile[0].y < pile[1].y && pile[1].y < pile[2].y);
-        let f = fit_rect(pile[2], 160, 90);
-        assert!((f.w / f.h - 160.0 / 90.0).abs() < 0.01 && f.bottom() == pile[2].bottom());
         for size in [20.0, 32.0, 48.0, 60.0] {
             let tile = Rect::new(20.0, 12.0, size, size);
             let tokens = DesignTokens::from_config(&aether_types::Config::default());
             let mut c: Canvas<TileKey> = Canvas::new(tokens.clone(), None);
-            draw_downloads(&mut c, &tokens, tile);
+            [Mark::Picture, Mark::Arrow, Mark::Letter('W')].into_iter().for_each(|m| draw_folder(&mut c, tile, m));
             for cmd in &c.cmds {
                 let r = cmd.bounds().unwrap();
                 assert!(r.x >= tile.x && r.y >= tile.y && r.right() <= tile.right() && r.bottom() <= tile.bottom(), "{size}: {cmd:?}");

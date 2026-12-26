@@ -115,10 +115,21 @@ fn write_back_if_unchanged(path: &Path, expected_stamp: Option<(Option<SystemTim
     };
     let tmp = path.with_extension("json.aether.tmp");
     if fs::write(&tmp, &bytes).is_ok() {
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::write(path, &bytes);
-            let _ = fs::remove_file(&tmp);
+        // The CLI may be reading the file this moment: wait a little before writing in place.
+        for _ in 0..5 {
+            if file_stamp(path) != expected_stamp {
+                break; // the CLI wrote its own newer tokens
+            }
+            if fs::rename(&tmp, path).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        // The old refresh token is used up: without this the CLI would be signed out.
+        if file_stamp(path) == expected_stamp {
+            let _ = fs::write(path, &bytes);
+        }
+        let _ = fs::remove_file(&tmp);
     }
 }
 

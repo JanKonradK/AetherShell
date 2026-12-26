@@ -360,7 +360,9 @@ impl LayeredSurface {
             }
             return self.present(gfx, hwnd, &Frame { dirty: None, ..*frame });
         }
-        let mem_dc = match self.target.render(gfx, (w, h), dpi, frame.tokens, frame.bg_clear, frame.cmds, region) {
+        let glass = frame.pos.and_then(|pos| crate::frost::resolve(frame.cmds, pos, dpi));
+        let cmds = glass.as_deref().unwrap_or(frame.cmds);
+        let mem_dc = match self.target.render(gfx, (w, h), dpi, frame.tokens, frame.bg_clear, cmds, region) {
             Ok(dc) if !dc.is_invalid() => dc,
             Ok(_) => return Ok(Presented::Full),
             Err(e) => {
@@ -414,6 +416,113 @@ impl LayeredSurface {
             self.force_full.set(true);
         }
         ok
+    }
+}
+
+/// The pixels under and over the only [`Cmd::BitmapLive`] of a committed frame. While nothing else
+/// changes, [`LayeredSurface::patch`] swaps that bitmap without a draw call: an animation that
+/// recolours a few hundred pixels costs a third of a dirty frame.
+pub struct LivePatch {
+    /// The visible part of the bitmap in the window, and where that part starts in the bitmap.
+    at: RectPx,
+    from: (usize, usize),
+    /// Size of the whole bitmap.
+    size: (u32, u32),
+    /// Premultiplied BGRA, `at` in size.
+    under: Vec<u8>,
+    over: Vec<u8>,
+}
+
+impl LayeredSurface {
+    /// Splits the frame committed last. `None` when it does not have exactly one live bitmap, or
+    /// that one is scaled, transformed or not on whole pixels.
+    pub fn split_live(&self, gfx: &Gfx, frame: &Frame<'_>) -> Option<LivePatch> {
+        let dpi = frame.dpi.max(96);
+        if !self.has_frame || self.force_full.get() || self.last != Some((frame.phys_w, frame.phys_h, dpi)) {
+            return None;
+        }
+        let live = |c: &Cmd| matches!(c, Cmd::BitmapLive { .. });
+        let i = frame.cmds.iter().position(live)?;
+        let Cmd::BitmapLive { rect, src: None, bitmap, .. } = &frame.cmds[i] else { return None };
+        let k = dpi as f32 / 96.0;
+        let whole = |r: &Rect| {
+            let v = [r.x * k, r.y * k, r.right() * k, r.bottom() * k];
+            let [l, t, r, b] = v.map(|v| v.round() as i32);
+            v.iter().all(|v| (v - v.round()).abs() < 0.02).then_some(RectPx::new(l, t, r, b))
+        };
+        // Clips and transforms still open where it is drawn.
+        let mut clips: Vec<&Rect> = Vec::new();
+        let mut moved = 0;
+        for c in &frame.cmds[..i] {
+            match c {
+                Cmd::PushClip(r) => clips.push(r),
+                Cmd::PopClip => drop(clips.pop()),
+                Cmd::PushTransform { .. } => moved += 1,
+                Cmd::PopTransform => moved -= 1,
+                _ => {}
+            }
+        }
+        let all = whole(rect)?;
+        let mut at = all;
+        for c in clips.into_iter().map(whole).chain([Some(RectPx::new(0, 0, frame.phys_w, frame.phys_h))]) {
+            let c = c?;
+            at = RectPx::new(at.l.max(c.l), at.t.max(c.t), at.r.min(c.r), at.b.min(c.b));
+        }
+        let fits = all.width() == bitmap.width as i32 && all.height() == bitmap.height as i32;
+        if moved != 0 || !fits || at.is_empty() || frame.cmds[i + 1..].iter().any(live) {
+            return None;
+        }
+        let glass = frame.pos.and_then(|pos| crate::frost::resolve(frame.cmds, pos, dpi));
+        let cmds = glass.as_deref().unwrap_or(frame.cmds);
+        let layer = |cmds: &[Cmd], clear: u32| -> Option<Vec<u8>> {
+            let mut t = DibTarget::default();
+            let size = (at.width(), at.height());
+            t.prepare(gfx, size.0, size.1, dpi as f32, D2D1_ALPHA_MODE_PREMULTIPLIED).ok()?;
+            t.render(gfx, size, dpi, frame.tokens, clear, &shift_cmds(cmds, at, dpi), None).ok()?;
+            let dib = t.dib.as_ref()?;
+            // SAFETY: a live top-down 32 bpp DIB of exactly this size; GDI has finished with it.
+            Some(unsafe {
+                let _ = GdiFlush();
+                std::slice::from_raw_parts(dib.bits, size.0 as usize * size.1 as usize * 4).to_vec()
+            })
+        };
+        let from = ((at.l - all.l) as usize, (at.t - all.t) as usize);
+        Some(LivePatch { at, from, size: (bitmap.width, bitmap.height), under: layer(&cmds[..i], frame.bg_clear)?, over: layer(&cmds[i + 1..], 0)? })
+    }
+
+    /// Commits the last frame with `px` in place of its live bitmap; `false` when that is not
+    /// possible and a normal frame is due.
+    pub fn patch(&self, hwnd: HWND, p: &LivePatch, px: &crate::scene::BitmapData, pos: Option<(i32, i32)>, alpha: u8) -> bool {
+        let Some(dib) = self.target.dib.as_ref().filter(|_| self.has_frame && !self.force_full.get()) else { return false };
+        let (w, h) = (p.at.width() as usize, p.at.height() as usize);
+        let stride = px.width as usize * 4;
+        if (px.width, px.height) != p.size || px.bgra.len() < stride * px.height as usize || p.at.r > dib.w || p.at.b > dib.h {
+            return false;
+        }
+        for y in 0..h {
+            // SAFETY: `at` lies inside the DIB (checked above); rows are `dib.w * 4` bytes.
+            let row = unsafe {
+                let start = ((p.at.t as usize + y) * dib.w as usize + p.at.l as usize) * 4;
+                std::slice::from_raw_parts_mut(dib.bits.add(start), w * 4)
+            };
+            let line = y * w * 4..(y + 1) * w * 4;
+            let live = &px.bgra[(p.from.1 + y) * stride + p.from.0 * 4..][..w * 4];
+            let layers = p.under[line.clone()].chunks_exact(4).zip(live.chunks_exact(4)).zip(p.over[line].chunks_exact(4));
+            for (out, ((under, live), over)) in row.chunks_exact_mut(4).zip(layers) {
+                let (la, oa) = (255 - u32::from(live[3]), 255 - u32::from(over[3]));
+                for c in 0..4 {
+                    let mid = u32::from(live[c]) + (u32::from(under[c]) * la + 127) / 255;
+                    out[c] = (u32::from(over[c]) + (mid * oa + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        let dirty = RECT { left: p.at.l, top: p.at.t, right: p.at.r, bottom: p.at.b };
+        if ulw_commit(hwnd, dib.mem_dc, (dib.w, dib.h), pos, alpha, Some(&dirty)).is_err() {
+            self.force_full.set(true);
+            return false;
+        }
+        crate::diag::bump(&crate::diag::LAYERED_DIRTY);
+        true
     }
 }
 
@@ -674,7 +783,8 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
                 | Cmd::Bitmap { rect, .. }
                 | Cmd::BitmapRounded { rect, .. }
                 | Cmd::BitmapCover { rect, .. }
-                | Cmd::BitmapLive { rect, .. } => hits_rect(rect),
+                | Cmd::BitmapLive { rect, .. }
+                | Cmd::Frost { rect, .. } => hits_rect(rect),
                 Cmd::StrokeRect { rect, width, .. }
                 | Cmd::StrokeRectLive { rect, width, .. }
                 | Cmd::GradStrokeRect { rect, width, .. } => {
@@ -745,6 +855,14 @@ fn offset_cmds(cmds: &[Cmd], (ox, oy): (f32, f32), visible: Option<(f32, f32, f3
             Cmd::BitmapCover { rect, radius, bitmap } => {
                 Cmd::BitmapCover { rect: mv(rect), radius: *radius, bitmap: bitmap.clone() }
             }
+            Cmd::Frost { rect, radius, fallback, fillet, live, pane } => Cmd::Frost {
+                rect: mv(rect),
+                radius: *radius,
+                fallback: *fallback,
+                fillet: *fillet,
+                live: *live,
+                pane: pane.clone(),
+            },
             Cmd::BitmapLive { rect, src, slot, gen, bitmap } => {
                 Cmd::BitmapLive { rect: mv(rect), src: *src, slot: *slot, gen: *gen, bitmap: bitmap.clone() }
             }
@@ -949,6 +1067,7 @@ mod tests {
     use windows_numerics::Matrix3x2;
 
     unsafe extern "system" fn bench_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        // SAFETY: forwards messages received by this window procedure to DefWindowProcW.
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
     }
 
@@ -980,6 +1099,7 @@ mod tests {
 
     impl Drop for BenchWindow {
         fn drop(&mut self) {
+            // SAFETY: owns this test window handle on the creating thread.
             unsafe { let _ = DestroyWindow(self.0); }
         }
     }
@@ -1006,6 +1126,61 @@ mod tests {
             let _ = CloseHandle(snap);
         }
         found
+    }
+
+    #[test]
+    fn a_patched_live_bitmap_equals_a_drawn_frame() {
+        use crate::scene::{Align, BitmapData, Canvas, FontRole};
+        use std::sync::Arc;
+        let (gfx, tokens) = test_ctx();
+        for dpi in [96u32, 144, 192] {
+            let k = dpi as f32 / 96.0;
+            let n = (40.0 * k) as u32;
+            let ring = |shift: u32| {
+                let px: Vec<u8> = (0..n * n).flat_map(|i| {
+                    let (x, y) = (i % n, i / n);
+                    let a = if x.min(y).min(n - 1 - x).min(n - 1 - y) < 6 { 200 } else { 60 };
+                    let v = ((x * 5 + y * 3 + shift) % 256) * a / 255;
+                    [v as u8, (a - v) as u8, (v / 2) as u8, a as u8]
+                }).collect();
+                Arc::new(BitmapData { key: 0, width: n, height: n, bgra: px.into() })
+            };
+            let scene = |gen: u64, px: &Arc<BitmapData>, x: f32| {
+                let mut c: Canvas<()> = Canvas::new(tokens.clone(), None);
+                c.fill(Rect::new(0.0, 0.0, 120.0, 90.0), 12.0, 0x203040E0);
+                // Cut off on two sides, as a glow is at the Dock's edge.
+                c.begin_clip(Rect::new(34.0, 0.0, 60.0, 56.0));
+                c.bitmap_live(Rect::new(x, 20.0, 40.0, 40.0), None, 9, gen, px.clone());
+                c.end_clip();
+                c.fill(Rect::new(x + 8.0, 28.0, 24.0, 24.0), 7.0, 0xE0A060C0);
+                c.text(Rect::new(x, 24.0, 40.0, 20.0), "Ag", FontRole::BodyBold, 0xFFFFFFFF, Align::Center);
+                c.cmds
+            };
+            let size = ((120.0 * k) as i32, (90.0 * k) as i32);
+            let pixels = |s: &LayeredSurface| {
+                let d = s.target.dib.as_ref().unwrap();
+                // SAFETY: the surface's own DIB, idle now.
+                unsafe { std::slice::from_raw_parts(d.bits, (d.w * d.h * 4) as usize) }.to_vec()
+            };
+            let (win, other) = (BenchWindow::sized(size.0, size.1), BenchWindow::sized(size.0, size.1));
+            let (first, second) = (ring(0), ring(90));
+            let (mut a, mut b) = (LayeredSurface::default(), LayeredSurface::default());
+            let cmds = scene(1, &first, 30.0);
+            let frame = Frame::new(size.0, size.1, dpi, &tokens, &cmds);
+            assert!(a.split_live(&gfx, &frame).is_none(), "nothing was committed yet");
+            a.present(&gfx, win.0, &frame).unwrap();
+            let p = a.split_live(&gfx, &frame).expect("one live bitmap on whole pixels");
+            assert!(a.patch(win.0, &p, &second, None, 255));
+            let cmds = scene(2, &second, 30.0);
+            b.present(&gfx, other.0, &Frame::new(size.0, size.1, dpi, &tokens, &cmds)).unwrap();
+            let off = pixels(&a).iter().zip(pixels(&b)).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            assert!(off <= 2, "{dpi} dpi: off by {off}");
+            // Between two pixels a patch would shift the picture: that frame has to be drawn.
+            let cmds = scene(3, &second, 30.3);
+            let frame = Frame::new(size.0, size.1, dpi, &tokens, &cmds);
+            a.present(&gfx, win.0, &frame).unwrap();
+            assert!(a.split_live(&gfx, &frame).is_none());
+        }
     }
 
     fn check_p99(name: &str, gate: f64, check_gpu: bool, enforce_in_debug: bool, mut round: impl FnMut() -> Vec<f64>) {

@@ -56,6 +56,7 @@ fn ft_u64(ft: FILETIME) -> u64 {
 
 fn read_system_times() -> (u64, u64, u64) {
     let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    // SAFETY: valid out-pointers (with `dwLength` set where the call asks for it).
     if unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.is_ok() {
         (ft_u64(idle), ft_u64(kernel), ft_u64(user))
     } else {
@@ -65,6 +66,7 @@ fn read_system_times() -> (u64, u64, u64) {
 
 pub(crate) fn cpu_static_info() -> (String, u64, usize, usize) {
     let mut si = SYSTEM_INFO::default();
+    // SAFETY: valid out-pointers (with `dwLength` set where the call asks for it).
     unsafe { GetSystemInfo(&mut si) };
     let logical = si.dwNumberOfProcessors.max(1) as usize;
     let physical = physical_core_count().unwrap_or(logical);
@@ -80,12 +82,14 @@ pub(crate) fn cpu_static_info() -> (String, u64, usize, usize) {
 
 fn physical_core_count() -> Option<usize> {
     let mut len = 0u32;
+    // SAFETY: asks for the size only.
     let _ = unsafe { GetLogicalProcessorInformation(None, &mut len) };
     let count = (len as usize) / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
     if count == 0 {
         return None;
     }
     let mut buf = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); count];
+    // SAFETY: `buf` holds the `len` bytes asked for just above.
     unsafe { GetLogicalProcessorInformation(Some(buf.as_mut_ptr()), &mut len) }.ok()?;
     let n = (len as usize) / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
     let cores = buf[..n].iter().filter(|i| i.Relationship == RelationProcessorCore).count();
@@ -94,6 +98,7 @@ fn physical_core_count() -> Option<usize> {
 
 pub(crate) fn read_memory_status() -> MemorySnapshot {
     let mut ms = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: valid out-pointers (with `dwLength` set where the call asks for it).
     if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_err() {
         return MemorySnapshot::default();
     }
@@ -113,6 +118,7 @@ pub(crate) fn read_memory_status() -> MemorySnapshot {
 
 fn read_disks() -> Vec<DiskSnapshot> {
     let mut out = Vec::new();
+    // SAFETY: no arguments.
     let mask = unsafe { GetLogicalDrives() };
     for i in 0..26u32 {
         if mask & (1 << i) == 0 {
@@ -120,17 +126,20 @@ fn read_disks() -> Vec<DiskSnapshot> {
         }
         let mount = format!("{}:\\", (b'A' + i as u8) as char);
         let w: Vec<u16> = mount.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `w` is NUL-terminated and outlives the call; the out-pointers are valid.
         let dtype = unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) };
         if dtype != 3 && dtype != 2 {
             continue;
         }
         let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        // SAFETY: `w` is NUL-terminated and outlives the call; the out-pointers are valid.
         if unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut avail), Some(&mut total), Some(&mut free)) }
             .is_err()
         {
             continue;
         }
         let mut fs_buf = [0u16; 32];
+        // SAFETY: `w` is NUL-terminated and outlives the call; the out-pointers are valid.
         let fs = if unsafe {
             GetVolumeInformationW(PCWSTR(w.as_ptr()), None, None, None, None, Some(&mut fs_buf))
         }
@@ -149,9 +158,11 @@ fn read_disks() -> Vec<DiskSnapshot> {
 fn sample_net_counters() -> HashMap<u64, (String, u64, u64)> {
     let mut map = HashMap::new();
     let mut ptr: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
+    // SAFETY: `ptr` is a valid out-pointer; the table is freed below.
     if unsafe { GetIfTable2(&mut ptr) }.is_err() || ptr.is_null() {
         return map;
     }
+    // SAFETY: the table came from GetIfTable2 with `NumEntries` rows and is freed once, after the last use.
     unsafe {
         let count = (*ptr).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*ptr).Table.as_ptr(), count);
@@ -334,6 +345,7 @@ impl MetricsCollector {
             disks,
             network,
             top_processes,
+            // SAFETY: no arguments.
             uptime_secs: unsafe { GetTickCount64() } / 1000,
             audio,
             keyboard_layout,
@@ -626,6 +638,7 @@ mod tests {
         use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
         let count = || {
             let mut n = 0u32;
+            // SAFETY: queries current process handle count into local `n`.
             unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) }.unwrap();
             n
         };

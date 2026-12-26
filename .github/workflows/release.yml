@@ -9,8 +9,15 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    name: All checks
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   package:
-    name: Build & package (windows-latest)
+    name: Build, package & test (windows-latest)
+    needs: checks
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,48 +29,18 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 
+      # Fails when the tag and the version in Cargo.toml or in the binaries differ.
       - name: Assemble release archive
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $stage = Join-Path $env:RUNNER_TEMP "AetherShell-$tag-win64"
-          $scriptsDir = Join-Path $stage "scripts"
-          New-Item -ItemType Directory -Force -Path $scriptsDir | Out-Null
+          $out = Join-Path $env:RUNNER_TEMP 'package'
+          .\scripts\New-Package.ps1 -Tag $env:GITHUB_REF_NAME -OutDir $out
+          "ZIP_PATH=$(Join-Path $out "AetherShell-$env:GITHUB_REF_NAME-win64.zip")" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SHA_PATH=$(Join-Path $out 'SHA256SUMS.txt')" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          Copy-Item -LiteralPath "target\release\aether-shell.exe" -Destination $stage
-          Copy-Item -LiteralPath "target\release\aether-elevated.exe" -Destination $stage
-          Copy-Item -LiteralPath "LICENSE" -Destination $stage
-          Copy-Item -LiteralPath "README.md" -Destination $stage
-          Copy-Item -LiteralPath "SECURITY.md" -Destination $stage
-
-          # Install-AetherShell.ps1 copies the shortcut icon from `assets`.
-          $assetsDir = Join-Path $stage "assets"
-          New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
-          Copy-Item -LiteralPath "assets\Snow.ico" -Destination $assetsDir
-
-          foreach ($s in @(
-            "Install-AetherShell.ps1",
-            "Uninstall-AetherShell.ps1",
-            "Debloat-Windows11.ps1",
-            "Restore-Windows11.ps1",
-            "Verify-AetherShell-Live.ps1"
-          )) {
-            Copy-Item -LiteralPath (Join-Path "scripts" $s) -Destination $scriptsDir
-          }
-
-          $zip = Join-Path $env:RUNNER_TEMP "AetherShell-$tag-win64.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-
-          $hashes = @(
-            (Get-FileHash -LiteralPath $zip -Algorithm SHA256),
-            (Get-FileHash -LiteralPath (Join-Path $stage "aether-shell.exe") -Algorithm SHA256),
-            (Get-FileHash -LiteralPath (Join-Path $stage "aether-elevated.exe") -Algorithm SHA256)
-          ) | ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)" }
-          $shaFile = Join-Path $env:RUNNER_TEMP "SHA256SUMS.txt"
-          Set-Content -LiteralPath $shaFile -Value $hashes -Encoding ascii
-
-          echo "ZIP_PATH=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
-          echo "SHA_PATH=$shaFile" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Test the archive as a user gets it
+        shell: powershell
+        run: .\scripts\Test-Package.ps1 -Zip $env:ZIP_PATH -Sums $env:SHA_PATH
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

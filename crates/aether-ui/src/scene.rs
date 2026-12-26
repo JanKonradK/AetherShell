@@ -103,6 +103,27 @@ pub struct BitmapData {
     pub bgra: Arc<[u8]>,
 }
 
+/// A corner of a rect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Corner {
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+}
+
+impl Corner {
+    /// Unit steps from the middle of the rect out through this corner.
+    pub fn out(self) -> (f32, f32) {
+        match self {
+            Self::TopLeft => (-1.0, -1.0),
+            Self::TopRight => (1.0, -1.0),
+            Self::BottomRight => (1.0, 1.0),
+            Self::BottomLeft => (-1.0, 1.0),
+        }
+    }
+}
+
 /// Draw command emitted into a [`Canvas`] scene. Circles/arcs are intentionally excluded.
 #[derive(Debug, Clone)]
 pub enum Cmd {
@@ -209,6 +230,19 @@ pub enum Cmd {
         gen: u64,
         bitmap: Arc<BitmapData>,
     },
+    /// Wallpaper glass (see [`crate::frost`]): the blurred wallpaper behind this spot of the screen.
+    /// [`crate::frost::resolve`] fills in `pane`; until then, and without a wallpaper, the shape is
+    /// a plain `fallback` fill. With `fillet` the shape is not a rounded rect but the inside curve
+    /// between two edges that meet in that corner of `rect`. `live` marks a size-animating shape
+    /// (see [`Cmd::FillRectLive`]).
+    Frost {
+        rect: Rect,
+        radius: f32,
+        fallback: u32,
+        fillet: Option<Corner>,
+        live: bool,
+        pane: Option<crate::frost::Pane>,
+    },
     PushClip(Rect),
     PopClip,
     /// Scale about `(cx, cy)`, then translate by `(dx, dy)`, composed onto the active transform
@@ -294,7 +328,8 @@ impl Cmd {
             | Cmd::GradRectLive { rect, radius, .. }
             | Cmd::GradStrokeRect { rect, radius, .. }
             | Cmd::BitmapRounded { rect, radius, .. }
-            | Cmd::BitmapCover { rect, radius, .. } => Some((*rect, *radius)),
+            | Cmd::BitmapCover { rect, radius, .. }
+            | Cmd::Frost { rect, radius, .. } => Some((*rect, *radius)),
             _ => None,
         }
     }
@@ -313,7 +348,8 @@ impl Cmd {
             | Cmd::Bitmap { rect, .. }
             | Cmd::BitmapRounded { rect, .. }
             | Cmd::BitmapCover { rect, .. }
-            | Cmd::BitmapLive { rect, .. } => Some(*rect),
+            | Cmd::BitmapLive { rect, .. }
+            | Cmd::Frost { rect, .. } => Some(*rect),
             Cmd::Line { a, b, width, .. } => {
                 let x = a.0.min(b.0) - width;
                 let y = a.1.min(b.1) - width;
@@ -572,6 +608,16 @@ impl<A> Canvas<A> {
         self.push(Cmd::BitmapLive { rect, src, slot, gen, bitmap });
     }
 
+    /// Wallpaper glass over `rect`; a plain `fallback` fill until a wallpaper is loaded.
+    pub fn frost(&mut self, rect: Rect, radius: f32, fallback: u32) {
+        self.push(Cmd::Frost { rect, radius: rect.clamped_radius(radius), fallback, fillet: None, live: false, pane: None });
+    }
+
+    /// The inside curve between two edges of a sheet that meet in `corner` of the square `rect`.
+    pub fn fillet(&mut self, rect: Rect, corner: Corner, color: u32) {
+        self.push(Cmd::Frost { rect, radius: 0.0, fallback: color, fillet: Some(corner), live: true, pane: None });
+    }
+
     pub fn bitmap_rounded(&mut self, rect: Rect, radius: f32, bitmap: BitmapData) {
         if bitmap.width == 0
             || bitmap.height == 0
@@ -719,6 +765,11 @@ pub fn hash_cmds(cmds: &[Cmd], ox: f32, oy: f32) -> u64 {
                     r(&mut h, s);
                 }
                 (slot, gen, Arc::as_ptr(bitmap) as usize).hash(&mut h);
+            }
+            Cmd::Frost { rect, radius, fallback, fillet, live, .. } => {
+                r(&mut h, rect);
+                f(&mut h, *radius);
+                (fallback, fillet, live, crate::frost::generation()).hash(&mut h);
             }
             Cmd::PushClip(rect) => r(&mut h, rect),
             Cmd::PushTransform { cx, cy, scale, dx, dy } => {

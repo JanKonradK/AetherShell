@@ -1,4 +1,4 @@
-//! Dock model (pure, no Win32): tiles keyed by identity, pinned + running groups, stacks, trash,
+//! Dock model (pure, no Win32): tiles keyed by identity, pinned + running groups, folders, trash,
 //! the launch debounce (B3) and the stable 2 s MRU cycle ring (B2).
 //!
 //! Every motion track and slot spring is keyed by [`TileKey`], never by a slot index (B6), so a
@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use aether_system::folder_watch::DropKind;
 use aether_types::{DockAppItem, DockConfig};
 
 use super::icons as dock_icons;
@@ -18,56 +17,14 @@ pub const LAUNCH_HOLD: Duration = Duration::from_secs(8);
 /// Wheel / click cycling keeps its frozen window order for this long after the last step.
 pub const CYCLE_TTL: Duration = Duration::from_secs(2);
 
-/// Capture stacks shown before the Trash tile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StackKind {
-    Downloads,
-    Screenshots,
-}
-
-impl StackKind {
-
-    pub fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Screenshots => "Screenshots",
-            Self::Downloads => "Downloads",
-        }
-    }
-
-    /// The stack a folder-watch drop belongs to.
-    pub fn from_drop(kind: DropKind) -> Option<Self> {
-        match kind {
-            DropKind::Screenshot => Some(Self::Screenshots),
-            DropKind::Download => Some(Self::Downloads),
-        }
-    }
-
-    pub fn empty_text(self) -> &'static str {
-        match self {
-            Self::Screenshots => "No screenshots yet",
-            Self::Downloads => "No downloads yet",
-        }
-    }
-
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Self::Screenshots => "\u{E722}",
-            Self::Downloads => "\u{E896}",
-        }
-    }
-}
-
 /// Identity of a Dock tile. `App` carries the 64-bit FNV-1a hash of [`DockGroup::identity`]
 /// (a `Copy` key, as `Motion` / `SlotSprings` require).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TileKey {
     Apps,
     App(u64),
-    Stack(StackKind),
+    /// The newest files of a folder (`folders::Folder::id`).
+    Folder(u64),
     Trash,
     More,
 }
@@ -85,13 +42,6 @@ pub fn fnv64(s: &str) -> u64 {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
     h
-}
-
-/// Per-stack state: the newest capture reported by the watcher and the unseen count.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DockStack {
-    pub latest: Option<String>,
-    pub unseen: u32,
 }
 
 /// One Dock app tile: every window of one app plus its pin.
@@ -410,7 +360,7 @@ pub enum Section {
     Running,
     /// Pinned apps that are not open.
     Pinned,
-    /// Stacks and Trash.
+    /// Folders and Trash.
     Utility,
 }
 
@@ -425,26 +375,24 @@ pub struct Tile {
     pub pinned: bool,
 }
 
-/// Tile order: `[Apps] [open…] │ [pinned, not open…] │ [Downloads] [Screenshots] [Trash]`.
+/// Tile order: `[Apps] [open…] │ [pinned, not open…] │ [Folders…] [Trash]`.
 ///
 /// Open apps keep one order: pinned ones as they are pinned, then the others as they were opened.
-/// The Apps tile leads the first group.
+/// The Apps tile leads the first group; with `snow` the bar on this display carries it instead.
 ///
-/// B7: stacks and Trash follow `dock.stacks` / `dock.trash`; the Screenshots stack appears only
-/// while its folder holds captures, so a fresh install shows `[Downloads]` (Trash is opt-in).
-pub fn build_tiles(groups: &[DockGroup], cfg: &DockConfig, screenshots_nonempty: bool) -> Vec<Tile> {
+/// Folders (`dock.folders`) and Trash follow `dock.stacks` / `dock.trash` (Trash is opt-in).
+pub fn build_tiles(groups: &[DockGroup], cfg: &DockConfig, snow: bool) -> Vec<Tile> {
     let app = |i: usize, g: &DockGroup, section| Tile { key: g.key(), section, group: Some(i), pinned: g.pinned };
     let other = |key, section| Tile { key, section, group: None, pinned: false };
     let mut out: Vec<Tile> = Vec::with_capacity(groups.len() + 4);
     // `groups` lists the pins first, so both parts follow it.
     out.extend(groups.iter().enumerate().filter(|(_, g)| g.is_running() && (g.pinned || !cfg.pinned_only)).map(|(i, g)| app(i, g, Section::Running)));
     out.extend(groups.iter().enumerate().filter(|(_, g)| !g.is_running() && g.pinned).map(|(i, g)| app(i, g, Section::Pinned)));
-    out.insert(0, other(TileKey::Apps, out.first().map_or(Section::Pinned, |t| t.section)));
+    if !snow {
+        out.insert(0, other(TileKey::Apps, out.first().map_or(Section::Pinned, |t| t.section)));
+    }
     if cfg.stacks {
-        out.push(other(TileKey::Stack(StackKind::Downloads), Section::Utility));
-        if screenshots_nonempty {
-            out.push(other(TileKey::Stack(StackKind::Screenshots), Section::Utility));
-        }
+        out.extend(cfg.folder_list().into_iter().map(|f| other(TileKey::Folder(crate::folders::id_of(f)), Section::Utility)));
     }
     if cfg.trash {
         out.push(other(TileKey::Trash, Section::Utility));
@@ -453,7 +401,7 @@ pub fn build_tiles(groups: &[DockGroup], cfg: &DockConfig, screenshots_nonempty:
 }
 
 /// Win+1..9 target: the `index`-th (`0`-based) visible app, pins first and in their own order. An
-/// app so keeps its number when it opens and moves to the open group. The Apps tile, stacks and
+/// app so keeps its number when it opens and moves to the open group. The Apps tile, folders and
 /// Trash are not counted.
 pub fn nth_app(tiles: &[Tile], index: usize) -> Option<TileKey> {
     tiles.iter().find(|t| digit_of(tiles, t.key) == u8::try_from(index + 1).ok()).map(|t| t.key)
@@ -643,27 +591,32 @@ mod tests {
         assert!(!pin_matches("aumid:A!B", &win(1, 1, r"C:\x\a.exe", "", Some("C!D"))));
     }
 
+    const SHOTS: fn() -> TileKey = || TileKey::Folder(crate::folders::id_of("screenshots"));
+    const FILES: fn() -> TileKey = || TileKey::Folder(crate::folders::id_of("downloads"));
+
     fn cfg(stacks: bool, trash: bool) -> DockConfig {
         DockConfig { stacks, trash, ..DockConfig::default() }
     }
 
     #[test]
-    fn b7_tile_order_honours_stacks_trash_and_empty_screenshots() {
+    fn b7_tile_order_honours_folders_and_trash() {
         let groups = build_groups(&["a.exe".into()], vec![win(7, 1, r"C:\b\b.exe", "b", None)]);
         let keys = |t: &[Tile]| t.iter().map(|t| t.key).collect::<Vec<_>>();
         let fresh = build_tiles(&groups, &cfg(true, true), false);
         assert_eq!(
             keys(&fresh),
-            vec![TileKey::Apps, groups[1].key(), groups[0].key(), TileKey::Stack(StackKind::Downloads), TileKey::Trash],
-            "fresh install: [Downloads] [Trash], no empty Screenshots stack"
+            vec![TileKey::Apps, groups[1].key(), groups[0].key(), SHOTS(), FILES(), TileKey::Trash],
         );
-        let shots = build_tiles(&groups, &cfg(true, true), true);
-        assert_eq!(keys(&shots)[3..], [TileKey::Stack(StackKind::Downloads), TileKey::Stack(StackKind::Screenshots), TileKey::Trash]);
-        let none = build_tiles(&groups, &cfg(false, false), true);
+        let none = build_tiles(&groups, &cfg(false, false), false);
         assert_eq!(keys(&none), vec![TileKey::Apps, groups[1].key(), groups[0].key()]);
-        let trash_only = build_tiles(&groups, &cfg(false, true), true);
+        let trash_only = build_tiles(&groups, &cfg(false, true), false);
         assert_eq!(*keys(&trash_only).last().unwrap(), TileKey::Trash);
-        assert!(!keys(&trash_only).iter().any(|k| matches!(k, TileKey::Stack(_))));
+        assert!(!keys(&trash_only).contains(&SHOTS()));
+        // Folders keep the order they were added in, each with a tile of its own.
+        let mut own = cfg(true, false);
+        own.folders = vec![r"D:\Work".into(), "Downloads".into(), r"d:\work".into(), r"D:\Work\Old".into()];
+        let id = |f| TileKey::Folder(crate::folders::id_of(f));
+        assert_eq!(keys(&build_tiles(&groups, &own, false))[3..], [id(r"D:\Work"), FILES(), id(r"D:\Work\Old")]);
         assert_eq!([0, 1, 2, 3].map(|i| fresh[i].section), [Section::Running, Section::Running, Section::Pinned, Section::Utility]);
         // Nothing open: the Apps tile leads the pinned apps.
         let idle = build_tiles(&build_groups(&["a.exe".into()], vec![]), &cfg(false, false), false);
@@ -732,18 +685,18 @@ mod tests {
         assert_eq!(pins[1].section, Section::Running);
         assert_eq!(nth_app(&pins, 0), Some(groups[0].key()));
         assert_eq!(nth_app(&pins, 1), None);
-        assert_eq!(pins[2].key, TileKey::Stack(StackKind::Downloads));
-        assert_eq!(pins[3].key, TileKey::Trash);
+        assert_eq!((pins[2].key, pins[3].key), (SHOTS(), FILES()));
+        assert_eq!(pins[4].key, TileKey::Trash);
     }
 
     #[test]
     fn win_digit_targets_the_nth_app_tile_only() {
         let groups = build_groups(&["a.exe".into()], vec![win(7, 1, r"C:\b\b.exe", "b", None), win(8, 2, r"C:\c\c.exe", "c", None)]);
-        let tiles = build_tiles(&groups, &cfg(true, true), true);
+        let tiles = build_tiles(&groups, &cfg(true, true), false);
         assert_eq!(nth_app(&tiles, 0), Some(groups[0].key()), "Win+1 = first pinned app, never the Apps tile");
         assert_eq!(nth_app(&tiles, 1), Some(groups[1].key()));
         assert_eq!(nth_app(&tiles, 2), Some(groups[2].key()));
-        assert_eq!(nth_app(&tiles, 3), None, "stacks and Trash are not counted");
+        assert_eq!(nth_app(&tiles, 3), None, "folders and Trash are not counted");
         assert_eq!(nth_app(&[], 0), None);
     }
 

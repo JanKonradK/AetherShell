@@ -1,23 +1,27 @@
 //! Recycle Bin state and actions for the dock's trash tile (`SHQueryRecycleBinW` / `IFileOperation`).
 //!
 //! Recycling always goes through `IFileOperation` with `FOFX_RECYCLEONDELETE` on a private STA
-//! worker, so it is undoable and never deletes permanently.
+//! worker. Windows would delete for good where there is no Recycle Bin (network folders, some USB
+//! drives) or where a file is too big for it; [`OnlyRecycle`] refuses that.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::core::{implement, Ref, Result as WinResult, HRESULT, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{E_ABORT, HWND};
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FileOperation, IFileOperation, IShellItem, SHChangeNotifyDeregister, SHChangeNotifyRegister,
+    FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHChangeNotifyDeregister, SHChangeNotifyRegister,
     SHCreateItemFromParsingName, SHEmptyRecycleBinW, SHGetSpecialFolderLocation, SHQueryRecycleBinW,
     CSIDL_BITBUCKET, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     SHChangeNotifyEntry, SHCNE_ALLEVENTS, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHERB_NOCONFIRMATION,
-    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
+    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 
 /// Recycle Bin contents across all drives.
@@ -78,6 +82,38 @@ fn run_sta<R>(f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
     r
 }
 
+/// Lets an item go only when it goes to the Recycle Bin.
+#[implement(IFileOperationProgressSink)]
+struct OnlyRecycle {
+    refused: Arc<AtomicBool>,
+}
+
+#[rustfmt::skip]
+impl IFileOperationProgressSink_Impl for OnlyRecycle_Impl {
+    fn PreDeleteItem(&self, flags: u32, _: Ref<'_, IShellItem>) -> WinResult<()> {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0 {
+            return Ok(());
+        }
+        self.refused.store(true, Ordering::Release);
+        Err(E_ABORT.into())
+    }
+    fn StartOperations(&self) -> WinResult<()> { Ok(()) }
+    fn FinishOperations(&self, _: HRESULT) -> WinResult<()> { Ok(()) }
+    fn PreRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> WinResult<()> { Ok(()) }
+    fn PostRenameItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<'_, IShellItem>) -> WinResult<()> { Ok(()) }
+    fn PreMoveItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> WinResult<()> { Ok(()) }
+    fn PostMoveItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<'_, IShellItem>) -> WinResult<()> { Ok(()) }
+    fn PreCopyItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR) -> WinResult<()> { Ok(()) }
+    fn PostCopyItem(&self, _: u32, _: Ref<'_, IShellItem>, _: Ref<'_, IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<'_, IShellItem>) -> WinResult<()> { Ok(()) }
+    fn PostDeleteItem(&self, _: u32, _: Ref<'_, IShellItem>, _: HRESULT, _: Ref<'_, IShellItem>) -> WinResult<()> { Ok(()) }
+    fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> WinResult<()> { Ok(()) }
+    fn PostNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<'_, IShellItem>) -> WinResult<()> { Ok(()) }
+    fn UpdateProgress(&self, _: u32, _: u32) -> WinResult<()> { Ok(()) }
+    fn ResetTimer(&self) -> WinResult<()> { Ok(()) }
+    fn PauseTimer(&self) -> WinResult<()> { Ok(()) }
+    fn ResumeTimer(&self) -> WinResult<()> { Ok(()) }
+}
+
 fn recycle_on_sta(paths: &[PathBuf]) -> Result<(), String> {
     // SAFETY: COM objects live only on this STA thread.
     unsafe {
@@ -86,12 +122,19 @@ fn recycle_on_sta(paths: &[PathBuf]) -> Result<(), String> {
         let flags = FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMATION.0 as u32 | FOF_SILENT.0 as u32 | FOF_NOERRORUI.0 as u32;
         op.SetOperationFlags(windows::Win32::UI::Shell::FILEOPERATION_FLAGS(flags | FOFX_RECYCLEONDELETE.0))
             .map_err(|e| e.to_string())?;
+        let refused = Arc::new(AtomicBool::new(false));
+        let sink: IFileOperationProgressSink = OnlyRecycle { refused: refused.clone() }.into();
+        op.Advise(&sink).map_err(|e| e.to_string())?;
         for p in paths {
             let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(p.as_os_str()), None::<&IBindCtx>)
                 .map_err(|_| format!("Couldn't find {}", p.display()))?;
             op.DeleteItem(&item, None).map_err(|e| e.to_string())?;
         }
-        op.PerformOperations().map_err(|_| "Moving to the Recycle Bin failed".to_string())?;
+        let done = op.PerformOperations();
+        if refused.load(Ordering::Acquire) {
+            return Err("Stopped: the Recycle Bin can't hold every file, and nothing is deleted for good".into());
+        }
+        done.map_err(|_| "Moving to the Recycle Bin failed".to_string())?;
         if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
             return Err("Moving to the Recycle Bin was cancelled".into());
         }
@@ -121,14 +164,19 @@ pub struct RecycleWatch {
 }
 
 impl RecycleWatch {
-    /// Watches the Recycle Bin for `hwnd` (UI thread). `None` when the shell refuses.
+    /// Watches the Recycle Bin for `hwnd` (UI thread). `None` when `hwnd` is invalid or the shell refuses.
     pub fn start(hwnd: isize, msg: u32) -> Option<Self> {
+        let target = HWND(hwnd as *mut _);
+        // SAFETY: read-only window validity check before registering a shell notification.
+        if hwnd == 0 || !unsafe { IsWindow(Some(target)).as_bool() } {
+            return None;
+        }
         // SAFETY: the PIDL is copied by SHChangeNotifyRegister and freed here.
         unsafe {
             let pidl: *mut ITEMIDLIST = SHGetSpecialFolderLocation(None, CSIDL_BITBUCKET as i32).ok()?;
             let entry = SHChangeNotifyEntry { pidl, fRecursive: false.into() };
             let id = SHChangeNotifyRegister(
-                HWND(hwnd as *mut _),
+                target,
                 SHCNRF_ShellLevel | SHCNRF_NewDelivery,
                 SHCNE_ALLEVENTS.0 as i32,
                 msg,
@@ -154,6 +202,19 @@ impl Drop for RecycleWatch {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_items_bound_for_the_bin_may_go() {
+        let refused = Arc::new(AtomicBool::new(false));
+        let sink: IFileOperationProgressSink = OnlyRecycle { refused: refused.clone() }.into();
+        // SAFETY: a plain call into our own object; the item is not looked at.
+        unsafe {
+            assert!(sink.PreDeleteItem(TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 | 1, None).is_ok());
+            assert!(!refused.load(Ordering::Acquire));
+            assert!(sink.PreDeleteItem(1, None).is_err());
+        }
+        assert!(refused.load(Ordering::Acquire));
+    }
+
     // Never call `empty` here: it empties the real Recycle Bin.
     #[test]
     fn refuses_unsafe_input_without_side_effects() {
@@ -162,5 +223,7 @@ mod tests {
         assert!(recycle(&[PathBuf::from("x")]).is_err());
         assert!(recycle(&[PathBuf::from(r"C:\definitely\missing\aether-x.txt")]).is_err());
         assert!(RecycleState { items: 0, bytes: 9 }.is_empty());
+        // Invalid HWND fails acquisition cleanly without leaking PIDL or COM state.
+        assert!(RecycleWatch::start(0, 0x8001).is_none());
     }
 }

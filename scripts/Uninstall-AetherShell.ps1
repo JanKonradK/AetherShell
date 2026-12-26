@@ -3,9 +3,14 @@
     Uninstalls AetherShell for the current user and restores the Windows taskbar.
 
 .DESCRIPTION
-    1. Runs `aether-shell.exe --restore-taskbar` so any taskbar / desktop change is undone.
-    2. Stops `aether-shell.exe` (and the retired `aether-lens.exe`).
-    3. Removes the `HKCU\...\Run\AetherShell` autostart entry and the Start Menu shortcuts.
+    1. Runs `aether-shell.exe --restore-taskbar` and waits for its result, so any taskbar / desktop
+       change is undone.
+    2. Stops the installed `aether-shell.exe` (and the retired `aether-lens.exe`) of this session.
+       When step 1 failed it runs once more now. When that fails too, nothing is removed: the
+       program that can restore Windows and its records stay, and the script ends with an error.
+       `-Force` removes them anyway.
+    3. Removes the `HKCU\...\Run\AetherShell` autostart entry and the Start Menu shortcuts that
+       start this installation.
     4. Removes the per-user default-app candidates of Aether Photos / Video: the
        `HKCU\Software\Classes\AetherShell.*` ProgIDs (AetherShell.Photo, AetherShell.Video), the
        `HKCU\Software\AetherShell\Capabilities` key (then `HKCU\Software\AetherShell` when empty) and
@@ -25,6 +30,9 @@
     Also deletes `%APPDATA%\AetherShell` (config.v3.toml, legacy config.toml, notes, and the
     Debloat-Windows11.ps1 registry backups that Restore-Windows11.ps1 needs).
 
+.PARAMETER Force
+    Removes AetherShell even if the Windows desktop could not be restored.
+
 .EXAMPLE
     .\Uninstall-AetherShell.ps1 -WhatIf
     .\Uninstall-AetherShell.ps1
@@ -33,7 +41,8 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$RemoveElevated,
-    [switch]$PurgeConfig
+    [switch]$PurgeConfig,
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -64,6 +73,70 @@ function Test-IsAdmin {
     (New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+$script:leftovers = 0
+# ---- Shell processes (this block is the same in Install- and Uninstall-AetherShell.ps1) ----
+# Only the installed copy in this session counts. The guard ("--guard") waits for the shell to end
+# and then puts the taskbar back: it is never stopped while it may still have to do that.
+$script:roleNames = @('aether-shell.exe', 'aether-lens.exe')
+
+function Get-InstalledRole([string]$Dir) {
+    $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+    $prefix = [System.IO.Path]::GetFullPath($Dir).TrimEnd('\') + '\'
+    foreach ($name in $script:roleNames) {
+        foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter "Name='$name'" -ErrorAction SilentlyContinue)) {
+            if ($p.SessionId -ne $session) { continue }
+            # An elevated copy does not tell its path; it is reported, not touched.
+            $known = [bool]$p.ExecutablePath
+            if ($known -and -not $p.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            [pscustomobject]@{ Id = [int]$p.ProcessId; Known = $known; Guard = ([string]$p.CommandLine) -match '\s--guard(\s|$)' }
+        }
+    }
+}
+
+function Send-ShellClose([int[]]$Ids) {
+    if (-not ('AetherShellSetup.Native' -as [type])) {
+        Add-Type -Namespace AetherShellSetup -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr FindWindowEx(System.IntPtr parent, System.IntPtr after, string cls, string title);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint pid);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern bool PostMessage(System.IntPtr hwnd, uint msg, System.IntPtr wp, System.IntPtr lp);
+'@
+    }
+    $h = [IntPtr]::Zero
+    while ($true) {
+        $h = [AetherShellSetup.Native]::FindWindowEx([IntPtr]::Zero, $h, 'AetherShellBar', $null)
+        if ($h -eq [IntPtr]::Zero) { break }
+        $owner = [uint32]0
+        $null = [AetherShellSetup.Native]::GetWindowThreadProcessId($h, [ref]$owner)
+        if ($Ids -contains [int]$owner) { $null = [AetherShellSetup.Native]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+    }
+}
+
+function Wait-RoleExit([string]$Dir, [int]$Seconds, [switch]$Guards) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $left = @(Get-InstalledRole $Dir | Where-Object { $_.Known -and ($Guards -or -not $_.Guard) })
+        if ($left.Count -eq 0 -or (Get-Date) -ge $deadline) { return $left }
+        Start-Sleep -Milliseconds 150
+    }
+}
+
+# Closes the shell, then lets the guard finish. Returns the ids that still run.
+function Stop-InstalledRole([string]$Dir) {
+    $shell = @(Get-InstalledRole $Dir | Where-Object { $_.Known -and -not $_.Guard })
+    if ($shell.Count -gt 0) {
+        Send-ShellClose ([int[]]@($shell | ForEach-Object { $_.Id }))
+        foreach ($p in @(Wait-RoleExit $Dir 8)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    }
+    # The guard tries for up to 30 s while Explorer is away.
+    foreach ($p in @(Wait-RoleExit $Dir 35 -Guards)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    $null = Wait-RoleExit $Dir 2 -Guards
+    @(Get-InstalledRole $Dir | ForEach-Object { $_.Id })
+}
+# ---- End of the common block ----
+
 function Remove-PathIfPresent([string]$Path, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
     if ($PSCmdlet.ShouldProcess($Path, "Remove $Label")) {
@@ -72,6 +145,7 @@ function Remove-PathIfPresent([string]$Path, [string]$Label) {
             Write-Host "Removed $Label ($Path)" -ForegroundColor Yellow
         } catch {
             Write-Warning "Could not remove $Path : $($_.Exception.Message)"
+            $script:leftovers++
         }
     }
 }
@@ -84,43 +158,50 @@ if ($RemoveElevated -and -not (Test-IsAdmin) -and -not $WhatIfPreference) {
 Set-Location -LiteralPath $env:TEMP
 
 # ---- 1. Restore the Windows taskbar first --------------------------------------
-if (Test-Path -LiteralPath $installedShell) {
-    if ($PSCmdlet.ShouldProcess($installedShell, 'Run --restore-taskbar')) {
-        try {
-            $p = Start-Process -FilePath $installedShell -ArgumentList '--restore-taskbar' -PassThru -WindowStyle Hidden
-            if (-not $p.WaitForExit(15000)) {
-                Write-Warning '--restore-taskbar did not finish within 15 s; continuing.'
-            } else {
-                Write-Host 'Windows taskbar restored.' -ForegroundColor Green
-            }
-        } catch {
-            Write-Warning "Could not run --restore-taskbar: $($_.Exception.Message)"
+# Exit codes: 0 restored; 4 restored, but the config file could not be updated (it stays in
+# %APPDATA% anyway); everything else means that something of Windows is still replaced.
+function Invoke-Restore {
+    try {
+        $p = Start-Process -FilePath $installedShell -ArgumentList '--restore-taskbar' -PassThru -WindowStyle Hidden
+        # Reading the handle now keeps ExitCode readable after the process ended.
+        $null = $p.Handle
+        if (-not $p.WaitForExit(60000)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Write-Warning '--restore-taskbar did not finish within 60 s.'
+            return $false
         }
+        if ($p.ExitCode -in 0, 4) { return $true }
+        Write-Warning "--restore-taskbar failed (exit code $($p.ExitCode))."
+    } catch {
+        Write-Warning "Could not run --restore-taskbar: $($_.Exception.Message)"
     }
-} else {
+    $false
+}
+
+$restored = $true
+$haveShell = Test-Path -LiteralPath $installedShell
+if (-not $haveShell) {
     Write-Host "No installed binary at $installedShell; skipping taskbar restore."
+} elseif ($PSCmdlet.ShouldProcess($installedShell, 'Run --restore-taskbar')) {
+    $restored = Invoke-Restore
 }
 
 # ---- 2. Stop running instances -------------------------------------------------
-$names = @('aether-shell', 'aether-lens')
-foreach ($p in @(Get-Process -Name $names -ErrorAction SilentlyContinue)) {
-    if ($PSCmdlet.ShouldProcess("$($p.ProcessName) (pid $($p.Id))", 'Close')) {
-        try { if ($p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() } } catch {}
-    }
-}
-if (-not $WhatIfPreference) {
-    $deadline = (Get-Date).AddSeconds(5)
-    while ((Get-Date) -lt $deadline -and @(Get-Process -Name $names -ErrorAction SilentlyContinue).Count -gt 0) {
-        Start-Sleep -Milliseconds 150
-    }
-    foreach ($p in @(Get-Process -Name $names -ErrorAction SilentlyContinue)) {
-        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-    }
-    Start-Sleep -Milliseconds 250
-    $left = @(Get-Process -Name $names -ErrorAction SilentlyContinue)
+if ($PSCmdlet.ShouldProcess($installDir, 'Close the running AetherShell')) {
+    $left = @(Stop-InstalledRole $installDir)
     if ($left.Count -gt 0) {
-        Write-Warning "PID(s) $($left.Id -join ', ') still running (elevated?). Exit AetherShell from the tray, then re-run."
+        $msg = "PID(s) $($left -join ', ') still running (elevated?). Exit AetherShell from the tray, then run this again."
+        if ($Force) { Write-Warning $msg } else { throw $msg }
     }
+    if (-not $restored) {
+        # With the shell gone nobody hides the taskbar again, and the config is free.
+        $restored = Invoke-Restore
+    }
+    if (-not $restored -and -not $Force) {
+        throw ("The Windows desktop could not be restored, so nothing was removed. Sign out and in (or restart Explorer), " +
+            "run `"$installedShell`" --restore-taskbar, then run this script again. -Force removes AetherShell anyway.")
+    }
+    if ($haveShell -and $restored) { Write-Host 'Windows taskbar restored.' -ForegroundColor Green }
 }
 
 # ---- 3. Optional elevated helper -----------------------------------------------
@@ -145,12 +226,16 @@ if ($RemoveElevated) {
 # ---- 4. Autostart and shortcuts -----------------------------------------------
 if (Test-Path -LiteralPath $runKeyPath) {
     $run = Get-Item -LiteralPath $runKeyPath
-    if (($run.GetValueNames() -contains 'AetherShell') -and $PSCmdlet.ShouldProcess("$runKeyPath\AetherShell", 'Remove autostart entry')) {
+    # Another copy's entry is not ours to remove.
+    $ours = ([string]$run.GetValue('AetherShell')).IndexOf($installedShell, [StringComparison]::OrdinalIgnoreCase) -ge 0
+    if ($ours -and $PSCmdlet.ShouldProcess("$runKeyPath\AetherShell", 'Remove autostart entry')) {
         Remove-ItemProperty -LiteralPath $runKeyPath -Name 'AetherShell'
         Write-Host 'Removed autostart entry.' -ForegroundColor Yellow
     }
 }
 foreach ($lnk in $shortcuts) {
+    if (-not (Test-Path -LiteralPath $lnk)) { continue }
+    if ((New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath -ne $installedShell) { continue }
     Remove-PathIfPresent $lnk 'Start Menu shortcut'
 }
 
@@ -213,4 +298,8 @@ if ($PurgeConfig) {
     Write-Host "Kept your settings in $roamingData (pass -PurgeConfig to delete them)."
 }
 
+if ($script:leftovers -gt 0) {
+    throw "AetherShell is not completely removed: $($script:leftovers) item(s) are still there (see above). Run this script again."
+}
+if ($WhatIfPreference) { return }
 Write-Host 'AetherShell uninstalled.' -ForegroundColor Green

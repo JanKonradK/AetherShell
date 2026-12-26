@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aether-ai"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "chrono",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "aether-audio"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "windows",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "aether-config"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "serde",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "aether-connectivity"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "dirs",
@@ -57,7 +57,7 @@ dependencies = [
 
 [[package]]
 name = "aether-elevated"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "serde",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "aether-files"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "dirs",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "aether-games"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "dirs",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "aether-launcher"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-config",
  "aether-files",
@@ -103,11 +103,12 @@ dependencies = [
 
 [[package]]
 name = "aether-lens"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-config",
  "aether-connectivity",
  "aether-types",
+ "aether-ui",
  "arboard",
  "chrono",
  "image",
@@ -116,7 +117,7 @@ dependencies = [
 
 [[package]]
 name = "aether-oleio"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "image",
  "parking_lot",
@@ -126,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "aether-shell"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-ai",
  "aether-audio",
@@ -154,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "aether-system"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "arboard",
@@ -167,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "aether-types"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "dirs",
  "serde",
@@ -177,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "aether-ui"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-types",
  "parking_lot",
@@ -188,11 +189,13 @@ dependencies = [
 
 [[package]]
 name = "aether-wm"
-version = "0.5.0"
+version = "6.3.0"
 dependencies = [
  "aether-system",
  "aether-types",
  "parking_lot",
+ "serde",
+ "serde_json",
  "windows",
 ]
 

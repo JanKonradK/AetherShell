@@ -19,9 +19,9 @@ fn kind_of(name: &str) -> Option<HostKind> {
     hf::allowlisted(name)
 }
 
-fn journal_frozen(list: &[FrozenHost]) {
+fn journal_frozen(list: &[FrozenHost]) -> bool {
     let list = list.to_vec();
-    let _ = crate::taskbar_ctl::update_journal(move |j| j.frozen = list);
+    crate::taskbar_ctl::update_journal(move |j| j.frozen = list).is_ok()
 }
 
 /// Hosts frozen right now.
@@ -61,8 +61,8 @@ pub fn sync(kinds: &[HostKind]) -> Vec<FrozenHost> {
             list.push(entry.clone());
             list.clone()
         };
-        journal_frozen(&next);
-        if hf::freeze(&p, true).is_err() {
+        // Not on record: a crash could not resume it, so it keeps running.
+        if !journal_frozen(&next) || hf::freeze(&p, true).is_err() {
             failed = true;
             let next = {
                 let mut list = FROZEN.lock();

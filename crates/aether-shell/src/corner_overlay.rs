@@ -20,8 +20,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST,
-    IDC_ARROW, SWP_SHOWWINDOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, SWP_SHOWWINDOW, WA_INACTIVE, WM_ACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::appbar::MonitorInfo;
@@ -235,6 +235,10 @@ fn paint(h: HWND) {
         if !hdc.is_invalid() {
             o.surface.blit(hdc, ps.rcPaint);
         }
+        let s = scale(&o.monitor);
+        aether_ui::uia::publish(h, || {
+            aether_ui::uia::canvas_tree("Hot corners", &c, ((0, 0), s), |hit| corner_editor::describe(&o.ed, &v, hit))
+        });
         o.hits = c.hits;
         failed && o.surface.should_retry()
     });
@@ -269,6 +273,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
             }
             WM_ERASEBKGND => return LRESULT(1),
+            WM_GETOBJECT => {
+                if let Some(r) = aether_ui::uia::get_object(hwnd, wp, lp, invalidate) {
+                    return r;
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
             WM_ACTIVATE if wp.0 & 0xFFFF == WA_INACTIVE as usize => {
                 // Every floating surface hides on blur.
                 if with(|o| o.hwnd == hwnd) == Some(true) {

@@ -80,6 +80,8 @@ pub const WM_APP_GUARD_EVENT: u32 = WM_APP + 81;
 /// Window styler/tiler event from the `aether-wm` thread.
 #[allow(dead_code)]
 pub const WM_APP_WM_EVENT: u32 = WM_APP + 82;
+/// A wallpaper was read for the glass surfaces (`glass`); `wParam` = the request it answers.
+pub const WM_APP_GLASS: u32 = WM_APP + 83;
 /// `COPYDATASTRUCT::dwData` tag of a `--preset` / `--restore-windows` IPC request sent with
 /// `WM_COPYDATA` to the running bar ("AEP1"). A tag, not a message id.
 pub const WM_APP_PRESET_IPC: usize = 0x4145_5031;
@@ -111,7 +113,7 @@ mod tests {
             WM_APP_CONTROL_CENTER, WM_APP_TODAY, WM_APP_APP_MENU, WM_APP_DOCK_EVENT, WM_APP_CARD, WM_APP_WIN_S,
             WM_APP_RECYCLE_CHANGED, WM_AETHER_FRAME, WM_DOCK_APPBAR, WM_DOCK_WINDOWS, WM_DOCK_RECYCLE, WM_DOCK_AUDIO, WM_APP_DOCK_HINTS,
             WM_APP_CHORD, WM_APP_OSD, WM_APP_TRAY_STATE, WM_APP_WIFI, WM_APP_BT, WM_APP_VOLUME_EXT,
-            WM_APP_CONFIRM, WM_APP_GUARD_EVENT, WM_APP_WM_EVENT,
+            WM_APP_CONFIRM, WM_APP_GUARD_EVENT, WM_APP_WM_EVENT, WM_APP_GLASS,
         ];
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();

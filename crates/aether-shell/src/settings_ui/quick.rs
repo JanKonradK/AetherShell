@@ -279,6 +279,10 @@ mod tests {
             OsChange::WmEnabled(false) => "Window styling turns off",
             OsChange::WmTilingChords(true) => "Win+Alt and the arrow keys tile windows",
             OsChange::WmTilingChords(false) => "Win+Alt and the arrow keys belong to Windows again",
+            OsChange::AltTab(true) => "Alt+Tab opens the Snow window switcher",
+            OsChange::AltTab(false) => "Alt+Tab opens the Windows switcher again",
+            OsChange::KeepInReach(true) => "Windows with a hidden title bar move back into view",
+            OsChange::KeepInReach(false) => "Windows stay where they are",
         }
     }
 

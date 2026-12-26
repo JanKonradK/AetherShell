@@ -76,6 +76,7 @@ impl Session {
     fn merged(old: Session, mut new: Session) -> Session {
         new.plan.before = old.plan.before;
         new.plan.changes = new.plan.before.diff(&new.plan.after);
+        new.plan.dock_auto_hide = old.plan.dock_auto_hide.or(new.plan.dock_auto_hide);
         if let Kind::Preset(_) = old.kind {
             if new.kind == Kind::Taskbar {
                 new.kind = old.kind;
@@ -103,7 +104,7 @@ pub fn arm_taskbar(prev: TaskbarMode, cfg: &aether_types::Config) {
     let after = aether_types::OsSurfaceState::from_config(cfg);
     let before = aether_types::OsSurfaceState { taskbar_mode: prev, ..after.clone() };
     let changes = before.diff(&after);
-    let plan = PresetPlan { preset: PresetId::FullShell, before, after, changes };
+    let plan = PresetPlan { preset: PresetId::FullShell, before, after, changes, ..PresetPlan::default() };
     start(Session::new(Kind::Taskbar, plan, Instant::now()));
 }
 
@@ -114,12 +115,15 @@ fn start(session: Session) {
     };
     if session.plan.is_noop() {
         stop_tick();
-        let _ = aether_config::clear_pending();
+        settle();
         crate::confirm_banner::hide();
         return;
     }
     // Crash safety: the plan is on disk until Keep (taskbar sessions too).
-    let _ = aether_config::write_pending(&session.plan);
+    crate::app::shared().set_plan_settled(false);
+    if let Err(e) = aether_config::write_pending(&session.plan) {
+        crate::app::set_bar_toast(format!("A crash could not undo this change: {e}"), false);
+    }
     SESSION.with(|s| *s.borrow_mut() = Some(session));
     start_tick();
     crate::confirm_banner::sync();
@@ -172,11 +176,25 @@ fn take() -> Option<Session> {
 
 /// "Keep": the pending change becomes permanent. `false` when nothing is pending.
 pub fn keep() -> bool {
-    let kept = take().is_some();
-    if kept {
-        let _ = aether_config::clear_pending();
+    let Some(s) = take() else { return false };
+    // From here on an interruption finishes the change instead of undoing it. `after` is read again:
+    // other switches may have moved while the banner was up.
+    let after = aether_types::OsSurfaceState::from_config(&crate::app::config());
+    let plan = PresetPlan { phase: aether_types::PlanPhase::Kept, after, ..s.plan };
+    let _ = aether_config::write_pending(&plan);
+    settle();
+    true
+}
+
+/// Forgets the pending change without undoing it (an explicit restore replaces it).
+pub fn discard() {
+    let _ = take();
+}
+
+fn settle() {
+    if let Err(e) = desktop_preset::settle_on_disk() {
+        crate::app::set_bar_toast(e, false);
     }
-    kept
 }
 
 /// "Revert": restores the state before the pending change. `false` when nothing is pending.
@@ -189,7 +207,7 @@ pub fn revert() -> bool {
                     crate::app::edit_config(|c| c.desktop.taskbar_mode = s.plan.before.taskbar_mode);
                     crate::app::sync_shell_guard();
                     crate::app::sync_taskbar();
-                    let _ = aether_config::clear_pending();
+                    settle();
                 }
             }
             true
@@ -310,7 +328,7 @@ mod tests {
         full.after.apply_to(&mut cfg);
         // Settings then flips the taskbar to auto-hide inside the window.
         let after = OsSurfaceState { taskbar_mode: TaskbarMode::AutoHide, ..full.after.clone() };
-        let plan = PresetPlan { preset: PresetId::FullShell, before: full.after.clone(), after: after.clone(), changes: full.after.diff(&after) };
+        let plan = PresetPlan { preset: PresetId::FullShell, before: full.after.clone(), after: after.clone(), changes: full.after.diff(&after), ..PresetPlan::default() };
         let second = Session::new(Kind::Taskbar, plan, t0 + Duration::from_secs(5));
         let merged = Session::merged(first, second);
         assert_eq!(merged.kind, Kind::Preset(PresetId::FullShell));

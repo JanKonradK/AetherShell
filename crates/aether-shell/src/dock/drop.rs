@@ -1,7 +1,8 @@
 //! External OLE drops onto the Dock (`WM_APP_DOCK_DROP`).
 //!
 //! Zones published to `ole_drop` after every layout: gaps between the pinned apps that are not open
-//! (drop an `.exe` / `.lnk` / `.url` there to keep it in the Dock at that place), app tiles (files open
+//! (drop an `.exe` / `.lnk` / `.url` there to keep it in the Dock at that place, or a folder to give
+//! it a tile of its own), app tiles (files open
 //! with that app; hovering a running app for 600 ms brings it forward — "spring-loading"), and
 //! Trash (files move to the Recycle Bin on a worker). Gap zones are listed first, so their edges
 //! win over the tiles they overlap.
@@ -31,6 +32,8 @@ pub enum ZoneTarget {
 pub enum DropAction {
     None,
     Pin { paths: Vec<String>, index: usize },
+    /// Folders that get a tile.
+    AddFolders(Vec<PathBuf>),
     OpenWith { exe: String, paths: Vec<String> },
     Recycle(Vec<PathBuf>),
 }
@@ -81,7 +84,10 @@ pub fn decide(paths: &[PathBuf], target: Option<ZoneTarget>, open_with: Option<S
     match target {
         Some(ZoneTarget::Gap(index)) => {
             let pins: Vec<String> = strs.into_iter().filter(|p| is_pinnable_path(p)).collect();
-            if pins.is_empty() {
+            let folders: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
+            if pins.is_empty() && !folders.is_empty() {
+                DropAction::AddFolders(folders)
+            } else if pins.is_empty() {
                 DropAction::None
             } else {
                 DropAction::Pin { paths: pins, index }
@@ -141,7 +147,7 @@ impl SpringLoad {
 mod tests {
     use super::*;
     use crate::dock::layout::{compute, Screen};
-    use crate::dock::state::{StackKind, Tile};
+    use crate::dock::state::Tile;
     use aether_types::DockPosition;
     use windows::Win32::Foundation::RECT;
 
@@ -153,7 +159,7 @@ mod tests {
             app(3, Section::Running, false),
             app(1, Section::Pinned, true),
             app(2, Section::Pinned, true),
-            other(TileKey::Stack(StackKind::Downloads), Section::Utility),
+            other(TileKey::Folder(1), Section::Utility),
             other(TileKey::Trash, Section::Utility),
         ];
         compute(&tiles, Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 120, seam: false }, pos, 48.0, 0)
@@ -193,6 +199,8 @@ mod tests {
         assert_eq!(decide(&files, Some(ZoneTarget::Gap(1)), None), DropAction::None, "documents are not pinned");
         let apps = vec![p(r"C:\x\tool.exe"), p(r"C:\d\a.txt"), p(r"C:\s\App.lnk")];
         assert_eq!(decide(&apps, Some(ZoneTarget::Gap(2)), None), DropAction::Pin { paths: vec![r"C:\x\tool.exe".into(), r"C:\s\App.lnk".into()], index: 2 });
+        let dir = std::env::temp_dir();
+        assert_eq!(decide(&[dir.clone(), p(r"C:\d\a.txt")], Some(ZoneTarget::Gap(0)), None), DropAction::AddFolders(vec![dir]));
         assert_eq!(decide(&files, None, None), DropAction::None);
         assert_eq!(quoted_args(&[r"C:\a b\c.txt".into(), "d".into()]), r#""C:\a b\c.txt" "d""#);
     }

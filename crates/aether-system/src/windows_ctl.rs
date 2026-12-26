@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetShellWindow,
     GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
+    InternalGetWindowText, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GW_OWNER,
     HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
     WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
@@ -124,19 +124,23 @@ pub fn move_active_to_other_monitor() -> bool {
     if mons.len() < 2 {
         return false;
     }
+    // SAFETY: takes any handle value; a stale one only answers no.
     let cur = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
     let idx = mons.iter().position(|m| *m == cur).unwrap_or(0);
     let next = mons[(idx + 1) % mons.len()];
     let (Some(from), Some(to)) = (work_area(cur), work_area(next)) else { return false };
+    // SAFETY: takes any handle value; a stale one only answers no.
     let was_max = unsafe { IsZoomed(h).as_bool() };
     restore_if_needed(h);
     let mut wr = RECT::default();
+    // SAFETY: valid out-buffer; a stale window makes the call fail.
     if unsafe { GetWindowRect(h, &mut wr) }.is_err() {
         return false;
     }
     let (x, y, w, hh) = map_rect(wr, from, to);
     let ok = place(h, x, y, w, hh);
     if was_max {
+        // SAFETY: a stale window makes the call fail.
         unsafe {
             let _ = ShowWindow(h, SW_MAXIMIZE);
         }
@@ -289,6 +293,24 @@ fn window_title(hwnd: HWND) -> String {
 
 /// Every top-level app window in Z-order (topmost first), excluding this process.
 pub fn top_level_windows() -> Vec<TopWindow> {
+    list_windows(false)
+}
+
+/// [`top_level_windows`] and this process's own app windows (`WS_EX_APPWINDOW`, such as Settings).
+/// Never sends a message, so a busy or hung window cannot hold up the caller.
+pub fn switchable_windows() -> Vec<TopWindow> {
+    list_windows(true)
+}
+
+/// Title of a window of this process: the plain query would send a message to its thread.
+fn own_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    // SAFETY: fixed buffer; reads the title without a message.
+    let n = unsafe { InternalGetWindowText(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn list_windows(own: bool) -> Vec<TopWindow> {
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let v = &mut *(lp.0 as *mut Vec<HWND>);
         v.push(hwnd);
@@ -301,8 +323,16 @@ pub fn top_level_windows() -> Vec<TopWindow> {
     }
     let me = std::process::id();
     all.into_iter()
-        .filter(|&h| is_app_window(h))
         .filter_map(|h| {
+            if window_pid(h) == me {
+                // SAFETY: read-only queries.
+                let shown = own && unsafe { IsWindowVisible(h).as_bool() && GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW.0 != 0 } && !is_cloaked(h);
+                // SAFETY: read-only query.
+                return shown.then(|| TopWindow { hwnd: h.0 as isize, pid: me, title: own_title(h), minimized: unsafe { IsIconic(h).as_bool() } });
+            }
+            if !is_app_window(h) {
+                return None;
+            }
             let pid = resolve_app_pid(h);
             (pid != 0 && pid != me).then(|| TopWindow {
                 hwnd: h.0 as isize,

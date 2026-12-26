@@ -572,6 +572,7 @@ impl Default for AppearanceConfig {
 pub struct DesignTokens {
     pub theme: ThemeName,
     pub winter_scene: bool,
+    pub high_contrast: bool,
     pub palette: ThemePalette,
     pub accent2: u32,
     pub surface_hi: u32,
@@ -612,35 +613,51 @@ impl DesignTokens {
 
     /// Derive clamped, validated tokens from a [`Config`].
     pub fn from_config(cfg: &Config) -> Self {
-        let theme = cfg.resolved_theme();
+        Self::from_config_with_high_contrast(cfg, None)
+    }
+
+    /// Derive tokens from [`Config`], overriding surface and ink tokens with Windows High Contrast
+    /// system colors (opaque Matte, crisp borders, no glass or winter scenery) when `hc` is `Some`.
+    pub fn from_config_with_high_contrast(cfg: &Config, hc: Option<SystemHighContrast>) -> Self {
+        let high_contrast = hc.is_some();
+        let theme = hc.map_or_else(|| cfg.resolved_theme(), SystemHighContrast::resolve);
         let mut pal = theme.palette;
-        let opacity = cfg.opacity.clamp(0.5, 1.0);
+        let opacity = if high_contrast { 1.0 } else { cfg.opacity.clamp(0.5, 1.0) };
+        let surface_style = if high_contrast { SurfaceStyle::Matte } else { cfg.appearance.surface_style };
         let light = cfg.theme.is_light();
-        match cfg.appearance.surface_style {
-            // Light themes have no true-black variant (dark ink would vanish): OLED reads as Matte.
-            SurfaceStyle::Oled if light => {
-                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, 0xFF);
-                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, 0xFF);
+        if !high_contrast {
+            match surface_style {
+                // Light themes have no true-black variant (dark ink would vanish): OLED reads as Matte.
+                SurfaceStyle::Oled if light => {
+                    pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, 0xFF);
+                    pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, 0xFF);
+                }
+                // Dark ink needs a light backing whatever the wallpaper: light glass keeps a high floor.
+                SurfaceStyle::Glass if light => {
+                    pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, (218.0 * opacity).round().max(0xE6 as f32) as u8);
+                    pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, (232.0 * opacity).round().max(0xF0 as f32) as u8);
+                }
+                SurfaceStyle::Oled if cfg.theme == ThemeName::Hearth => {}
+                SurfaceStyle::Oled => {
+                    pal.bar_bg = 0x000000F5;
+                    pal.panel_bg = 0x050507FC;
+                }
+                SurfaceStyle::Glass => {
+                    pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, (218.0 * opacity).round() as u8);
+                    pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, (232.0 * opacity).round() as u8);
+                    // Groups on glass are a translucent lift of the ink, so the wallpaper colour runs
+                    // through them instead of stopping at an opaque box.
+                    let lift = |t: f32, a: u8| ThemePalette::with_alpha(palette::mix_rgb(pal.text, pal.panel_bg, t), a);
+                    (pal.pill_bg, pal.pill_hover) = (lift(0.32, 0x40), lift(0.38, 0x73));
+                    // Hairlines take this colour at their own alpha, so it is quiet by itself.
+                    pal.border = lift(0.30, 0x99);
+                }
+                SurfaceStyle::Matte => {
+                    pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, 0xFF);
+                    pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, 0xFF);
+                }
+                SurfaceStyle::Elevated => {}
             }
-            // Dark ink needs a light backing whatever the wallpaper: light glass keeps a high floor.
-            SurfaceStyle::Glass if light => {
-                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, (218.0 * opacity).round().max(0xE6 as f32) as u8);
-                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, (232.0 * opacity).round().max(0xF0 as f32) as u8);
-            }
-            SurfaceStyle::Oled if cfg.theme == ThemeName::Hearth => {}
-            SurfaceStyle::Oled => {
-                pal.bar_bg = 0x000000F5;
-                pal.panel_bg = 0x050507FC;
-            }
-            SurfaceStyle::Glass => {
-                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, (218.0 * opacity).round() as u8);
-                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, (232.0 * opacity).round() as u8);
-            }
-            SurfaceStyle::Matte => {
-                pal.bar_bg = ThemePalette::with_alpha(pal.bar_bg, 0xFF);
-                pal.panel_bg = ThemePalette::with_alpha(pal.panel_bg, 0xFF);
-            }
-            SurfaceStyle::Elevated => {}
         }
         let ui_scale = cfg.typography.ui_scale.clamp(0.85, 1.35);
         let body_size = cfg.typography.base_font_size.clamp(11.0, 18.0) * ui_scale;
@@ -651,14 +668,15 @@ impl DesignTokens {
         let window_radius = (corner_radius * 1.5).min(22.0);
         Self {
             theme: cfg.theme,
-            winter_scene: cfg.theme == ThemeName::Hearth && cfg.appearance.winter_scene,
+            winter_scene: !high_contrast && cfg.theme == ThemeName::Hearth && cfg.appearance.winter_scene,
+            high_contrast,
             palette: pal,
             accent2: theme.accent2,
             surface_hi: theme.surface_hi,
             control_hi: theme.control_hi,
             selected_bg: theme.selected_bg,
             on_accent: theme.on_accent,
-            surface_style: cfg.appearance.surface_style,
+            surface_style,
             opacity,
             font_family: if cfg.typography.font_family.trim().is_empty() {
                 "Segoe UI Variable Text".into()
@@ -684,8 +702,8 @@ impl DesignTokens {
             window_radius,
             bar_padding_h: cfg.appearance.bar_padding_h.clamp(4.0, 18.0),
             bar_gap: cfg.appearance.bar_gap.clamp(2.0, 14.0),
-            border_width: cfg.appearance.border_width.clamp(0.0, 2.0),
-            shadow_strength: cfg.appearance.shadow_strength.clamp(0.0, 1.5),
+            border_width: if high_contrast { cfg.appearance.border_width.clamp(1.0, 2.0) } else { cfg.appearance.border_width.clamp(0.0, 2.0) },
+            shadow_strength: if high_contrast { 0.0 } else { cfg.appearance.shadow_strength.clamp(0.0, 1.5) },
         }
     }
 }
@@ -1175,6 +1193,20 @@ pub enum DockPosition {
     Right,
 }
 
+/// Colours of the ring around the active app; they turn slowly around its icon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RingColors {
+    #[default]
+    Google,
+    Gemini,
+    Ice,
+}
+
+impl RingColors {
+    pub const ALL: [Self; 3] = [Self::Google, Self::Gemini, Self::Ice];
+}
+
 /// Floating ULW App Dock configuration (disabled by default).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1194,14 +1226,19 @@ pub struct DockConfig {
     pub window_exes: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub auto_hide: bool,
+    /// Shows a tile for each of [`Self::folders`].
     #[serde(default = "default_true")]
     pub stacks: bool,
+    /// Folders with a tile of their own, in order: `screenshots`, `downloads` or a full path.
+    pub folders: Vec<String>,
     /// Trailing Recycle Bin tile (opt-in).
     #[serde(default)]
     pub trash: bool,
     /// Unread counts and a sound mark on app icons.
     #[serde(default = "default_true")]
     pub activity: bool,
+    /// Colours of the active app's ring.
+    pub ring_colors: RingColors,
     /// Pure macOS-style dock (icon-only, clean macOS spacing, no persistent title labels).
     #[serde(default)]
     pub pure_macos: bool,
@@ -1225,6 +1262,47 @@ impl DockConfig {
     pub const ICON_MIN: f32 = 20.0;
     pub const ICON_MAX: f32 = 60.0;
     pub const ICON_DEFAULT: f32 = 48.0;
+    /// Entries of [`Self::folders`] that follow the system instead of naming a path.
+    pub const SCREENSHOTS: &'static str = "screenshots";
+    pub const DOWNLOADS: &'static str = "downloads";
+    /// Folder tiles at most.
+    pub const FOLDERS_MAX: usize = 8;
+
+    pub fn default_folders() -> Vec<String> {
+        vec![Self::SCREENSHOTS.into(), Self::DOWNLOADS.into()]
+    }
+
+    /// The folders to show: no blanks, none twice, [`Self::FOLDERS_MAX`] at most.
+    pub fn folder_list(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for f in self.folders.iter().map(|f| f.trim()).filter(|f| !f.is_empty()) {
+            if out.len() < Self::FOLDERS_MAX && !out.iter().any(|o| o.eq_ignore_ascii_case(f)) {
+                out.push(f);
+            }
+        }
+        out
+    }
+
+    /// Adds a folder tile; `false` when it is there already or the list is full.
+    pub fn add_folder(&mut self, folder: &str) -> bool {
+        let folder = folder.trim();
+        let list = self.folder_list();
+        if folder.is_empty() || list.len() >= Self::FOLDERS_MAX || list.iter().any(|f| f.eq_ignore_ascii_case(folder)) {
+            return false;
+        }
+        self.folders.push(folder.into());
+        true
+    }
+
+    /// Takes a folder tile away. Without the last one the tiles are off, and turning them on
+    /// again brings Screenshots and Downloads back.
+    pub fn remove_folder(&mut self, folder: &str) {
+        self.folders.retain(|f| !f.trim().eq_ignore_ascii_case(folder.trim()));
+        if self.folder_list().is_empty() {
+            self.stacks = false;
+            self.folders = Self::default_folders();
+        }
+    }
 
     /// Icon edge in range; not-a-number falls back to the default.
     pub fn clamp_icon(size: f32) -> f32 {
@@ -1255,8 +1333,10 @@ impl Default for DockConfig {
             window_exes: Default::default(),
             auto_hide: true,
             stacks: true,
+            folders: Self::default_folders(),
             trash: false,
             activity: true,
+            ring_colors: RingColors::Google,
             pure_macos: false,
             displays: Vec::new(),
             multi_monitor: false,
@@ -1293,6 +1373,13 @@ pub struct DesktopConfig {
     /// v5.1 (Full Shell): volume/media keys show the AetherShell OSD instead of the Windows flyout.
     #[serde(default)]
     pub replace_osd: bool,
+    /// Alt+Tab opens Snow's window switcher. The only switch that lets the shell see Tab at all.
+    #[serde(default)]
+    pub alt_tab: bool,
+    /// Bring a window's title bar back from under the bar or above the screen (`reach`). Off by
+    /// default: it moves other apps' windows.
+    #[serde(default)]
+    pub keep_in_reach: bool,
     /// With `replace_osd`: let media keys reach Windows (SMTC) instead of AetherShell.
     #[serde(default)]
     pub pass_media_keys: bool,
@@ -1315,6 +1402,8 @@ impl Default for DesktopConfig {
             hide_desktop_icons: false,
             shell_chords: false,
             replace_osd: false,
+            alt_tab: false,
+            keep_in_reach: false,
             pass_media_keys: false,
             restore_monitor: None,
             tray_uia: true,
@@ -2465,8 +2554,27 @@ pub struct SettingSpec {
     pub elevated_note: Option<&'static str>,
 }
 
+/// Whether `ShellExecute` should get no verb for `target`: shortcuts and Start menu items.
+///
+/// The default action of both is to open. Asked for `"open"` by name, Windows builds the whole
+/// context menu and leaves 10 to 65 registry keys open in our process with every launch.
+pub fn opens_without_verb(target: &str) -> bool {
+    let t = target.trim().trim_matches('"').to_ascii_lowercase();
+    t.ends_with(".lnk") || t.starts_with(r"shell:appsfolder\")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_shortcuts_and_start_items_open_without_a_verb() {
+        for t in [r"C:\Menu\App.LNK", r#""C:\a b.lnk""#, r"shell:AppsFolder\Family_1!App"] {
+            assert!(super::opens_without_verb(t), "{t}");
+        }
+        for t in ["notes.txt", r"C:\app.exe", "ms-settings:display", "shell:Downloads", "https://example.com/a.lnk?x", ""] {
+            assert!(!super::opens_without_verb(t), "{t}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -2707,11 +2815,28 @@ files_internal = true
         assert_eq!(c.pinned_apps, ["explorer.exe", "wt.exe", "ms-settings:"]);
         assert!(c.favorite_folders.iter().all(|f| f.name != "AetherShell"));
         assert!(!c.dock.trash && c.dock.stacks && c.dock.auto_hide);
+        assert_eq!(c.dock.folder_list(), ["screenshots", "downloads"]);
         assert_eq!((c.config_version, c.bar_layout.version), (CONFIG_VERSION, BAR_LAYOUT_VERSION));
         // No developer checkout path is baked into the defaults.
         // `Debug` escapes `\` as `\\`; normalize separators before matching.
         let dbg = format!("{c:?}").replace(r"\\", r"\").replace('/', r"\").to_ascii_lowercase();
         assert!(!dbg.contains(r"documents\aethershell") && !dbg.contains(r"target\release"));
+    }
+
+    #[test]
+    fn dock_folders_are_added_once_and_come_back_after_the_last() {
+        let mut d: DockConfig = toml::from_str("folders = [' screenshots ', '', 'Screenshots', 'D:\\Work']").unwrap();
+        assert_eq!(d.folder_list(), ["screenshots", r"D:\Work"]);
+        assert!(!d.add_folder(r"d:\work") && !d.add_folder("  ") && d.add_folder(DockConfig::DOWNLOADS));
+        for i in 0..20 {
+            d.add_folder(&format!(r"D:\{i}"));
+        }
+        assert_eq!(d.folder_list().len(), DockConfig::FOLDERS_MAX);
+        for f in d.folder_list().into_iter().map(String::from).collect::<Vec<_>>() {
+            assert!(d.stacks);
+            d.remove_folder(&f);
+        }
+        assert!(!d.stacks && d.folders == DockConfig::default_folders());
     }
 
     #[test]
@@ -2816,7 +2941,7 @@ id = "clock"
     fn v51_desktop_flags_default_off_and_monitor_all_roundtrips() {
         let c = Config::default();
         let d = &c.desktop;
-        assert!(!d.hide_desktop_icons && !d.shell_chords && !d.replace_osd && !d.pass_media_keys);
+        assert!(!d.hide_desktop_icons && !d.shell_chords && !d.replace_osd && !d.pass_media_keys && !d.alt_tab);
         assert!(d.restore_monitor.is_none() && d.tray_uia);
         assert!(!c.show_seconds);
         let empty: Config = toml::from_str("[desktop]\nreplace_win_s = false\n").unwrap();

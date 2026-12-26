@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW, SetWindowPos, ShowWindow, CS_DROPSHADOW,
     EVENT_SYSTEM_FOREGROUND, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    WINEVENT_OUTOFCONTEXT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW,
+    WINEVENT_OUTOFCONTEXT, WM_GETOBJECT, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -255,7 +255,8 @@ pub fn sync() {
     let (w, h) = (crate::appbar::scale_px(W, dpi), crate::appbar::scale_px(H, dpi));
     let x = (mon.work.left + mon.work.right) / 2 - w / 2;
     let y = mon.work.top + crate::appbar::scale_px(GAP_DIP, dpi);
-    with_banner(|b| {
+    let opened = with_banner(|b| {
+        let opened = !b.visible;
         if b.dpi != dpi || b.size_px != (w, h) {
             b.surface.reset();
             b.tracker.invalidate();
@@ -271,7 +272,12 @@ pub fn sync() {
             };
             b.fg_hook = (!h.is_invalid()).then_some(h);
         }
+        opened
     });
+    if let Some(v) = view_now(None).filter(|_| opened == Some(true)) {
+        // It never takes the focus, so a screen reader has to be told.
+        aether_ui::uia::announce(hwnd, &format!("{} {}. {} or Revert.", v.question, confirm::countdown_text(v.secs_left), v.keep_label));
+    }
     // SAFETY: own topmost no-activate popup.
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -376,6 +382,9 @@ fn paint(hwnd: HWND) {
         with_banner(|b| {
             let Some(v) = view_now(b.hover) else { return false };
             let canvas = build(&tokens, &v);
+            aether_ui::uia::publish(hwnd, || {
+                aether_ui::uia::canvas_tree("Keep or revert", &canvas, ((0, 0), b.dpi.max(96) as f32 / 96.0), |_| Some(Default::default()))
+            });
             let _ = b.surface.paint(a.gfx.ui(), hwnd, b.size_px, b.dpi.max(96), &tokens, tokens.surface_hi, &canvas.cmds);
             true
         })
@@ -404,6 +413,9 @@ fn hit_at(lp: LPARAM) -> Option<Hit> {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_GETOBJECT => aether_ui::uia::get_object(hwnd, wp, lp, || crate::app::invalidate(hwnd))
+            // SAFETY: default handling with the original parameters.
+            .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) }),
         WM_PAINT => {
             paint(hwnd);
             LRESULT(0)

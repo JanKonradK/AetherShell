@@ -83,7 +83,7 @@ impl Calendar {
 
         let row_h = (c.tokens.body_size * 1.75).ceil().max(28.);
         let grid = Rect::new(PAD, y + h + 8., IW, row_h * 7. + 12.);
-        let paper = c.tokens.theme == aether_types::ThemeName::Hearth;
+        let paper = c.tokens.theme == aether_types::ThemeName::Hearth && !aether_ui::frost::wanted(&c.tokens);
         if paper {
             let p = aether_types::HEARTH_PAPER;
             c.grad(grid, 12., p.panel_bg, p.bar_bg, true);

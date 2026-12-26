@@ -416,6 +416,116 @@ fn query_latency_three_million_entries() {
     assert!(p99 < Duration::from_millis(10), "p99 {p99:?}");
 }
 
+const CLASSES: &[(&str, &[&str])] = &[
+    ("short", &["a", "c", "re", "sc", "x9"]),
+    ("common word", &["report", "readme", "log", "png", "texture"]),
+    ("two words", &["photo img", "main index", "steam save", "project data", "report pdf"]),
+    ("extension", &["ext:pdf", "ext:rs", ".rs", "ext:pdf,docx", "ext:c", "report ext:pdf"]),
+    ("wildcard", &["*.json", "*.png", "rep*txt", "main*.rs", "?udget"]),
+    ("path", &[r"c:\", r"c:\report", r"report invoice\photo", r"main\", r"photo img\log"]),
+    ("rare", &["budget_final4242", "texture12", "screenshot 2026", "photo_img77", "scene_util9"]),
+    ("no match", &["zz_nothing_here", "qqqqq", "ext:zzz", "report zzzz", "xyzzy.pdf"]),
+];
+
+/// 1,000 samples for each kind of query, and where the time goes:
+/// `cargo test --release -p aether-files -- --ignored --nocapture query_classes`.
+#[test]
+#[ignore = "release-only benchmark"]
+fn query_classes_three_million_entries() {
+    let idx = big_index(3_000_000);
+    let mut slow = Vec::new();
+    for (class, queries) in CLASSES {
+        let mut times: Vec<Duration> = (0..1000)
+            .map(|i| {
+                let t0 = Instant::now();
+                std::hint::black_box(idx.search(queries[i % queries.len()], None, 20));
+                t0.elapsed()
+            })
+            .collect();
+        times.sort();
+        let at = |q: usize| times[(times.len() * q / 100).min(times.len() - 1)];
+        eprintln!("{class:>12}: p50 {:?} p95 {:?} p99 {:?} max {:?}", at(50), at(95), at(99), times[times.len() - 1]);
+        for q in *queries {
+            let [pick, score, paths] = query::stages(&idx.live.read(), q, 20, now());
+            eprintln!("  {q:>24}: candidates {pick:?}, scoring {score:?}, paths {paths:?}");
+        }
+        if at(99) >= Duration::from_millis(10) {
+            slow.push(*class);
+        }
+    }
+    assert!(slow.is_empty(), "p99 at or above 10 ms: {slow:?}");
+}
+
+/// The narrowed search finds exactly what reading every entry finds.
+#[test]
+fn search_agrees_with_reading_every_entry() {
+    let idx = big_index(20_000);
+    let live = idx.live.read();
+    let base = &live.base;
+    let all: Vec<(String, String, bool)> = (base.root_count()..base.len())
+        .map(|i| (fold(base.name(i)).into_owned(), base.full_folded(i), base.nodes()[i].is_dir()))
+        .collect();
+    let ext = |name: &str, want: &[&str]| name.rsplit_once('.').is_some_and(|(_, e)| want.contains(&e));
+    type Want<'a> = Box<dyn Fn(&str, &str, bool) -> bool + 'a>;
+    let cases: Vec<(&str, Want)> = vec![
+        ("report", Box::new(|n, _, _| n.contains("report"))),
+        ("REPORT", Box::new(|n, _, _| n.contains("report"))),
+        ("main index", Box::new(|n, _, _| n.contains("main") && n.contains("index"))),
+        ("texture12", Box::new(|n, _, _| n.contains("texture12"))),
+        ("ext:pdf", Box::new(|n, _, d| !d && ext(n, &["pdf"]))),
+        ("ext:pdf,docx", Box::new(|n, _, d| !d && ext(n, &["pdf", "docx"]))),
+        ("ext:pdf,zzz", Box::new(|n, _, d| !d && ext(n, &["pdf"]))),
+        ("ext:zzz,yyy", Box::new(|_, _, _| false)),
+        ("ext:c", Box::new(|n, _, d| !d && ext(n, &["c"]))),
+        ("ext:c,rs", Box::new(|n, _, d| !d && ext(n, &["c", "rs"]))),
+        (r"photo\rep", Box::new(|n, f, _| n.contains("rep") && f.contains(r"photo\rep"))),
+        ("*.json", Box::new(|n, _, d| !d && ext(n, &["json"]))),
+        ("report ext:rs", Box::new(|n, _, d| !d && n.contains("report") && ext(n, &["rs"]))),
+        (".rs", Box::new(|n, _, _| n.contains(".rs"))),
+        ("rep*txt", Box::new(|n, _, _| n.contains("rep") && n.contains("txt"))),
+        (r"photo\ report", Box::new(|n, f, _| n.contains("report") && f.contains(r"photo\"))),
+        ("re", Box::new(|n, _, _| n.starts_with("re"))),
+        ("qqqqq", Box::new(|_, _, _| false)),
+    ];
+    for (q, want) in cases {
+        let mut expect: Vec<&str> = all.iter().filter(|(n, f, d)| want(n, f, *d)).map(|(_, f, _)| f.as_str()).collect();
+        expect.sort_unstable();
+        expect.dedup();
+        let hits = idx.search(q, None, 50_000);
+        let relaxed = q.contains(' ') || q.contains("p*"); // a part may also match in the folder name, always ranked lower
+        let mut got: Vec<String> = hits.iter().map(|h| fold_path(&h.full_path)).collect();
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score), "{q}: order");
+        if relaxed {
+            got.retain(|f| expect.binary_search(&f.as_str()).is_ok());
+        }
+        got.sort_unstable();
+        assert_eq!(got, expect, "{q}");
+        // The first page is the head of the full ranking.
+        let page: Vec<i32> = idx.search(q, None, 20).iter().map(|h| h.score).collect();
+        let head: Vec<i32> = hits.iter().take(20).map(|h| h.score).collect();
+        if !relaxed {
+            assert_eq!(page, head, "{q}: first page");
+        }
+    }
+}
+
+#[test]
+fn walked_paths_match_the_plain_ones() {
+    for idx in [big_index(20_000), synthetic(50)] {
+        let live = idx.live.read();
+        for step in [1, 7, 333] {
+            let mut walk = query::PathWalk::new(&live.base);
+            for i in (0..live.base.len()).step_by(step) {
+                assert_eq!(walk.full(i as u32), live.base.full_folded(i));
+            }
+            // Out of order costs time, never correctness.
+            for i in [live.base.len() - 1, 0, 5, 2] {
+                assert_eq!(walk.full(i as u32), live.base.full_folded(i));
+            }
+        }
+    }
+}
+
 /// Measures the real machine (read-only crawl of the fixed drives into a temp file):
 /// `cargo test --release -p aether-files -- --ignored --nocapture real_drives`.
 #[test]

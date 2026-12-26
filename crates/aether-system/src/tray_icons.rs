@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -22,7 +22,7 @@ use aether_types::{TrayItem, TrayState};
 use parking_lot::Mutex;
 use windows::core::{w, BSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, RECT};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_BINARY,
     RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
@@ -467,25 +467,85 @@ enum Req {
     Probe(SyncSender<Vec<ProbeRow>>),
 }
 
-/// Handle to the single tray worker thread. At most one request is in flight: a call made
-/// while the worker is still busy returns "unavailable" at once instead of queueing.
+/// Handle to the single lazy, idle-exiting tray worker thread. At most one request is in flight:
+/// a call made while the worker is still busy returns "unavailable" at once instead of queueing.
+/// After [`IDLE_EXIT`] without requests the thread exits cleanly, dropping `IUIAutomation` and
+/// calling `CoUninitialize`.
 #[derive(Clone)]
 pub struct TrayWorker {
-    tx: Sender<Req>,
+    tx: Arc<Mutex<Option<SyncSender<Req>>>>,
+    auto_spawn: bool,
     busy: Arc<AtomicBool>,
     /// Last bounding rects by key (served when the worker is busy).
     rects: Arc<Mutex<HashMap<u64, RECT>>>,
 }
 
+const IDLE_EXIT: Duration = Duration::from_secs(30);
+
+struct Mta(bool);
+
+impl Mta {
+    fn enter() -> Self {
+        // SAFETY: per-thread COM MTA init, balanced in Drop when this call succeeded.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Mta {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the successful CoInitializeEx on this same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 impl TrayWorker {
-    /// Spawns the MTA worker. COM and UIA are created lazily on the first request.
+    /// Creates a lazy MTA tray worker (0 threads until the first request).
     pub fn spawn() -> Option<Self> {
-        let (tx, rx) = mpsc::channel();
-        let busy = Arc::new(AtomicBool::new(false));
-        let rects = Arc::new(Mutex::new(HashMap::new()));
-        let (b, r) = (busy.clone(), rects.clone());
-        std::thread::Builder::new().name("aether-tray-uia".into()).spawn(move || run(rx, b, r)).ok()?;
-        Some(Self { tx, busy, rects })
+        Some(Self {
+            tx: Arc::new(Mutex::new(None)),
+            auto_spawn: true,
+            busy: Arc::new(AtomicBool::new(false)),
+            rects: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn send_req(&self, req: Req) -> bool {
+        let mut slot = self.tx.lock();
+        let req = match slot.as_ref() {
+            Some(tx) => match tx.try_send(req) {
+                Ok(()) => return true,
+                Err(mpsc::TrySendError::Full(_)) => return false,
+                Err(mpsc::TrySendError::Disconnected(r)) => {
+                    *slot = None;
+                    if !self.auto_spawn {
+                        return false;
+                    }
+                    r
+                }
+            },
+            None => {
+                if !self.auto_spawn {
+                    return false;
+                }
+                req
+            }
+        };
+        let (tx, rx) = mpsc::sync_channel(4);
+        if tx.try_send(req).is_err() {
+            return false;
+        }
+        let (slot_arc, b, r) = (self.tx.clone(), self.busy.clone(), self.rects.clone());
+        let ok = std::thread::Builder::new()
+            .name("aether-tray-uia".into())
+            .stack_size(512 * 1024)
+            .spawn(move || run(rx, slot_arc, b, r))
+            .is_ok();
+        if ok {
+            *slot = Some(tx);
+        }
+        ok
     }
 
     fn request<T>(&self, make: impl FnOnce(SyncSender<T>) -> Req, timeout: Duration) -> Option<T> {
@@ -493,7 +553,7 @@ impl TrayWorker {
             return None;
         }
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.tx.send(make(tx)).is_err() {
+        if !self.send_req(make(tx)) {
             self.busy.store(false, Ordering::Release);
             return None;
         }
@@ -727,7 +787,8 @@ pub fn live_action(name:&str, exe:Option<&str>, menu:bool) -> Result<Option<(i32
                 }
             }
         }
-        if !expanded && !find_overflow().is_some_and(|h|unsafe{IsWindowVisible(h).as_bool()}) {
+        // SAFETY: read-only window visibility query on Explorer's overflow HWND.
+        if !expanded && !find_overflow().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() }) {
             if let Some((_,e))=buttons.iter().find(|(b,_)|b.root==TrayRoot::Taskbar &&
                 b.automation_id.as_ref()=="SystemTrayIcon" && b.class_name.as_ref()=="SystemTray.NormalButton"
                 && b.name.trim().eq_ignore_ascii_case("Show hidden icons")) {
@@ -763,11 +824,29 @@ struct WorkerState {
     decoded: HashMap<u64, bool>,
 }
 
-fn run(rx: Receiver<Req>, busy: Arc<AtomicBool>, rects: Arc<Mutex<HashMap<u64, RECT>>>) {
-    // SAFETY: dedicated thread, MTA for its whole life.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+fn run(
+    rx: Receiver<Req>,
+    slot: Arc<Mutex<Option<SyncSender<Req>>>>,
+    busy: Arc<AtomicBool>,
+    rects: Arc<Mutex<HashMap<u64, RECT>>>,
+) {
+    let _mta = Mta::enter();
     let mut st = WorkerState { uia: None, elements: HashMap::new(), icon_bytes: HashMap::new(), decoded: HashMap::new() };
-    while let Ok(req) = rx.recv() {
+    loop {
+        let req = match rx.recv_timeout(IDLE_EXIT) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Timeout) => {
+                let mut g = slot.lock();
+                if let Ok(r) = rx.try_recv() {
+                    drop(g);
+                    r
+                } else {
+                    *g = None;
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         if st.uia.is_none() {
             st.uia = Uia::create();
         }
@@ -1152,8 +1231,16 @@ mod tests {
 
     /// A worker whose thread never answers.
     fn silent_worker() -> (TrayWorker, Receiver<Req>) {
-        let (tx, rx) = mpsc::channel();
-        (TrayWorker { tx, busy: Arc::new(AtomicBool::new(false)), rects: Arc::default() }, rx)
+        let (tx, rx) = mpsc::sync_channel(4);
+        (
+            TrayWorker {
+                tx: Arc::new(Mutex::new(Some(tx))),
+                auto_spawn: false,
+                busy: Arc::new(AtomicBool::new(false)),
+                rects: Arc::default(),
+            },
+            rx,
+        )
     }
 
     #[test]

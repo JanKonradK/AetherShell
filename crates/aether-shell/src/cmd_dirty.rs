@@ -51,6 +51,7 @@ fn base_key(cmd: &Cmd) -> u64 {
         | Cmd::Bitmap { rect, .. }
         | Cmd::BitmapRounded { rect, .. }
         | Cmd::BitmapCover { rect, .. }
+        | Cmd::Frost { rect, .. }
         | Cmd::PushClip(rect) => h_rect(&mut h, rect),
         Cmd::BitmapLive { rect, slot, .. } => {
             h_rect(&mut h, rect);
@@ -141,6 +142,12 @@ fn content(cmd: &Cmd, h: &mut DefaultHasher) {
             h.write_u64(bitmap.key);
             h.write_usize(bitmap.bgra.as_ptr() as usize);
         }
+        Cmd::Frost { radius, fallback, fillet, .. } => {
+            h_f(h, *radius);
+            h.write_u32(*fallback);
+            fillet.hash(h);
+            h.write_u64(aether_ui::frost::generation());
+        }
         Cmd::PushTransform { scale, dx, dy, .. } => {
             h_f(h, *scale);
             h_f(h, *dx);
@@ -162,7 +169,8 @@ fn raw_bounds(cmd: &Cmd) -> Option<Rect> {
         | Cmd::Bitmap { rect, .. }
         | Cmd::BitmapRounded { rect, .. }
         | Cmd::BitmapCover { rect, .. }
-        | Cmd::BitmapLive { rect, .. } => Some(*rect),
+        | Cmd::BitmapLive { rect, .. }
+        | Cmd::Frost { rect, .. } => Some(*rect),
         Cmd::StrokeRect { rect, width, .. }
         | Cmd::StrokeRectLive { rect, width, .. }
         | Cmd::GradStrokeRect { rect, width, .. } => {

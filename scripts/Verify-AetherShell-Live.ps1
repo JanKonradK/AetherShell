@@ -4,7 +4,7 @@
 .DESCRIPTION
     The strict gates (Medium IL, no vendor GPU DLLs, memory / handle budgets, idle CPU) apply to
     the main shell only: the `aether-shell` process that owns the `AetherShellBar` window. Other
-    `aether-shell` processes (Files / Photos / Video role subprocesses) are listed as a census
+    `aether-shell` processes (guard, Lens and other roles) are listed as a census
     with warnings, never failures.
 .PARAMETER IdleCpu
     Also measure idle CPU: the TotalProcessorTime delta over -IdleSeconds must average
@@ -114,7 +114,6 @@ function Write-ProcessCensus([int]$MainPid) {
     $others = @(Get-Process -Name 'aether-shell' -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne $MainPid })
     if ($others.Count -eq 0) {
         Write-Host "[INFO] Census: no other aether-shell processes."
-        return
     }
     foreach ($o in $others) {
         $notes = @()
@@ -130,6 +129,11 @@ function Write-ProcessCensus([int]$MainPid) {
         }
         Write-Warning ("Census: aether-shell PID {0} is not the main shell: {1}" -f $o.Id, ($notes -join ' | '))
     }
+    # Everything AetherShell runs, together (private bytes, not working set).
+    $group = @(Get-Process -Name 'aether-shell', 'aether-elevated' -ErrorAction SilentlyContinue)
+    $priv = ($group | Measure-Object -Property PrivateMemorySize64 -Sum).Sum / 1MB
+    $hnd = ($group | Measure-Object -Property HandleCount -Sum).Sum
+    Write-Host ("[INFO] Process group: {0} process(es), {1:N1} MB private, {2} handles" -f $group.Count, $priv, $hnd)
 }
 
 $existing = Get-MainShell
@@ -203,12 +207,12 @@ if ($proc) {
     $maxPriv = ($samples | Measure-Object -Property PrivateMB -Maximum).Maximum
     $maxHnd  = ($samples | Measure-Object -Property Handles -Maximum).Maximum
     if ($maxPriv -gt 300) {
-        throw "Private WS exceeded hard cap 300 MB: $maxPriv MB"
+        throw "Private memory exceeded hard cap 300 MB: $maxPriv MB"
     }
     if ($maxHnd -gt 850) {
         throw "HandleCount exceeded 850 budget: $maxHnd"
     }
-    Write-Host "[PASS] Integrity=Medium (0x2000) | 0 amd*/ati*/nv*/ig* GPU driver DLLs | Peak Private WS: $maxPriv MB (<=220 target) | Peak Handles: $maxHnd (<=850)" -ForegroundColor Green
+    Write-Host "[PASS] Integrity=Medium (0x2000) | 0 amd*/ati*/nv*/ig* GPU driver DLLs | Peak private memory: $maxPriv MB (<=220 target) | Peak Handles: $maxHnd (<=850)" -ForegroundColor Green
     Write-ProcessCensus -MainPid $proc.Id
 
     if ($IdleCpu) {

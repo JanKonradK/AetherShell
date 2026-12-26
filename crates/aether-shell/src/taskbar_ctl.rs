@@ -128,7 +128,12 @@ pub fn update_journal(f: impl FnOnce(&mut TaskbarJournal)) -> Result<(), String>
 /// Writes a controller journal, keeping the guard's fields of the journal on disk.
 fn write_controller_journal(path: &Path, j: TaskbarJournal) -> Result<(), String> {
     let _g = JOURNAL_LOCK.lock();
-    let j = j.carry(read_journal_at(path).as_ref());
+    let old = read_journal_at(path);
+    if old.is_none() && path.exists() {
+        // Damaged: kept next to the new one for inspection.
+        let _ = fs::rename(path, path.with_extension("bad.json"));
+    }
+    let j = j.carry(old.as_ref());
     write_journal_at(path, &j)
 }
 
@@ -228,7 +233,20 @@ impl TaskbarController {
         Ok(())
     }
 
+    /// The guard may have been closed from outside: starts another one, or, when that fails, puts
+    /// Windows back rather than run without a way back. `Ok(false)` = nothing was wrong.
+    pub fn check_guard(&mut self) -> Result<bool, String> {
+        let needed = self.current_mode != TaskbarMode::Untouched || self.icons_hidden;
+        if !needed || self.guard.as_mut().is_some_and(GuardHandle::is_alive) {
+            return Ok(false);
+        }
+        self.ensure_guard().map(|()| true).inspect_err(|_| self.restore_on_exit())
+    }
+
     fn ensure_guard(&mut self) -> Result<(), String> {
+        if self.guard.as_mut().is_some_and(|g| !g.is_alive()) {
+            self.guard = None;
+        }
         if self.guard.is_none() {
             self.guard = Some(spawn_guard().ok_or("Taskbar watchdog could not start")?);
         }

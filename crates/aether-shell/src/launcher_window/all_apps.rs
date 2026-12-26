@@ -223,8 +223,7 @@ pub(super) fn draw(c: &mut Canvas<LaunchHit>, v: &LauncherView<'_>) {
         let next = layout.sections.iter().find(|n| n.y > s.y).map_or(f32::MAX, |n| list.y + n.y - v.scroll);
         let top = list.y.min(next - HEADER_H);
         let r = Rect::new(list.x, top, list.w, HEADER_H);
-        let bg = super::root_fill(&c.pal, v.tokens);
-        c.fill(r, 0.0, bg);
+        super::fill_root(c, r, 0.0, v.tokens);
         draw_header(c, r, s.letter);
     }
     c.end_clip();

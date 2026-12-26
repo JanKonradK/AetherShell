@@ -190,6 +190,7 @@ fn serve_client(pipe: HANDLE, expected_shell: &Path) {
         let wait_until = Instant::now() + Duration::from_millis(250);
         let mut avail = 0u32;
         while Instant::now() < wait_until {
+            // SAFETY: the pipe handle is open for the whole call; `avail` is a valid out-pointer.
             if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut avail), None) }.is_err() {
                 break;
             }
@@ -350,18 +351,21 @@ fn main() {
                     })
                     .is_err()
                 {
+                    // SAFETY: we own this pipe handle and use it no more after this.
                     unsafe {
                         let _ = DisconnectNamedPipe(current_pipe);
                         let _ = CloseHandle(current_pipe);
                     }
                 }
             } else {
+                // SAFETY: we own this pipe handle and use it no more after this.
                 unsafe {
                     let _ = DisconnectNamedPipe(current_pipe);
                     let _ = CloseHandle(current_pipe);
                 }
             }
         } else {
+            // SAFETY: we own this pipe handle and use it no more after this.
             unsafe {
                 let _ = CloseHandle(current_pipe);
             }

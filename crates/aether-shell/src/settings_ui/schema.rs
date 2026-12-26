@@ -1,7 +1,7 @@
 //! Searchable catalog of every AetherShell setting and its binding onto [`Config`].
 
 use aether_types::{
-    AccentChoice, BarEdge, BarLayoutConfig, Config, CornerAction, DesignTokens, DockConfig, DockPosition, QuickActionPref, SettingKind,
+    AccentChoice, BarEdge, BarLayoutConfig, Config, CornerAction, DesignTokens, DockConfig, DockPosition, QuickActionPref, RingColors, SettingKind,
     SettingSpec, SettingValue, SurfaceStyle, TaskbarMode, ThemeName, WmCorners,
 };
 
@@ -116,6 +116,11 @@ choices!(DOCK_POS, DOCK_POS_VALUES: DockPosition => [
     ("left", "Left", DockPosition::Left),
     ("right", "Right", DockPosition::Right),
 ]);
+choices!(RING_COLORS, RING_COLOR_VALUES: RingColors => [
+    ("google", "Google", RingColors::Google),
+    ("gemini", "Gemini", RingColors::Gemini),
+    ("ice", "Ice", RingColors::Ice),
+]);
 pub(crate) fn corner_choices() -> (&'static [CornerAction], Choices) {
     (CORNER_VALUES, CORNERS)
 }
@@ -210,16 +215,19 @@ pub static SPECS: &[SettingSpec] = &[
     spec("dock.show_labels", "desktop", "Show running app labels", "Show app names under icons on the bottom edge", &["dock", "labels", "text", "open apps", "titles"], TOGGLE),
     spec("dock.multi_monitor", "desktop", "Follow the active app", "Move the dock when you switch displays", &["dock", "monitor", "display", "multi-monitor"], TOGGLE),
     spec("dock.position", "desktop", "Dock position", "", &["apps", "bottom", "left", "right"], select(DOCK_POS)),
-    spec("dock.pinned_only", "desktop", "Pinned apps only", "Hide unpinned apps while keeping stacks and Trash", &["dock", "favorites", "running", "open apps"], TOGGLE),
+    spec("dock.pinned_only", "desktop", "Pinned apps only", "Hide unpinned apps while keeping Recent and Trash", &["dock", "favorites", "running", "open apps"], TOGGLE),
     spec("dock.magnification_pct", "desktop", "Hover zoom", "Enlarge icons under the pointer", &["dock", "size", "magnification", "zoom"], slider(0.0, 15.0, 1.0, "%")),
     spec("dock.icon_size", "desktop", "Dock icon size", "", &["apps", "size", "large", "small"], slider(DockConfig::ICON_MIN, DockConfig::ICON_MAX, 1.0, " px")),
     spec("dock.activity", "desktop", "Show app activity", "Unread counts and a sound mark on icons", &["dock", "badges", "unread", "notifications", "audio", "mute"], TOGGLE),
-    spec("dock.stacks", "desktop", "Show Downloads / Screenshots stacks", "", &["apps", "folders", "downloads", "screenshots"], TOGGLE),
+    spec("dock.ring_colors", "desktop", "Active app ring", "Colours that turn slowly around the app in front", &["dock", "ring", "glow", "gemini", "google", "ice", "active", "color"], select(RING_COLORS)),
+    spec("dock.stacks", "desktop", "Show folders", "Screenshots, Downloads and your own. Right-click one to add or remove it", &["dock", "apps", "folders", "recent", "stacks", "captures", "downloads", "screenshots"], TOGGLE),
     spec("dock.trash", "desktop", "Show Recycle Bin", "", &["apps", "trash", "bin", "delete"], TOGGLE),
     spec("dock.hotkey", "desktop", "Dock hotkey", "", &["shortcut", "keyboard", "apps"], text("Win+Alt+D")),
     spec("desktop.taskbar_mode", "desktop", "Windows taskbar", "", &["windows", "hide", "replace", "opt-in"], select(TASKBAR)),
     elevated(spec("replace_win_key", "desktop", "Replace Win key", "Tap Win to open the App Drawer", &["start", "keyboard", "opt-in"], TOGGLE)),
     elevated(spec("desktop.replace_win_s", "desktop", "Replace Win+S", "Open Spotlight instead of Windows Search", &["search", "keyboard", "opt-in"], TOGGLE)),
+    elevated(spec("desktop.alt_tab", "desktop", "Alt+Tab", "Switch between live windows with Snow", &["switcher", "windows", "keyboard", "alt+tab", "opt-in"], TOGGLE)),
+    spec("desktop.keep_in_reach", "desktop", "Keep title bars in reach", "Moves a window down when its top is under the bar or off the screen", &["windows", "title bar", "offscreen", "alt+tab"], TOGGLE),
     elevated(spec("desktop.shell_chords", "desktop", "Windows shortcuts", "Win+A, Win+N, Win+V and Win+1\u{2026}9 open Snow", &["chords", "keyboard", "win+a", "win+w", "opt-in"], TOGGLE)),
     elevated(spec("apps.settings_win_i", "desktop", "Win+I opens these Settings", "Instead of Windows Settings", &["win+i", "keyboard", "system", "opt-in"], TOGGLE)),
     spec("desktop.hide_desktop_icons", "desktop", "Hide desktop icons", "", &["icons", "desktop", "clean", "opt-in"], TOGGLE),
@@ -279,7 +287,7 @@ pub static SPECS: &[SettingSpec] = &[
     spec("gaming.rtss_exe", "gaming", "RTSS", "", &["rivatuner", "statistics server", "path", "fps", "cap"], text("RTSS.exe")),
     spec("gaming.auto_cap_margin_hz", "gaming", "Auto cap margin", "Hz kept below the refresh rate", &["fps", "refresh", "vrr"], slider(0.0, 10.0, 1.0, " Hz")),
     spec("gaming.extra_game_dirs", "gaming", "Extra game folders", "Scanned for direct-launch games (right-click a game in the Gaming flyout to toggle direct launch)", &["library", "directory", "steam", "epic", "direct"], action("Manage folders")),
-    spec("ai.auto_discover_t3", "gaming", "Discover T3 Code caches", "Combine T3 provider caches with local Claude and Codex CLI logins", &["ai", "claude", "codex", "chatgpt", "t3", "quota", "usage"], TOGGLE),
+    spec("ai.auto_discover_t3", "gaming", "Find AI accounts", "Use local Claude and Codex logins and T3 Code caches when you refresh AI usage", &["ai", "claude", "codex", "chatgpt", "t3", "quota", "usage"], TOGGLE),
     spec("ai.edit_accounts", "gaming", "AI accounts", "Configure extra OAuth or JSON endpoints in ai_accounts.toml", &["ai", "claude", "codex", "usage", "quota", "accounts"], action("Edit accounts")),
     spec("ai.refresh", "gaming", "Refresh AI usage", "Poll connected AI accounts immediately", &["ai", "usage", "refresh", "quota"], action("Refresh now")),
     spec("media.watch_downloads", "gaming", "Watch Downloads", "List new media from your Downloads folder", &["folder", "media"], TOGGLE),
@@ -390,6 +398,8 @@ bool_fields! {
     "desktop.replace_win_s" => desktop.replace_win_s,
     "desktop.win_n_button" => desktop.win_n_button,
     "desktop.shell_chords" => desktop.shell_chords,
+    "desktop.alt_tab" => desktop.alt_tab,
+    "desktop.keep_in_reach" => desktop.keep_in_reach,
     "desktop.hide_desktop_icons" => desktop.hide_desktop_icons,
     "desktop.replace_osd" => desktop.replace_osd,
     "desktop.pass_media_keys" => desktop.pass_media_keys,
@@ -428,6 +438,7 @@ choice_fields! {
     "hot_corners.bottom_left" => (CORNERS, CORNER_VALUES, hot_corners.bottom_left),
     "hot_corners.bottom_right" => (CORNERS, CORNER_VALUES, hot_corners.bottom_right),
     "dock.position" => (DOCK_POS, DOCK_POS_VALUES, dock.position),
+    "dock.ring_colors" => (RING_COLORS, RING_COLOR_VALUES, dock.ring_colors),
     "wm.corners" => (WM_CORNERS, WM_CORNER_VALUES, wm.corners),
 }
 
@@ -563,6 +574,7 @@ pub fn hidden_note(cfg: &Config, id: &str) -> Option<&'static str> {
         | "dock.hotkey"
         | "dock.icon_size"
         | "dock.activity"
+        | "dock.ring_colors"
         | "dock.stacks"
         | "dock.trash" => (cfg.dock.enabled, "Applies when App Dock is on"),
         "dock.show_labels" => (
@@ -807,7 +819,7 @@ mod tests {
             let s = &SPECS[index_of(id).unwrap()];
             assert!(s.section == "launcher" && s.description.contains("Google"), "{id}");
         }
-        assert_eq!(filter_specs("google").len(), 2);
+        assert_eq!(filter_specs("google").len(), 3, "two web searches and the ring colours");
         assert_eq!(display_text("preferred_terminal", "wt.exe"), "wt");
         assert_eq!(display_text("preferred_terminal", ""), "");
         assert_eq!(display_text("gaming.rtss_exe", r"C:\RTSS\RTSS.exe"), "RTSS");

@@ -10,6 +10,8 @@ publish = false
 aether-system = { path = "../aether-system" }
 aether-types = { path = "../aether-types" }
 parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

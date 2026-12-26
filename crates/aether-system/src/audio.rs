@@ -151,6 +151,7 @@ fn with_endpoint<T>(f: impl FnOnce(&IAudioEndpointVolume) -> Result<T, String>) 
 }
 
 pub fn get_audio() -> AudioSnapshot {
+    // SAFETY: `v` is a live endpoint interface for the length of this closure; the context GUID is static.
     with_endpoint(|v| unsafe {
         let level = v.GetMasterVolumeLevelScalar().map_err(|e| e.to_string())?;
         let muted = v.GetMute().map_err(|e| e.to_string())?.as_bool();
@@ -169,6 +170,7 @@ pub fn get_audio() -> AudioSnapshot {
 
 pub fn set_volume(pct: u8) -> Result<(), String> {
     let level = pct.min(100) as f32 / 100.0;
+    // SAFETY: `v` is a live endpoint interface for the length of this closure; the context GUID is static.
     with_endpoint(|v| unsafe {
         v.SetMasterVolumeLevelScalar(level, &AETHER_AUDIO_CONTEXT)
             .map_err(|e| format!("SetMasterVolumeLevelScalar: {e}"))
@@ -434,6 +436,7 @@ mod tests {
         .join()
         .unwrap();
         // MTA worker thread (like the shell's pollers): one enumerator, reused by every poll.
+        // SAFETY: dedicated test thread initializes COM MTA before querying audio endpoints.
         std::thread::spawn(|| unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
             let _ = get_audio();

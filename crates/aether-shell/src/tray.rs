@@ -189,7 +189,7 @@ fn with_extras(entries: &mut Vec<MenuEntry>, cfg: &aether_types::Config) {
         matches!(e, MenuEntry::Action { id, .. } if command(id.0 as usize) == Some(TrayCommand::Launcher))
     });
     entries.insert(launcher.map_or(0, |i| i + 1), extra_entry(TrayExtra::AppMenu));
-    let row = if aether_types::OsSurfaceState::from_config(cfg).all_off() { TrayExtra::MakeDesktop } else { TrayExtra::RestoreTaskbar };
+    let row = if aether_types::OsSurfaceState::from_config(cfg).windows_untouched() { TrayExtra::MakeDesktop } else { TrayExtra::RestoreTaskbar };
     let exit_group = entries.iter().rposition(|e| matches!(e, MenuEntry::Separator)).unwrap_or(entries.len());
     entries.insert(exit_group, extra_entry(row));
     if crate::confirm::is_pending() {

@@ -9,10 +9,14 @@ No Electron, no WebView2, no GPU driver DLLs loaded into the UI process, and < 1
 ## Highlights
 
 - **Display-refresh-synced motion engine**: Driven by `DwmGetCompositionTimingInfo` and a high-resolution waitable timer (`0` `timeBeginPeriod`, `0` DXGI/DirectComposition, `0 Hz` when idle), with analytic springs, transform-only window reveals (`p99 < 0.3 ms`), dirty-rect partial ULW redraws (`p99 < 4.0 ms` even at 200% DPI), smooth pixel scrolling, and automatic suspension on lock, display-off, or fullscreen games.
-- **Calm Top Bar**: Clean macOS-inspired layout — vector Aether mark and active app title on the left, clock and borderless live status island in the center, contextual pills (`Gaming`, `Captures`, `Tray peek`) that hide when idle, and a unified status cluster on the right.
+- **Calm Top Bar**: Clean macOS-inspired layout — one unbroken bar with the snowflake and active app title on the left, clock and live status pill in the center, contextual pills (`Gaming`, `Captures`, `Tray peek`) that hide when idle, and a unified status cluster on the right.
   - **Multi-monitor** — [Settings → Displays](#displays-and-hot-corners) lets you choose which screens get a top bar, an App Dock and custom corner actions. Each bar has its own DPI and retained surface.
   - **Workspace** adds Switch windows, Spotlight, Quick note and Show desktop and moves the clock to the right. Use **Settings → Top bar → …** to add or remove any one of these shortcuts on your current layout. The clock supports a 12-hour or 24-hour format, optional seconds, and a date that can be automatic, always visible or hidden.
   - **Centerpiece + Adaptive Quick Action**: the center pill offers the one action you use most (Captures, Clipboard, Lens, Media, Notes…), or a fixed one you choose in **Settings → Top bar → Center action**. It changes at most once per 10 minutes and never under the pointer.
+  - **One frame**: an always-shown side Dock joins the bar with a smooth inside corner and shares its snowflake; panels grow out of the same shape. It is as thin as its icons allow (38 px at icon size 32). A bottom Dock stays on its own.
+  - **Rings**: open apps have a white ring that follows the icon's outline; the active app's ring turns slowly in Google, Gemini or Ice colors (**Settings → Dock & desktop**).
+  - **Files in the pill**: drop files or folders on the center pill to hold them, then drag them out to any app or folder. They are only ever copied or linked, never moved, and the list survives a restart.
+  - **Folders**: a Dock icon each for Screenshots, Downloads and any folder you add, opening one large panel with your newest files as real previews. Drag across an empty spot to select several, then drag them out, copy them or move them to the Recycle Bin. Every bar and Dock panel closes when you click outside it.
   - **Retained painting**: the bar and Settings paint only the dirty rect (`BeginPaint → render(rcPaint) → BitBlt → EndPaint`); `AETHER_OPAQUE_BAR=1` falls back to the previous full-frame path.
 - **Native Control Center & Today Popovers**:
   - **Control Center** (`344` DIP bento popover): Wi-Fi / Ethernet, Bluetooth, VPN, LocalSend, Aether Quiet mode (plus read-only Windows Do Not Disturb status), Screen Lens trigger, Sound device switcher + volume + collapsible per-app mixer, Display brightness (WMI + DDC/CI, hidden when unsupported, disabled in games) + Night Light link, real SMTC Now Playing with 64×64 album art and transport controls, system telemetry footer, battery indicator on laptops, Settings, and Power menu.
@@ -28,7 +32,7 @@ No Electron, no WebView2, no GPU driver DLLs loaded into the UI process, and < 1
 - Layouts live in `%LOCALAPPDATA%\AetherShell\launch-layouts.json`. For launchers, map a pin to its game executable under `[dock.window_exes]` or set the entry’s `match_exe`. Prefer the full path when apps share a filename. The default wait is 20 seconds. Set `timeout_s` up to 120 for a slow game. Windows places the window after it appears. Elevated apps and exclusive fullscreen games may resist placement. Try windowed or borderless mode.
 
   - **Window picker** (`Win+W` in Full Shell): every open window, most recently used first (the Dock's MRU), filtered as you type with per-window actions (**Topmost**, **Center**, **Opacity**, **Borderless** — experimental controls omitted for games); `Enter` brings it forward. No `Tab` binding involved.
-- **Dock**: Supports **Bottom**, **Left**, and **Right** edges with fixed-capacity ULW canvas + baked 9-slice shadow, open apps first and pinned apps that are closed in their own group after a separator (both in pin order; drag a pin within its group, or drop an open app among the pins to keep it), web apps opened in a browser window of their own (`--app=` or an installed site) as separate apps with the site's name and icon, identity-keyed slot springs, in-canvas gliding label pill, dark-icon backing plates, running indicators + `HSHELL_FLASH` attention highlights, live window previews on hover (switch, close or right-click a window), unread counts read from window titles, a playing / muted mark with per-app mute and `Ctrl`+scroll volume (`dock.activity`), prismatic squircle **luminous aura** on launching/active tiles (settling to `0 Hz` when idle), Apps trigger, Downloads and Screenshots stacks (Screenshots auto-hides when empty), optional native Recycle Bin tile (off by default), pointer-capture drag-to-reorder / drag-off-to-unpin, external `IDropTarget` drops (pin `.exe`/`.lnk`, open-with, recycle on Trash), scroll cycling between windows, scroll on the empty Dock for the main volume, `Shift`+click for a new window, `Ctrl+Shift`+click to open as administrator, subtle scale-only hover magnification (icons only, ≤ 1.15, no neighbour spread), `Win+1..9` for the n-th app (numbers follow the pin order, so they stay put when apps open and close) and `Win+T` for keyboard focus (Full Shell; hold `Win` to see the numbers), auto-hide edge reveal with fullscreen game concealment, and full keyboard navigation.
+- **Dock**: Supports **Bottom**, **Left**, and **Right** edges with fixed-capacity ULW canvas + baked 9-slice shadow, open apps first and pinned apps that are closed in their own group after a separator (both in pin order; drag a pin within its group, or drop an open app among the pins to keep it), web apps opened in a browser window of their own (`--app=` or an installed site) as separate apps with the site's name and icon, identity-keyed slot springs, in-canvas gliding label pill, dark-icon backing plates, running indicators + `HSHELL_FLASH` attention highlights, live window previews on hover (switch, close or right-click a window), unread counts read from window titles, a playing / muted mark with per-app mute and `Ctrl`+scroll volume (`dock.activity`), prismatic squircle **luminous aura** on launching/active tiles (settling to `0 Hz` when idle), Apps trigger, **folder tiles** for Screenshots, Downloads and up to six more (open, multi-select, drag out, copy, recycle; right-click or drop a folder to add it), optional native Recycle Bin tile (off by default), pointer-capture drag-to-reorder / drag-off-to-unpin, external `IDropTarget` drops (pin `.exe`/`.lnk`, open-with, recycle on Trash), scroll cycling between windows, scroll on the empty Dock for the main volume, `Shift`+click for a new window, `Ctrl+Shift`+click to open as administrator, subtle scale-only hover magnification (icons only, ≤ 1.15, no neighbour spread), `Win+1..9` for the n-th app (numbers follow the pin order, so they stay put when apps open and close) and `Win+T` for keyboard focus (Full Shell; hold `Win` to see the numbers), auto-hide edge reveal with fullscreen game concealment, and full keyboard navigation.
 - **Hub and native Settings** — Hub panels for **Captures**, **Files**, **Gaming**, **AI** and **Metrics**. Search across **Quick setup**, **Top bar**, **Displays**, **Dock & desktop**, **Spotlight & files**, **Appearance** and **Gaming, AI & system**. Preview the bar and choose from eleven themes.
 - **Zero-Injection OS Window Styler & Tiler (`aether-wm`)**: Opt-in DWM focus border highlight, caption tint, dark titlebars, corner style (`Round`, `RoundSmall`, `Square`), `Win+Alt` window tiling chords with DPI-scaled gaps, and automatic pause while a fullscreen game has focus — all reversible on exit or `--restore-windows` with zero DLL injection.
 - **Screen Lens**: Region capture with OCR, color picker, pin-to-screen, instant visual search, and **Edit** (saves a lossless PNG to your Screenshots folder and opens it in your Windows image editor) running in-process inside `aether-shell.exe`.
@@ -83,7 +87,7 @@ Optional installer flags:
 
 - `-NoAutostart` — do not add an `HKCU\...\Run` logon entry
 - `-NoLaunch` — install without starting immediately
-- `-Rollback` — restore the previous installed binary from `.prev`
+- `-Rollback` — restore the previous installed binary from `.prev`; add `-RestoreConfig` for the settings of that time
 - `-IncludeElevated -RegisterElevatedTask` (from an elevated PowerShell) — install the optional RTSS elevated helper; see [SECURITY.md](SECURITY.md)
 
 > **Note on unsigned binaries:** Release binaries are currently unsigned, so Windows SmartScreen may show a warning on first run. Verify the SHA-256 checksums in `SHA256SUMS.txt` on the release page, or build directly from source.
@@ -100,6 +104,8 @@ cargo build --release --workspace --locked
 Only one instance runs at a time (`Global\AetherShellSingleInstance`). Use `scripts\Install-AetherShell.ps1` after building to install to `%LOCALAPPDATA%\Programs\AetherShell`.
 
 ### Uninstall
+
+If the desktop is stuck, follow [Get Windows back](docs/recovery.md) (also in every release archive as `RECOVERY.md`).
 
 ```powershell
 # Preview changes first
@@ -146,7 +152,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Uninstall-AetherShell.ps1
 | `Win+T` | Keyboard focus on the Dock, then the next app |
 | Volume / media keys | AetherShell OSD (with `desktop.replace_osd`; `pass_media_keys` leaves media keys to Windows) |
 
-- Global `VK_TAB` is never bound (`Alt+Tab`, `Win+Tab`, and `Alt+F4` always belong to Windows); the chord router passes every Tab event through untouched.
+- `Alt+Tab` belongs to Windows unless you turn on **Settings → Dock & desktop → Alt+Tab** (`desktop.alt_tab`, off by default). Snow then shows live cards of your windows, most recently used first; a quick tap switches without showing them. `Win+Tab`, `Ctrl+Tab` and `Ctrl+Alt+Tab` always go to Windows.
+- **Settings → Dock & desktop → More replacements → Keep title bars in reach** (`desktop.keep_in_reach`, off by default) moves a window back down when its title bar is under the bar or above the screen and you switch to it or drop it.
 - AltGr combinations on international layouts are preserved.
 - Any hotkey owned by another app is skipped cleanly without crashing.
 
@@ -176,7 +183,7 @@ Settings are stored in `%APPDATA%\AetherShell\config.v3.toml` using atomic, comm
 - **Downgrade note:** schema 7 (`[shell]`, `[wm]`, `[apps]`) and `monitor = "all"` require newer builds. Older builds may also be unable to read Snow, Glacier or newer corner actions. A build that cannot parse the file leaves it untouched and runs on defaults.
 - Command line:
   - `aether-shell.exe --preset full-shell|companion` applies a Quick setup preset (forwarded to the running instance).
-  - `aether-shell.exe --restore-windows` (alias `--restore-taskbar`) puts the taskbar, Start, Search and desktop icons back.
+  - `aether-shell.exe --restore-windows` (alias `--restore-taskbar`) puts the taskbar, Start, Search and desktop icons back. Exit codes: `0` done and saved, `1` something is still replaced, `3` the running shell did not answer in time, `4` the desktop is back but the settings file is damaged or was edited meanwhile. See [Get Windows back](docs/recovery.md).
   - `aether-shell.exe --probe-tray` prints the tray's UI Automation structure (control types, class names, automation ids and rects only; never names or tooltips) for diagnosing Background apps.
   - `aether-shell.exe --reset-appearance` resets the theme to Hearth and restores the default accent, scenery, sizes, surfaces and bar layout.
 
@@ -193,8 +200,10 @@ Settings are stored in `%APPDATA%\AetherShell\config.v3.toml` using atomic, comm
 AetherShell is local-first and makes **zero** telemetry or analytics requests. Optional features that contact external endpoints are documented transparently below:
 
 - **Launcher currency (`FX`) & Translate**: Sends query text to public exchange-rate / translation web endpoints only when you explicitly type a currency conversion or translation query.
-- **AI usage monitor (`aether-ai`)**: Opt-in (`ai_accounts` is empty by default). When configured, reads your local OAuth tokens and queries unofficial usage endpoints (`api.anthropic.com/api/oauth/usage`, `chatgpt.com/backend-api/wham/usage`); these unofficial endpoints may change at any time.
-- **Clipboard disk cache**: Off by default (`clipboard_disk_cache = false`); clipboard history stays in memory unless you opt in.
+- **AI usage monitor (`aether-ai`)**: Nothing is requested in the background until you add an account (`ai_accounts` is empty by default). Pressing **Refresh** also uses the Claude Code and Codex logins found on this PC; **Settings → Find AI accounts** (`auto_discover_t3_caches = false`) turns that off. It reads those OAuth tokens and queries unofficial usage endpoints (`api.anthropic.com/api/oauth/usage`, `chatgpt.com/backend-api/wham/usage`); these unofficial endpoints may change at any time. An expired token is refreshed at the vendor (`console.anthropic.com`, `auth.openai.com`) and the new one is written back to the vendor tool's own credentials file, so that tool stays signed in.
+- **Screen Lens visual search**: Only when you choose a search engine, the selected part of the screen is uploaded through your browser to that engine (Google Lens, Bing, Yandex, TinEye or SauceNAO). Searching for recognized text opens Google with that text. Text recognition itself runs on your PC.
+- **LocalSend**: Snow only listens for LocalSend devices on the local network and announces nothing. Files are sent by the LocalSend app.
+- **Clipboard disk cache**: Off by default (`clipboard_disk_cache = false`); clipboard history stays in memory. The switch is reserved: this version writes no clipboard history to disk either way.
 - **Adaptive Quick Action (`usage.json`)**: Never leaves your machine. `%APPDATA%\AetherShell\usage.json` holds only one decaying score per action category (half-life 5 days) plus the current pick: **no file paths, window titles, timestamps of individual uses or history**. It is written atomically at most every 10 minutes, and **Settings → Top bar → Usage history → Clear usage history** deletes it.
 - **File index**: Never leaves your machine. File and folder names, sizes and times are stored only in `%LOCALAPPDATA%\AetherShell\file-index.v3.*.bin`; nothing is uploaded and file contents are never read.
 - **Wi-Fi passwords** typed in the Control Center live in a wiped-on-drop buffer and go straight to the WLAN profile API; they are never logged or stored by AetherShell.
@@ -230,7 +239,7 @@ Windows Defender, Windows Update, Game Mode, and Xbox services are never touched
 | `aether-types` | Shared config model, theme palettes, metrics, and v5 contracts |
 | `aether-config` | Atomic comment-preserving `config.v3.toml` store, v4→v5 migration, and presets |
 | `aether-ui` | Software Direct2D / DirectWrite / ULW engine, refresh-synced pacer, springs, widgets, overlays |
-| `aether-shell` | Main `aether-shell.exe`: Top Bar, Control Center, Today, Dock, App Menu, Spotlight, Hub, Settings, Quick Captures |
+| `aether-shell` | Main `aether-shell.exe`: Top Bar, Control Center, Today, Dock, App Menu, Spotlight, Settings, Recent |
 | `aether-launcher` | App & `FOLDERID_AppsFolder` indexer, frecency, commands, calculator, clipboard, FX, translate |
 | `aether-lens` | Screen Lens capture, OCR, color picker, pin-to-screen, and visual search |
 | `aether-system` | Handle-free process census, D3DKMT GPU, RTSS SHM, brightness, power, recycle, screenshots, shell hooks |
@@ -245,7 +254,7 @@ Windows Defender, Windows Update, Game Mode, and Xbox services are never touched
 
 ## Not yet
 
-Honest limits of v6.0, so nothing here surprises you:
+Honest limits of v6.3, so nothing here surprises you:
 
 - **Native notifications**: Windows notifications are not mirrored into Today. `UserNotificationListener` requires package identity (a signed sparse MSIX), which AetherShell does not ship yet; `Win+N` / clock right-click open the Windows notification center.
 - **Night Light**: only a link to Windows Settings. Its state lives in an undocumented CloudStore blob, and gamma-ramp "warmth" is not implemented.

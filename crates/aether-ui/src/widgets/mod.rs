@@ -230,11 +230,15 @@ pub fn focus_ring<A>(c: &mut Canvas<A>, rect: Rect, radius: f32, color: u32) {
     ring(c, rect, radius, color, 1.0);
 }
 
+/// Stroke width of a focus ring; no other accent outline around a target is this thick (`uia` finds the
+/// focus by it).
+pub(crate) const RING_W: f32 = 2.0;
+
 /// Outer accent focus ring (`DESIGN.md` §6: 2-unit outline with a 2-unit gap, full contrast).
 pub(crate) fn ring<A>(c: &mut Canvas<A>, rect: Rect, radius: f32, color: u32, strength: f32) {
     let a = (strength.clamp(0.0, 1.0) * 255.0).round() as u8;
     if a > 0 {
-        c.stroke(rect.inset(-3.0, -3.0), radius + 3.0, alpha(color, a), 2.0);
+        c.stroke(rect.inset(-3.0, -3.0), radius + 3.0, alpha(color, a), RING_W);
     }
 }
 

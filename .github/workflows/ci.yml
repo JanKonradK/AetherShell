@@ -6,12 +6,14 @@ on:
       - main
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: "ci-${{ github.ref }}"
+  # A release calls this workflow: its run must not cancel, or be cancelled by, the push of the same ref.
+  group: "ci-${{ github.workflow }}-${{ github.ref }}"
   cancel-in-progress: true
 
 env:
@@ -49,6 +51,16 @@ jobs:
 
       - name: aether-shell.exe imports only allowed DLLs
         run: cargo test --release -p aether-shell --test pe_imports --locked
+
+  install-scripts:
+    name: "Install & uninstall scripts (sandbox)"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup, upgrade, interrupted copy, rollback, repair, removal
+        shell: powershell
+        run: .\scripts\Test-InstallScripts.ps1
 
   invariants:
     name: Invariant gates

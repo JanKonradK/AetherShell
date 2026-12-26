@@ -199,7 +199,7 @@ impl Ctx<'_> {
         true
     }
 
-    fn eval(&self, v: &View, full: impl FnOnce() -> String) -> Option<i32> {
+    fn eval<S: AsRef<str>>(&self, v: &View, full: impl FnOnce() -> S) -> Option<i32> {
         let is_dir = v.flags & FLAG_DIR != 0;
         let p = self.p;
         if !p.exts.is_empty() && (is_dir || !p.exts.contains(&v.ext_hash)) {
@@ -213,7 +213,7 @@ impl Ctx<'_> {
             let pos = find_ci(v.name, t)?;
             s += term_score(v.name, t, pos, is_dir);
         }
-        if (!p.paths.is_empty() || self.scope.is_some()) && !self.path_ok(&full(), &mut s) {
+        if (!p.paths.is_empty() || self.scope.is_some()) && !self.path_ok(full().as_ref(), &mut s) {
             return None;
         }
         if p.names.is_empty() {
@@ -223,29 +223,102 @@ impl Ctx<'_> {
     }
 
     /// Multi-term fallback: every term in the name or the folder path, at least one in the name.
-    fn eval_relaxed(&self, v: &View, full: impl FnOnce() -> String) -> Option<i32> {
+    fn eval_relaxed<S: AsRef<str>>(&self, v: &View, full: impl FnOnce() -> S) -> Option<i32> {
         let is_dir = v.flags & FLAG_DIR != 0;
         let p = self.p;
         if !p.exts.is_empty() && (is_dir || !p.exts.contains(&v.ext_hash)) {
             return None;
         }
-        let f = full();
-        let dir = &f[..f.rfind('\\').unwrap_or(0)];
         let (mut s, mut in_name) = (-150, 0);
         for t in &p.names {
             if let Some(pos) = find_ci(v.name, t) {
                 s += term_score(v.name, t, pos, is_dir);
                 in_name += 1;
-            } else if dir.contains(t.as_str()) {
-                s += 40;
-            } else {
-                return None;
             }
         }
-        if in_name == 0 || in_name == p.names.len() || !self.path_ok(&f, &mut s) {
+        if in_name == 0 || in_name == p.names.len() {
+            return None; // settled without building the path
+        }
+        let f = full();
+        let f = f.as_ref();
+        let dir = &f[..f.rfind('\\').unwrap_or(0)];
+        for t in p.names.iter().filter(|t| find_ci(v.name, t).is_none()) {
+            if !dir.contains(t.as_str()) {
+                return None;
+            }
+            s += 40;
+        }
+        if !self.path_ok(f, &mut s) {
             return None;
         }
         Some(s + common(v.flags, v.time, v.name.len(), self.now))
+    }
+}
+
+/// Folded full paths of ascending ids. Parents never go down in BFS order, and neither do their
+/// parents, so remembering the last folder of each level makes a path cost about one name copy.
+pub(super) struct PathWalk<'a> {
+    base: &'a Base,
+    /// `(folder id, its folded path)`; index 0 is the parent of the entry asked for last.
+    dirs: Vec<(u32, String)>,
+    chain: Vec<u32>,
+    full: String,
+}
+
+fn push_folded(out: &mut String, name: &str) {
+    if !out.is_empty() {
+        out.push('\\');
+    }
+    let at = out.len();
+    if name.is_ascii() {
+        out.push_str(name);
+        out[at..].make_ascii_lowercase();
+    } else {
+        out.push_str(&name.to_lowercase());
+    }
+}
+
+impl<'a> PathWalk<'a> {
+    pub(super) fn new(base: &'a Base) -> Self {
+        Self { base, dirs: Vec::new(), chain: Vec::new(), full: String::new() }
+    }
+
+    pub(super) fn full(&mut self, id: u32) -> &str {
+        let nodes = self.base.nodes();
+        let parent = |id: u32| nodes.get(id as usize).map(|n| n.parent).filter(|&p| (p as usize) < nodes.len());
+        self.chain.clear();
+        let mut cur = parent(id);
+        while let Some(dir) = cur {
+            let level = self.chain.len();
+            if self.dirs.get(level).is_some_and(|d| d.0 == dir) || level >= 4096 {
+                break;
+            }
+            self.chain.push(dir);
+            cur = parent(dir);
+        }
+        for level in (0..self.chain.len()).rev() {
+            let id = self.chain[level];
+            if self.dirs.len() <= level {
+                self.dirs.resize_with(level + 1, || (u32::MAX, String::new()));
+            }
+            let mut path = std::mem::take(&mut self.dirs[level].1);
+            path.clear();
+            if parent(id).is_some() {
+                path.push_str(self.dirs.get(level + 1).map_or("", |d| d.1.as_str()));
+                push_folded(&mut path, self.base.name(id as usize));
+            } else {
+                path.push_str(&fold_path(self.base.name(id as usize))); // a root's name is a whole path
+            }
+            self.dirs[level] = (id, path);
+        }
+        self.full.clear();
+        if parent(id).is_some() {
+            self.full.push_str(&self.dirs[0].1);
+            push_folded(&mut self.full, self.base.name(id as usize));
+        } else {
+            self.full.push_str(&fold_path(self.base.name(id as usize)));
+        }
+        &self.full
     }
 }
 
@@ -284,6 +357,20 @@ fn intersect(a: &[u32], b: &[u32]) -> Vec<u32> {
             }
         }
     }
+    out
+}
+
+fn union(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let (x, y) = (a[i], b[j]);
+        out.push(x.min(y));
+        i += usize::from(x <= y);
+        j += usize::from(y <= x);
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
     out
 }
 
@@ -352,11 +439,19 @@ fn base_candidates(base: &Base, p: &Parsed) -> Cands {
             }
         }
     }
-    if let [ext] = p.ext_texts.as_slice() {
-        let dotted = format!(".{ext}");
-        if dotted.len() >= 3 && trigram_lists(base, std::iter::once(dotted.as_str()), &mut lists).is_none() {
+    // Extensions of two bytes or more have postings; one shorter one means the names decide.
+    if !p.ext_texts.is_empty() && p.ext_texts.iter().all(|e| e.len() >= 2) {
+        let mut any: Vec<u32> = Vec::new();
+        for ext in &p.ext_texts {
+            let mut one = Vec::new();
+            if trigram_lists(base, std::iter::once(format!(".{ext}").as_str()), &mut one).is_some() && !one.is_empty() {
+                any = if any.is_empty() { narrow(&mut one) } else { union(&any, &narrow(&mut one)) };
+            }
+        }
+        if any.is_empty() {
             return Cands::Ids(Vec::new());
         }
+        lists.push(any);
     }
     if !lists.is_empty() {
         return Cands::Ids(narrow(&mut lists));
@@ -387,31 +482,50 @@ fn keep_top(v: &mut Vec<Scored>, k: usize) {
     }
 }
 
-/// Scores `ids` (fanned out over up to 4 scoped threads for very large candidate sets).
-fn score_ids(live: &Live, ctx: &Ctx, ids: &[u32], k: usize, relaxed: bool) -> Vec<Scored> {
+/// Scores the candidates (fanned out over up to [`MAX_THREADS`] scoped threads for very large sets).
+fn score_ids(live: &Live, ctx: &Ctx, cands: &Cands, k: usize, relaxed: bool) -> Vec<Scored> {
+    match cands {
+        Cands::Ids(ids) => score_with(live, ctx, ids.len(), |i| ids[i], false, k, relaxed),
+        Cands::All => {
+            let first = live.base.root_count();
+            score_with(live, ctx, live.base.len().saturating_sub(first), |i| (first + i) as u32, true, k, relaxed)
+        }
+    }
+}
+
+/// `dense`: the ids are every entry in order, so the CPU already reads ahead by itself.
+fn score_with(live: &Live, ctx: &Ctx, len: usize, id_at: impl Fn(usize) -> u32 + Sync, dense: bool, k: usize, relaxed: bool) -> Vec<Scored> {
     let base = &*live.base;
     let (nodes, names) = base.raw();
     let roots = base.root_count();
     let check_dead = live.dead_count > 0;
-    let run = |chunk: &[u32]| -> Vec<Scored> {
+    let run = |chunk: std::ops::Range<usize>| -> Vec<Scored> {
         let mut out = Vec::new();
-        for (i, &id) in chunk.iter().enumerate() {
+        let mut walk = PathWalk::new(base);
+        let end = chunk.end;
+        for i in chunk {
             // Candidates are ascending but sparse: hide DRAM latency by touching nodes 16 ahead and
             // the names of nodes 8 ahead (their node lines arrived meanwhile).
-            if let Some(&ahead) = chunk.get(i + 16) {
-                prefetch(nodes.as_ptr().wrapping_add(ahead as usize).cast());
+            if !dense {
+                if i + 16 < end {
+                    prefetch(nodes.as_ptr().wrapping_add(id_at(i + 16) as usize).cast());
+                }
+                if let Some(m) = (i + 8 < end).then(|| nodes.get(id_at(i + 8) as usize)).flatten() {
+                    prefetch(names.as_ptr().wrapping_add(m.name_off as usize));
+                }
             }
-            if let Some(m) = chunk.get(i + 8).and_then(|&a| nodes.get(a as usize)) {
-                prefetch(names.as_ptr().wrapping_add(m.name_off as usize));
-            }
+            let id = id_at(i);
             let Some(n) = nodes.get(id as usize) else { continue };
+            // The node alone rules most entries out, before its name is touched.
+            if !ctx.p.exts.is_empty() && !ctx.p.exts.contains(&n.ext_hash) {
+                continue;
+            }
             if (id as usize) < roots || (check_dead && !live.alive(id)) {
                 continue;
             }
             let Ok(name) = std::str::from_utf8(super::base::node_name(names, n)) else { continue };
             let v = View { name, flags: n.flags, time: u64::from(n.mtime), ext_hash: n.ext_hash, mask: n.char_mask };
-            let full = || base.full_folded(id as usize);
-            let s = if relaxed { ctx.eval_relaxed(&v, full) } else { ctx.eval(&v, full) };
+            let s = if relaxed { ctx.eval_relaxed(&v, || walk.full(id)) } else { ctx.eval(&v, || walk.full(id)) };
             if let Some(s) = s {
                 out.push((s, v.time as u32, id));
                 if out.len() >= k * 8 {
@@ -422,13 +536,14 @@ fn score_ids(live: &Live, ctx: &Ctx, ids: &[u32], k: usize, relaxed: bool) -> Ve
         keep_top(&mut out, k);
         out
     };
-    if ids.len() < PAR_THRESHOLD {
-        return run(ids);
+    if len < PAR_THRESHOLD {
+        return run(0..len);
     }
-    let n = thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, MAX_THREADS).min(ids.len() / (PAR_THRESHOLD / 2));
-    let chunk = ids.len().div_ceil(n);
+    let n = thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, MAX_THREADS).min(len / (PAR_THRESHOLD / 2));
+    let chunk = len.div_ceil(n);
     thread::scope(|sc| {
-        let handles: Vec<_> = ids.chunks(chunk).map(|c| sc.spawn(move || run(c))).collect();
+        let run = &run;
+        let handles: Vec<_> = (0..len).step_by(chunk).map(|at| sc.spawn(move || run(at..(at + chunk).min(len)))).collect();
         let mut all: Vec<Scored> = handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect();
         keep_top(&mut all, k);
         all
@@ -451,11 +566,8 @@ pub(crate) fn search(live: &Live, raw: &str, scope: Option<&str>, limit: usize, 
     let base = &*live.base;
     let mut scored: Vec<(i32, u64, Hit)> = Vec::new();
 
-    let ids: Vec<u32> = match base_candidates(base, &p) {
-        Cands::Ids(ids) => ids,
-        Cands::All => (base.root_count() as u32..base.len() as u32).collect(),
-    };
-    scored.extend(score_ids(live, &ctx, &ids, k, false).into_iter().map(|(s, t, id)| (s, u64::from(t), Hit::Base(id))));
+    let cands = base_candidates(base, &p);
+    scored.extend(score_ids(live, &ctx, &cands, k, false).into_iter().map(|(s, t, id)| (s, u64::from(t), Hit::Base(id))));
     for t in live.overlay.values() {
         if let Touch::Present(e) = t {
             if let Some(s) = ctx.eval(&entry_view(e), || fold_path(&e.full)) {
@@ -474,7 +586,7 @@ pub(crate) fn search(live: &Live, raw: &str, scope: Option<&str>, limit: usize, 
             let mut ids = narrow(&mut lists);
             ids.truncate(RELAXED_CAP);
             ids.retain(|id| seen.insert(*id));
-            scored.extend(score_ids(live, &ctx, &ids, k, true).into_iter().map(|(s, t, id)| (s, u64::from(t), Hit::Base(id))));
+            scored.extend(score_ids(live, &ctx, &Cands::Ids(ids), k, true).into_iter().map(|(s, t, id)| (s, u64::from(t), Hit::Base(id))));
         }
         for t in live.overlay.values() {
             if let Touch::Present(e) = t {
@@ -527,4 +639,24 @@ pub(crate) fn score_loose(p: &Parsed, name: &str, flags: u8, time: u64, full_fol
     let ext = if flags & FLAG_DIR != 0 { 0 } else { super::base::ext_hash(name) };
     let v = View { name, flags, time, ext_hash: ext, mask: super::base::char_mask(name) };
     ctx.eval(&v, || full_folded.to_owned())
+}
+
+/// Time spent picking candidates, scoring them, and building the paths of the best ones.
+#[cfg(test)]
+pub(super) fn stages(live: &Live, raw: &str, limit: usize, now: u64) -> [std::time::Duration; 3] {
+    let p = Parsed::parse(raw);
+    let ctx = Ctx { p: &p, scope: None, now };
+    let base = &*live.base;
+    let t = std::time::Instant::now();
+    let cands = base_candidates(base, &p);
+    let picked = t.elapsed();
+    let t = std::time::Instant::now();
+    let mut top = score_ids(live, &ctx, &cands, limit * 3 + 8, false);
+    top.sort_unstable_by(|a, b| b.cmp(a));
+    let scored = t.elapsed();
+    let t = std::time::Instant::now();
+    for (_, _, id) in top.iter().take(limit) {
+        std::hint::black_box(base.dir_and_full(*id as usize));
+    }
+    [picked, scored, t.elapsed()]
 }

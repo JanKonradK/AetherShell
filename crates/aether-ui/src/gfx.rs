@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::scene::{Align, BitmapData, Cmd, FontRole, Rect};
+use crate::scene::{Align, BitmapData, Cmd, Corner, FontRole, Rect};
 
 const MAX_FORMATS: usize = 32;
 const MAX_GRADIENTS: usize = 32;
@@ -519,6 +519,7 @@ impl TargetResources {
         }
         let brush = self.bitmap_brushes.get(&key)?;
         brush.SetTransform(&Matrix3x2::scale(w / size.width, h / size.height));
+        brush.SetOpacity(1.0);
         Some(brush.clone())
     }
 
@@ -543,7 +544,19 @@ impl TargetResources {
         let dx = (w - size.width * s) * 0.5;
         let dy = (h - size.height * s) * 0.5;
         brush.SetTransform(&(Matrix3x2::scale(s, s) * Matrix3x2::translation(dx, dy)));
+        brush.SetOpacity(1.0);
         Some(brush.clone())
+    }
+
+    /// Clamped brush showing the `src` part of a bitmap (bitmap pixels) over local `(0, 0)-(w, h)`.
+    unsafe fn bitmap_brush_src(&mut self, rt: &ID2D1RenderTarget, key: u64, src: &Rect, w: f32, h: f32) -> Option<ID2D1BitmapBrush> {
+        if src.w <= 0.0 || src.h <= 0.0 {
+            return None;
+        }
+        let brush = self.bitmap_brush(rt, key, w, h)?;
+        let (sx, sy) = (w / src.w, h / src.h);
+        brush.SetTransform(&(Matrix3x2::translation(-src.x, -src.y) * Matrix3x2::scale(sx, sy)));
+        Some(brush)
     }
 
     unsafe fn sync_bitmaps(&mut self, rt: &ID2D1RenderTarget, cmds: &[Cmd]) {
@@ -554,6 +567,7 @@ impl TargetResources {
                     Cmd::Bitmap { bitmap, .. } | Cmd::BitmapRounded { bitmap, .. } | Cmd::BitmapCover { bitmap, .. } => {
                         Some(bitmap.key)
                     }
+                    Cmd::Frost { pane: Some(p), .. } => Some(p.bitmap.key),
                     _ => None,
                 })
                 .collect();
@@ -579,6 +593,7 @@ impl TargetResources {
                     self.sync_live(rt, *slot, *gen, bitmap);
                     None
                 }
+                Cmd::Frost { pane: Some(p), .. } => Some(&*p.bitmap),
                 _ => None,
             };
             if let Some(bitmap) = bitmap {
@@ -781,6 +796,24 @@ pub fn render_cmds(
                     if let Some(bb) = res.bitmap_brush_cover(rt, bitmap.key, rect.w, rect.h) {
                         fill_local(gfx, rt, rect, *radius, smoothing, &bb.into());
                     }
+                }
+                Cmd::Frost { rect, radius, fallback, fillet, live, pane } => {
+                    let bb = pane.as_ref().and_then(|p| res.bitmap_brush_src(rt, p.bitmap.key, &p.src, rect.w, rect.h).inspect(|b| b.SetOpacity(p.alpha)));
+                    let paint: ID2D1Brush = match bb {
+                        Some(bb) => bb.into(),
+                        None => {
+                            brush.SetColor(&color(*fallback));
+                            brush.cast()?
+                        }
+                    };
+                    if let Some(corner) = fillet {
+                        if let Ok(g) = fillet_geometry(&gfx.factory, rect.w, *corner) {
+                            with_origin(rt, rect.x, rect.y, || rt.FillGeometry(&g, &paint, None));
+                        }
+                        continue;
+                    }
+                    // A live shape skips the per-size squircle path.
+                    fill_local(gfx, rt, rect, *radius, if *live { 0.0 } else { smoothing }, &paint);
                 }
                 Cmd::BitmapLive { rect, src, slot, .. } => {
                     if let Some(lb) = res.live.get(slot) {
@@ -1261,6 +1294,26 @@ fn squircle_outline(w: f32, h: f32, r: f32, xi: f32) -> [(Pt, [[Pt; 3]; 3]); 4] 
         };
         (start, corner.map(|cubic| cubic.map(place)))
     })
+}
+
+/// The area between two edges meeting in `corner` of a square of side `r` and the smooth curve that
+/// joins their far ends.
+unsafe fn fillet_geometry(factory: &ID2D1Factory, r: f32, corner: Corner) -> Result<ID2D1PathGeometry> {
+    // Tight curvature starts softly: a little fuller than a plain quarter turn.
+    const PULL: f32 = 0.60;
+    let place = |(x, y): Pt| {
+        let (dx, dy) = corner.out();
+        vec2((if dx > 0.0 { r - x } else { x }, if dy > 0.0 { r - y } else { y }))
+    };
+    let g = factory.CreatePathGeometry()?;
+    let sink = g.Open()?;
+    sink.BeginFigure(place((0.0, 0.0)), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddLines(&[place((r, 0.0))]);
+    let near = r * (1.0 - PULL);
+    sink.AddBeziers(&[D2D1_BEZIER_SEGMENT { point1: place((near, 0.0)), point2: place((0.0, near)), point3: place((0.0, r)) }]);
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(g)
 }
 
 unsafe fn squircle_geometry(factory: &ID2D1Factory, key: SquircleKey) -> Result<ID2D1PathGeometry> {

@@ -14,7 +14,7 @@
 //! [`Stagger`] on groups; content frames are requested only while something moves.
 //!
 //! [`pop`] holds the shared popover plumbing (message-only owner window, input in card DIPs,
-//! right clicks, bar-pill anchors) also used by Today, Quick Captures, Background apps and the
+//! right clicks, bar-pill anchors) also used by Today, Recent, Background apps and the
 //! island's action popover.
 
 use std::cell::RefCell;
@@ -1603,14 +1603,14 @@ pub(crate) mod pop {
     pub const MSG_CC_DATA: u32 = WM_APP + 0x101;
     pub const MSG_TODAY: u32 = WM_APP + 0x102;
     pub const MSG_ISLAND: u32 = WM_APP + 0x103;
-    /// Quick Captures popover input.
-    pub const MSG_QC: u32 = WM_APP + 0x104;
+    /// Recent panel input.
+    pub const MSG_RECENT: u32 = WM_APP + 0x104;
     /// Background apps popover input.
     pub const MSG_TRAY: u32 = WM_APP + 0x105;
     /// Worker data for popovers (`wParam` = `worker::POP_DATA_*`).
     pub const MSG_DATA: u32 = WM_APP + 0x106;
-    /// Quick Captures context menu input.
-    pub const MSG_QC_MENU: u32 = WM_APP + 0x107;
+    /// Recent panel context menu input.
+    pub const MSG_RECENT_MENU: u32 = WM_APP + 0x107;
     /// Dedicated Sound & Media popover input.
     pub const MSG_SOUND: u32 = WM_APP + 0x108;
     /// Dedicated Keyboard Layout switcher popover input.
@@ -1621,6 +1621,19 @@ pub(crate) mod pop {
     pub const MSG_GAMING_MENU: u32 = WM_APP + 0x10C;
     /// Dedicated AI Usage popover input.
     pub const MSG_AI: u32 = WM_APP + 0x10B;
+
+    /// A Recent thumbnail is ready.
+    pub const MSG_RECENT_THUMB: u32 = WM_APP + 0x10D;
+    /// List of the files held in the bar: input.
+    pub const MSG_SHELF: u32 = WM_APP + 0x10E;
+    /// A picture of a held file is ready.
+    pub const MSG_SHELF_THUMB: u32 = WM_APP + 0x10F;
+    /// Files are dragged over a bar, or left it.
+    pub const MSG_SHELF_AIM: u32 = WM_APP + 0x110;
+    /// Motion of the panel shown meanwhile.
+    pub const MSG_SHELF_AIM_INPUT: u32 = WM_APP + 0x111;
+    /// Files were dropped on a bar (`lParam` owns an `aether_oleio::drop::DropPayload`).
+    pub const MSG_SHELF_DROP: u32 = WM_APP + 0x112;
 
     thread_local! {
         static OWNER: Cell<isize> = const { Cell::new(0) };
@@ -1681,8 +1694,14 @@ pub(crate) mod pop {
             MSG_CC_DATA => super::data_changed(),
             MSG_TODAY => crate::today::pump(),
             MSG_ISLAND => crate::island::pump_popover(),
-            MSG_QC => crate::quick_captures::pump(),
-            MSG_QC_MENU => crate::quick_captures::pump_menu(),
+            MSG_RECENT => crate::recent::pump(),
+            MSG_RECENT_MENU => crate::recent::pump_menu(),
+            MSG_RECENT_THUMB => crate::recent::thumbs_ready(),
+            MSG_SHELF => crate::shelf::pump(),
+            MSG_SHELF_THUMB => crate::shelf::thumbs_ready(),
+            MSG_SHELF_AIM => crate::shelf::aim(),
+            MSG_SHELF_AIM_INPUT => crate::shelf::pump_aim(),
+            MSG_SHELF_DROP => crate::shelf::dropped(wp, lp),
             MSG_TRAY => crate::background_apps::pump(),
             MSG_SOUND => crate::sound_flyout::pump(),
             MSG_KB => crate::keyboard_flyout::pump(),
@@ -1690,13 +1709,16 @@ pub(crate) mod pop {
             MSG_GAMING_MENU => crate::gaming_flyout::pump_menu(),
             MSG_AI => crate::ai_flyout::pump(),
             MSG_DATA => match wp.0 {
-                crate::worker::POP_DATA_QUICK_THUMBS => crate::quick_captures::refresh(),
+                crate::worker::POP_DATA_RECENT => crate::recent::scanned(),
+                crate::worker::POP_DATA_FOLDER => crate::folders::chosen(),
+                crate::worker::POP_DATA_SHELF => crate::shelf::data_ready(),
                 crate::worker::POP_DATA_TRAY => crate::background_apps::refresh(),
                 crate::worker::POP_DATA_SOUND => crate::sound_flyout::refresh(),
                 crate::background_apps::DATA_PEEK => crate::background_apps::peek(),
                 _ => {}
             },
             WM_TIMER if wp.0 == crate::today::TICK_TIMER => crate::today::tick(),
+            WM_TIMER if wp.0 == crate::island::TICK_TIMER => crate::island::tick(),
             WM_TIMER if wp.0 == crate::background_apps::REHIDE_TIMER => crate::background_apps::rehide(),
             // SAFETY: default handling for everything else.
             _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -1770,11 +1792,13 @@ pub(crate) mod pop {
 
     /// Hides every bar flyout except `keep`.
     pub(crate) fn hide_all_except(keep: &'static str) {
-        let hide: [(&'static str, fn()); 8] = [
+        let hide: [(&'static str, fn()); 10] = [
+            ("island", crate::island::hide_popover),
             ("control_center", crate::control_center::hide),
             ("sound_flyout", crate::sound_flyout::hide),
             ("today", crate::today::hide),
-            ("quick_captures", crate::quick_captures::hide),
+            ("recent", crate::recent::hide),
+            ("shelf", crate::shelf::hide),
             ("background_apps", crate::background_apps::hide),
             ("gaming_flyout", crate::gaming_flyout::hide),
             ("ai_flyout", crate::ai_flyout::hide),
@@ -1947,7 +1971,7 @@ pub(crate) mod pop {
         esc_back: bool,
     }
 
-    impl<A: Clone> Pop<A> {
+    impl<A: Clone + std::fmt::Debug + PartialEq> Pop<A> {
         pub fn new(msg: u32) -> Self {
             Self { host: PopoverHost::default(), mouse: None, hits: Vec::new(), last: Vec::new(), scale: 1.0, msg, wired: false, esc_back: false }
         }
@@ -1979,6 +2003,11 @@ pub(crate) mod pop {
         /// Lock: blur keeps it open (Esc still closes).
         pub fn set_locked(&mut self, on: bool) {
             self.host.set_locked(on);
+        }
+
+        /// Shows without taking the foreground; only the owner closes it.
+        pub fn set_passive(&mut self, on: bool) {
+            self.host.set_passive(on);
         }
 
         /// Esc reports [`Input::Back`] instead of closing (sub-pages, focused fields).
@@ -2025,6 +2054,13 @@ pub(crate) mod pop {
             }
             // Use the monitor's true DPI scale (never `card_w / size.0`, which drifts when clamped).
             self.scale = self.host.scale();
+            self.host.publish(&canvas, |a| {
+                let action = format!("{a:?}");
+                let head = action.split(['(', ' ']).next().unwrap_or_default();
+                let slider = head.ends_with("Volume") || head.ends_with("Brightness");
+                let role = if slider { aether_ui::uia::Role::Slider } else { aether_ui::uia::Role::Button };
+                Some(aether_ui::uia::Info { role, ..Default::default() })
+            });
             self.hits = canvas.hits;
             self.last = canvas.cmds;
         }
@@ -2040,8 +2076,8 @@ pub(crate) mod pop {
             let scale = self.scale;
             let dt = self.host.frame_dt();
             let esc_back = self.esc_back;
-            self.host
-                .pump()
+            let events = self.host.pump();
+            events
                 .into_iter()
                 .filter_map(|ev| match ev {
                     OverlayEvent::Key(VK_ESCAPE) if esc_back => Some(Input::Back),
@@ -2084,25 +2120,26 @@ pub(crate) mod pop {
         }
     }
 
+    /// Work area and DPI of the display under `pt`.
+    pub fn monitor_work(pt: (i32, i32)) -> (Rect, u32) {
+        let monitors = aether_ui::overlay::toast::enum_monitors();
+        let mon = aether_ui::overlay::toast::monitor_index_at(&monitors, pt).and_then(|i| monitors.get(i));
+        mon.map_or((Rect::new(0.0, 0.0, 1920.0, 1040.0), 96), |m| (m.rect(), m.dpi))
+    }
+
     /// Cached design tokens (`app::tokens`); clone when a `Canvas` needs an owned copy.
     pub fn tokens() -> Arc<DesignTokens> {
         crate::app::tokens()
     }
 
-    /// Below the first bar pill matching `pred`, else below the bar's right end.
+    /// The first bar pill matching `pred`, else the bar's right end.
     pub fn bar_anchor(pred: impl Fn(&HitAction) -> bool) -> Anchor {
+        let edge = crate::app::config().edge;
         crate::app::with_app(|a| {
-            let b = a.bar.rect;
-            let s = a.bar.monitor.scale();
-            match a.bar.hits.iter().find(|(_, h)| pred(h)) {
-                Some((r, _)) => Anchor::Below(RECT {
-                    left: b.left + (r.x * s).round() as i32,
-                    top: b.top + (r.y * s).round() as i32,
-                    right: b.left + (r.right() * s).round() as i32,
-                    bottom: b.top + (r.bottom() * s).round() as i32,
-                }),
-                None => Anchor::Below(RECT { left: b.right - 2, top: b.top, right: b.right, bottom: b.bottom }),
-            }
+            let slot = &a.bar;
+            let b = slot.rect;
+            let pill = slot.hits.iter().find(|(_, h)| pred(h)).and_then(|(_, h)| slot.pill_screen_rect(*h));
+            slot.anchor_at(pill.unwrap_or(RECT { left: b.right - 2, top: b.top, right: b.right, bottom: b.bottom }), edge).popover()
         })
         .unwrap_or(Anchor::Point(0, 0))
     }

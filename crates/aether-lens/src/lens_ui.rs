@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
     HC_ACTION, HHOOK, IDC_CROSS, KBDLLHOOKSTRUCT, MSG, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
     WH_KEYBOARD_LL, WM_ACTIVATEAPP, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
     WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -165,6 +165,22 @@ enum DockAction {
     ColorHex,
 }
 
+impl DockAction {
+    fn accessible_name(self) -> &'static str {
+        match self {
+            Self::ImageSearch => "Visual search",
+            Self::CopyText => "Copy text",
+            Self::SearchText => "Search text",
+            Self::CopyImage => "Copy image",
+            Self::Pin => "Pin to screen",
+            Self::SaveJpg => "Save image",
+            Self::Edit => "Edit image",
+            Self::LocalSend => "Send with LocalSend",
+            Self::ColorHex => "Copy hex colour",
+        }
+    }
+}
+
 const DOCK_ITEMS: [(DockAction, &str); 8] = [
     (DockAction::ImageSearch, "Search"),
     (DockAction::CopyText, "Text"),
@@ -296,7 +312,7 @@ fn lparam_pt(lp: LPARAM) -> Pt {
 
 impl LensState {
     fn new(screen: CapturedScreen, cfg: &Config) -> Result<Self, String> {
-        let tokens = DesignTokens::from_config(cfg);
+        let tokens = aether_ui::high_contrast::tokens_from_config(cfg);
         let colors = LensColors::from_tokens(&tokens);
         let s = screen.dpi.max(96) as f32 / 96.0;
         let m = Metrics { s, body: (tokens.body_size * s).round() as i32, small: (tokens.small_size * s).round() as i32 };
@@ -331,6 +347,39 @@ impl LensState {
             hook: None,
             pending_pin: None,
             pending_search: None,
+        })
+    }
+
+    fn uia_tree(&self) -> aether_ui::uia::Tree {
+        use aether_ui::scene::Rect;
+        use aether_ui::uia::{Info, Role};
+        let to_rect = |r: SelRect| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+        let hint = hint_text(&self.search_engine);
+        let mut owned_texts: Vec<(Rect, String)> = Vec::new();
+        if let Some(msg) = &self.toast {
+            let r = self.hint_rect().0;
+            owned_texts.push((to_rect(r), msg.clone()));
+        } else if self.sel.is_none() {
+            let r = self.hint_rect().0;
+            owned_texts.push((to_rect(r), hint));
+        }
+        if let Some(sel) = self.sel {
+            owned_texts.push((to_rect(sel), format!("Selection, {} by {} pixels", sel.w, sel.h)));
+        }
+        let hits: Vec<(Rect, (usize, DockAction))> = self
+            .dock_hits
+            .iter()
+            .enumerate()
+            .map(|(idx, (r, act, _))| (to_rect(*r), (idx, *act)))
+            .collect();
+        let texts_iter = owned_texts.iter().map(|(r, s)| (*r, s.as_str()));
+        aether_ui::uia::tree("Screen Lens", texts_iter, &hits, ((0, 0), 1.0), |(idx, act)| {
+            Some(Info {
+                name: Some(act.accessible_name().to_string()),
+                role: Role::Button,
+                focused: self.hover_idx == Some(*idx),
+                ..Default::default()
+            })
         })
     }
 
@@ -732,6 +781,14 @@ fn run_dock_action(hwnd: HWND, action: DockAction) {
     let mut toast = None;
     let mut pin = None;
     let mut search_req = None;
+    // Nothing closes on a failed copy: the selection is still there for another try.
+    let copied = |r: Result<(), String>, toast: &mut Option<String>| match r {
+        Ok(()) => After::Close { restore: true },
+        Err(_) => {
+            *toast = Some("Couldn't copy. Another app is using the clipboard".to_string());
+            After::Toast
+        }
+    };
     let after = match action {
         DockAction::ImageSearch if cw == 0 || ch == 0 => {
             toast = Some("Selection is empty".to_string());
@@ -743,8 +800,7 @@ fn run_dock_action(hwnd: HWND, action: DockAction) {
         }
         DockAction::CopyText => match ocr::ocr_bgra(&crop, cw, ch) {
             Ok(text) if !text.trim().is_empty() => {
-                let _ = capture::copy_text_clipboard(text.trim());
-                After::Close { restore: true }
+                copied(capture::copy_text_clipboard(text.trim()), &mut toast)
             }
             Ok(_) => {
                 toast = Some("No text found in the selection".to_string());
@@ -767,8 +823,7 @@ fn run_dock_action(hwnd: HWND, action: DockAction) {
             }
         },
         DockAction::CopyImage => {
-            let _ = capture::copy_image_clipboard(&crop, cw, ch);
-            After::Close { restore: true }
+            copied(capture::copy_image_clipboard(&crop, cw, ch), &mut toast)
         }
         DockAction::Pin => {
             pin = Some(crop);
@@ -799,18 +854,20 @@ fn run_dock_action(hwnd: HWND, action: DockAction) {
         }
         DockAction::LocalSend => {
             let cfg = aether_config::load_readonly().config;
-            if let Ok(path) = capture::save_crop_png_temp(&crop, cw, ch) {
-                let p_str = path.display().to_string();
-                let exe = cfg.localsend_exe.clone();
-                std::thread::spawn(move || {
-                    let _ = aether_connectivity::send_file_with_localsend(&exe, &p_str);
-                });
+            // Done here, not on a thread: this process ends with the overlay.
+            match capture::save_crop_png_temp(&crop, cw, ch)
+                .map_err(|_| "Couldn't save the image".to_string())
+                .and_then(|p| aether_connectivity::send_file_with_localsend(&cfg.localsend_exe, &p.to_string_lossy()))
+            {
+                Ok(()) => After::Close { restore: true },
+                Err(e) => {
+                    toast = Some(e);
+                    After::Toast
+                }
             }
-            After::Close { restore: true }
         }
         DockAction::ColorHex => {
-            let _ = capture::copy_text_clipboard(&capture::encode_hex(sample.0, sample.1, sample.2));
-            After::Close { restore: true }
+            copied(capture::copy_text_clipboard(&capture::encode_hex(sample.0, sample.1, sample.2)), &mut toast)
         }
     };
     match after {
@@ -824,6 +881,9 @@ fn run_dock_action(hwnd: HWND, action: DockAction) {
             close(hwnd, restore);
         }
         After::Toast => {
+            if let Some(msg) = &toast {
+                aether_ui::uia::announce(hwnd, msg);
+            }
             with_state(|st| {
                 st.toast = toast;
                 if st.pulse.take().is_some() {
@@ -856,9 +916,17 @@ fn confirm_search(hwnd: HWND) {
 unsafe extern "system" fn lens_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETOBJECT => {
+            if let Some(r) = aether_ui::uia::get_object(hwnd, wp, lp, || invalidate_all(hwnd)) {
+                return r;
+            }
+            // SAFETY: passes on the message this window procedure was called with.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_PAINT => {
             let rects = gfx2d::update_rects(hwnd);
             let mut ps = PAINTSTRUCT::default();
+            // SAFETY: WM_PAINT of our own window; `ps` is a valid out-pointer and EndPaint follows.
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let rects = if rects.is_empty() { vec![gfx2d::rect_to_sel(&ps.rcPaint)] } else { rects };
             with_state(|st| {
@@ -866,7 +934,9 @@ unsafe extern "system" fn lens_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     st.paint(r);
                     st.fb.present_rect(hdc, r);
                 }
+                aether_ui::uia::publish(hwnd, || st.uia_tree());
             });
+            // SAFETY: ends the BeginPaint above with the same `ps`.
             let _ = unsafe { EndPaint(hwnd, &ps) };
             LRESULT(0)
         }
@@ -938,6 +1008,7 @@ unsafe extern "system" fn lens_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_LBUTTONUP => {
             // Shift (or Space during the drag) on release opens the tool dock instead of auto-searching.
+            // SAFETY: reads key state, no pointers.
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
             let p = lparam_pt(lp);
             #[derive(PartialEq)]
@@ -1044,6 +1115,7 @@ unsafe extern "system" fn lens_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     st.toast = Some(format!("Engine: {}", search::engine_label(eng)));
                 });
                 let _ = aether_config::patch_string_key("lens_search_engine", eng);
+                // SAFETY: our own window; the string outlives the call.
                 let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(hint_text(eng))) };
                 invalidate_all(hwnd);
                 return LRESULT(0);
@@ -1079,9 +1151,11 @@ unsafe extern "system" fn lens_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             // Unhook now; the state itself (and any hook it still holds) drops after the loop.
             drop(with_state(|st| st.hook.take()));
+            // SAFETY: posts to the calling thread only.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        // SAFETY: passes on the message this window procedure was called with.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -1108,6 +1182,21 @@ mod tests {
         let edit = st.dock_hits.iter().find(|(_, a, _)| *a == DockAction::Edit).expect("edit hit");
         assert_eq!(edit.2, "Edit");
         assert!(edit.0.x >= dock.x && edit.0.right() <= dock.right());
+    }
+
+    #[test]
+    fn lens_dock_targets_have_clear_screen_reader_names() {
+        let mut st = synthetic(1600, 900);
+        let initial = st.uia_tree();
+        assert!(initial.nodes.iter().any(|n| n.name().contains("Drag to search")));
+        st.sel = Some(SelRect { x: 400, y: 200, w: 600, h: 300 });
+        st.layout_dock();
+        st.hover_idx = Some(1);
+        let tree = st.uia_tree();
+        let buttons: Vec<_> = tree.nodes.iter().filter(|n| n.info.role == aether_ui::uia::Role::Button).collect();
+        assert_eq!(buttons.len(), DOCK_ITEMS.len());
+        assert!(buttons.iter().all(|n| !n.guessed && !n.name().is_empty()), "{buttons:?}");
+        assert!(buttons.iter().any(|n| n.name() == "Copy text" && n.info.focused));
     }
 
     #[test]

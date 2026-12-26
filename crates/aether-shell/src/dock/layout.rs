@@ -11,13 +11,15 @@
 //! A flush side Dock ([`super::placement::flush_side`]) is a solid strip instead: the body fills
 //! the work-area height and touches the screen edge. `c` stays relative to the body ([`MARGIN`] =
 //! its outer side), so tiles, drags and drop zones share the same offsets in both styles. Apps start
-//! at its top and stacks / Trash sit at its bottom, so opening an app never moves another tile.
+//! at its top and folders and Trash sit at its bottom, so opening an app never moves another tile.
 
-use aether_types::{DockConfig, DockPosition};
-use aether_ui::scene::Rect;
+use aether_types::{BarEdge, DockConfig, DockPosition};
+use aether_ui::overlay::joint::JOINT;
+use aether_ui::scene::{Corner, Rect};
 use aether_ui::shadow::BAKED_MARGIN_DIP;
 use windows::Win32::Foundation::RECT;
 
+use super::ring::RING;
 use super::state::{Section, Tile, TileKey};
 
 /// A crowded Dock shrinks larger icons to this edge in [`CROWD_STEP`]s before it overflows.
@@ -26,12 +28,12 @@ pub const CROWD_ICON: f32 = 40.0;
 /// Coarse on purpose: an always-shown Dock re-reserves its strip when the fitted icon changes.
 pub const CROWD_STEP: f32 = 4.0;
 /// Body padding at both main-axis ends: with half a slot's padding the end icons sit as far from
-/// the end as they do from the sides.
-pub const END_PAD: f32 = 4.0;
-/// Body padding between the screen-edge side and the icon (holds the running indicator).
-pub const OUTER_PAD: f32 = 10.0;
-/// Body padding between the icon and the inner side (equal, so icons sit centred).
-pub const INNER_PAD: f32 = OUTER_PAD;
+/// the end as they do from the sides of a floating Dock.
+pub const END_PAD: f32 = 3.0;
+/// Body padding on both sides of the icons of a floating Dock.
+pub const PAD: f32 = 8.0;
+/// The same for a flush strip, which is as thin as its icons allow: the ring and 1 DIP to spare.
+pub const FLUSH_PAD: f32 = RING + 1.0;
 /// Gap between the work-area edge and the body, and between the body and other windows.
 pub const MARGIN: f32 = 4.0;
 /// Main-axis zone of a section separator (the line is 1 device px, centred).
@@ -46,12 +48,6 @@ pub const LABEL_R: f32 = 8.0;
 pub const LABEL_GAP: f32 = 8.0;
 pub const LABEL_PAD_X: f32 = 12.0;
 pub const LABEL_MAX_W: f32 = 240.0;
-/// Running indicator: 3 DIP bar, 2 DIP from the body's screen-edge side.
-pub const IND_H: f32 = 3.0;
-pub const IND_R: f32 = 1.2;
-pub const IND_OFF: f32 = 2.0;
-pub const IND_INACTIVE: f32 = 8.0;
-pub const IND_ACTIVE: f32 = 16.0;
 /// Capacity grows in steps of this many slots.
 pub const CAP_STEP: usize = 4;
 /// Pulling a pinned tile this far inwards (× icon) removes it on release.
@@ -63,15 +59,20 @@ pub const LABEL_SLOT_EXTRA: f32 = 18.0;
 /// Gap drop zones reach this far into the neighbouring tiles (DIP).
 pub const GAP_REACH: f32 = 10.0;
 
-/// Room between an icon and the edge of its hover / active plate.
-pub fn plate_pad(icon: f32) -> f32 {
-    if icon < 28.0 { 3.0 } else { 4.0 }
+/// `v` DIP down to a whole device pixel: artwork between two pixels is soft.
+fn floor_px(v: f32, scale: f32) -> f32 {
+    (v * scale + 0.01).floor() / scale
 }
 
-/// Space between neighbouring icons: two plate edges and a gap between the plates. Even, so icons
-/// land on whole pixels, and wide enough that the hover zoom never touches a neighbour.
+/// [`FLUSH_PAD`] in whole device pixels: the ring and at least one pixel to spare.
+fn flush_pad(scale: f32) -> f32 {
+    (FLUSH_PAD * scale + 0.01).floor().max((RING * scale - 0.01).ceil() + 1.0) / scale
+}
+
+/// Space between neighbouring icons. Even, so icons land on whole pixels, and wide enough that two
+/// rings stay apart while the hover zoom is at its peak.
 pub fn slot_pad(icon: f32) -> f32 {
-    if icon < 28.0 { 8.0 } else { 12.0 }
+    if icon <= 48.0 { 10.0 } else { 12.0 }
 }
 
 /// Inline label line for `small` text: tall enough for descenders at every text size.
@@ -79,12 +80,12 @@ pub fn label_strip(small: f32) -> f32 {
     (small * 1.35).ceil().max(LABEL_STRIP_H)
 }
 
-/// Body thickness: 68 DIP at a 48 DIP icon, plus the inline label line `label_h`.
+/// Thickness of a floating body: 64 DIP at a 48 DIP icon, plus the inline label line `label_h`.
 pub fn thickness_with_labels(icon: f32, label_h: f32) -> f32 {
-    OUTER_PAD + icon + INNER_PAD + label_h
+    2.0 * PAD + icon + label_h
 }
 
-/// Body thickness: 68 DIP at a 48 DIP icon.
+/// Thickness of a floating body: 64 DIP at a 48 DIP icon.
 #[cfg(test)]
 pub fn thickness(icon: f32) -> f32 {
     thickness_with_labels(icon, 0.0)
@@ -125,6 +126,8 @@ pub struct DockGeom {
     pub pos: DockPosition,
     pub dpi: u32,
     pub icon: f32,
+    /// Body padding on both sides of the icon.
+    pub pad: f32,
     pub thick: f32,
     /// Height of the inline app labels on this horizontal Dock, `0` without them.
     pub label_h: f32,
@@ -145,7 +148,9 @@ pub struct DockGeom {
     pub cap: usize,
     /// Solid full-height side strip: no margin, frame, corners or shadow.
     pub flush: bool,
-    /// Stacks and Trash sit at the bottom of a flush strip, apart from the apps.
+    /// A bar runs along this end of a flush strip: the two are one sheet with a curved inside corner.
+    pub bar: Option<BarEdge>,
+    /// Folders and Trash sit at the bottom of a flush strip, apart from the apps.
     pub anchored: bool,
     /// Cross travel (DIP) of the reveal slide: the full canvas on an outer edge, a short slide
     /// when another monitor continues past that edge.
@@ -159,6 +164,16 @@ impl DockGeom {
 
     pub fn slot(&self) -> f32 {
         self.icon + slot_pad(self.icon) + self.slot_extra
+    }
+
+    /// Hover lift: a flush strip has no room for one.
+    pub fn lift(&self) -> f32 {
+        if self.flush { 0.0 } else { LIFT }
+    }
+
+    /// Largest hover zoom that keeps the ring inside the body.
+    pub fn zoom_max(&self) -> f32 {
+        (self.icon + 2.0 * self.pad) / (self.icon + 2.0 * RING)
     }
 
     /// How far the body moved out from [`MARGIN`]: all the way when flush.
@@ -187,24 +202,34 @@ impl DockGeom {
         self.place(MARGIN, m, self.thick, self.slot())
     }
 
+    /// Inside curve where the strip meets the bar: its cell, and the corner of it that is solid.
+    pub fn joint(&self) -> Option<(Rect, Corner)> {
+        let top = self.bar.filter(|_| self.flush)? == BarEdge::Top;
+        let left = self.pos == DockPosition::Left;
+        let x = if left { self.body.right() } else { self.body.x - JOINT };
+        let y = if top { self.body.y } else { self.body.bottom() - JOINT };
+        let corner = match (left, top) {
+            (true, true) => Corner::TopLeft,
+            (false, true) => Corner::TopRight,
+            (true, false) => Corner::BottomLeft,
+            (false, false) => Corner::BottomRight,
+        };
+        Some((Rect::new(x, y, JOINT, JOINT), corner))
+    }
+
     pub fn show_labels(&self) -> bool {
         self.label_h > 0.0
     }
 
     /// Icon rect at main start `m`, lifted `lift` DIP inwards.
     pub fn icon_rect(&self, m: f32, lift: f32) -> Rect {
-        let main_off = (self.slot() - self.icon) * 0.5;
-        self.place(MARGIN + OUTER_PAD + self.label_h + lift, m + main_off, self.icon, self.icon)
+        let main_off = ((self.slot() - self.icon) * 0.5 * self.scale()).round() / self.scale();
+        self.place(MARGIN + self.pad + self.label_h + lift, m + main_off, self.icon, self.icon)
     }
 
-    /// Compact inline label strip under the icon (above the running indicator).
+    /// Compact inline label strip under the icon.
     pub fn inline_label_rect(&self, m: f32) -> Rect {
-        self.place(MARGIN + OUTER_PAD - 2.0, m + 2.0, self.label_h, (self.slot() - 4.0).max(8.0))
-    }
-
-    /// Running indicator centred on main `center`, `w` long.
-    pub fn indicator_rect(&self, center: f32, w: f32) -> Rect {
-        self.place(MARGIN + IND_OFF, center - w * 0.5, IND_H, w)
+        self.place(MARGIN + self.pad - 3.0, m + 2.0, self.label_h, (self.slot() - 4.0).max(8.0))
     }
 
     /// Label pill `w` wide centred on main `center`, kept inside the canvas.
@@ -225,7 +250,7 @@ impl DockGeom {
     pub fn separator_rect(&self, m: f32) -> Rect {
         let len = (self.icon * 0.55).round();
         let px = 1.0 / self.scale();
-        self.place(MARGIN + OUTER_PAD + self.label_h + (self.icon - len) * 0.5, m - px * 0.5, len, px)
+        self.place(MARGIN + self.pad + self.label_h + (self.icon - len) * 0.5, m - px * 0.5, len, px)
     }
 
     /// Main-axis coordinate of a canvas point.
@@ -404,9 +429,12 @@ pub fn compute_with_labels(
     }
 
     let snap = |v: f32| (v * scale).round() / scale;
-    // Flush: a whole-pixel width meets the reserved strip.
-    let thick = if flush { snap(icon + OUTER_PAD + INNER_PAD) } else { thickness_with_labels(icon, label_h) };
-    let slot = icon + slot_pad(icon) + slot_extra;
+    let floor_px = |v: f32| floor_px(v, scale);
+    // Flush: a whole-pixel width meets the reserved strip, and whole-pixel sides keep icons sharp.
+    let pad = if flush { flush_pad(scale) } else { PAD };
+    let thick = if flush { snap(icon + 2.0 * pad) } else { thickness_with_labels(icon, label_h) };
+    let slot = floor_px(icon + slot_pad(icon) + slot_extra);
+    let slot_extra = slot - icon - slot_pad(icon);
     let seps_n = separator_count(&shown);
     let cap = capacity(shown.len(), prev_cap);
     let cap_len = body_len_with_slot(slot, cap, 2) + 2.0 * slot;
@@ -414,18 +442,17 @@ pub fn compute_with_labels(
     let cross_len = if flush { thick + snap(headroom(pos)) } else { MARGIN + thick + headroom(pos) };
     let canvas = if vertical { (cross_len, main_len) } else { (main_len, cross_len) };
     let blen = body_len_with_slot(slot, shown.len(), seps_n);
-    // On a whole device pixel, so odd icon sizes stay sharp.
-    let floor_px = |v: f32| (v * scale).floor() / scale;
     let body_m = if flush { 0.0 } else { floor_px(((main_len - blen) * 0.5).max(0.0)) };
-    // Stacks and Trash at the bottom of the strip, once there is room to tell the groups apart.
+    // Folders and Trash at the bottom of the strip, once there is room to tell the groups apart.
     let utilities = shown.iter().filter(|t| t.section == Section::Utility).count();
-    let anchor = floor_px(main_len - END_PAD - utilities as f32 * slot);
-    let anchored = flush && utilities > 0 && utilities < shown.len() && main_len - blen >= slot;
+    let anchor = floor_px(main_len - snap(END_PAD) - utilities as f32 * slot);
+    let anchored = flush && utilities > 0 && main_len - blen >= slot;
 
     let mut geom = DockGeom {
         pos,
         dpi: screen.dpi.max(96),
         icon,
+        pad,
         thick,
         label_h,
         slot_extra,
@@ -438,18 +465,19 @@ pub fn compute_with_labels(
         hidden,
         cap,
         flush,
+        bar: None,
         anchored,
         travel: if screen.seam { BAKED_MARGIN_DIP } else { cross_len },
     };
     geom.body = if flush { geom.place(MARGIN, 0.0, thick, main_len) } else { geom.place(MARGIN, body_m, thick, blen) };
-    let mut m = body_m + END_PAD;
+    let mut m = snap(body_m + END_PAD);
     for (i, t) in shown.iter().enumerate() {
         let starts = i > 0 && shown[i - 1].section != t.section;
-        if starts && anchored && t.section == Section::Utility {
+        if anchored && t.section == Section::Utility && (starts || i == 0) {
             m = anchor;
         } else if starts {
             geom.seps.push(m + SEP_ZONE * 0.5);
-            m += SEP_ZONE;
+            m = floor_px(m + SEP_ZONE);
         }
         geom.tiles.push((*t, m));
         m += slot;
@@ -484,7 +512,7 @@ mod tests {
         for i in 0..pinned {
             v.push(Tile { key: TileKey::App(100 + i as u64), section: Section::Pinned, group: Some(i), pinned: true });
         }
-        for k in [TileKey::Stack(crate::dock::state::StackKind::Downloads), TileKey::Trash].into_iter().take(utility) {
+        for k in [TileKey::Folder(1), TileKey::Trash].into_iter().take(utility) {
             v.push(Tile { key: k, section: Section::Utility, group: None, pinned: false });
         }
         v
@@ -500,14 +528,14 @@ mod tests {
 
     #[test]
     fn grid_numbers_at_48() {
-        assert_eq!(thickness(48.0), 68.0);
-        assert_eq!([20.0, 27.0, 28.0, 60.0].map(slot_pad), [8.0, 8.0, 12.0, 12.0]);
+        assert_eq!(thickness(48.0), 64.0);
+        assert_eq!([20.0, 32.0, 48.0, 60.0].map(slot_pad), [10.0, 10.0, 10.0, 12.0]);
         assert_eq!(capacity(5, 0), 8);
         assert_eq!(capacity(9, 0), 12);
         assert_eq!(capacity(5, 12), 12, "never shrinks");
-        assert_eq!(reserve_thickness(thickness(48.0), 96), 76);
-        assert_eq!(reserve_thickness(thickness(20.0), 96), 48);
-        assert_eq!(reserve_thickness(thickness(48.0), 192), 152);
+        assert_eq!(reserve_thickness(thickness(48.0), 96), 72);
+        assert_eq!(reserve_thickness(thickness(20.0), 96), 44);
+        assert_eq!(reserve_thickness(thickness(48.0), 192), 144);
     }
 
     #[test]
@@ -520,7 +548,7 @@ mod tests {
                 assert_eq!(g.icon, size as f32, "{pos:?}");
                 assert!(g.hidden.is_empty());
                 let len = if is_vertical(pos) { g.body.h } else { g.body.w };
-                assert!(len > last && g.thick == g.icon + 20.0, "{pos:?} {size}");
+                assert!(len > last && g.thick == g.icon + 16.0, "{pos:?} {size}");
                 last = len;
                 for (_, m) in &g.tiles {
                     let i = g.icon_rect(*m, 0.0);
@@ -561,9 +589,6 @@ mod tests {
                         for (_, m2) in &g.tiles[i + 1..] {
                             assert!(slot.intersect(&g.slot_rect(*m2)).filter(|o| o.w > 0.01 && o.h > 0.01).is_none(), "{pos:?} overlap");
                         }
-                        // The indicator sits on the screen-edge side, inside the body.
-                        let ind = g.indicator_rect(m + g.slot() * 0.5, IND_ACTIVE);
-                        assert!(inside(ind, g.canvas) && g.body.contains((ind.x + ind.w * 0.5, ind.y + ind.h * 0.5)));
                         // The label sits on the inner side, outside the body, inside the canvas.
                         let lab = g.label_rect(m + g.slot() * 0.5, 180.0);
                         assert!(inside(lab, g.canvas), "{pos:?} {dpi} label in canvas");
@@ -604,11 +629,11 @@ mod tests {
                             _ => assert_eq!(b.right, work.right, "{at}"),
                         }
                         assert!(g.reserve_px() < reserve_thickness(thickness(g.icon), dpi), "{at}: slimmer than the floating Dock");
-                        // Apps from the top, stacks and Trash from the bottom: one more pin moves
+                        // Apps from the top, folders and Trash from the bottom: one more pin moves
                         // nothing.
                         assert!(g.anchored || g.icon < size || dpi > 120, "{at}: anchored unless crowded");
                         let first = g.icon_rect(g.tiles[0].1, 0.0);
-                        assert!((first.y - OUTER_PAD).abs() <= 2.0, "{at}: as far from the top as from the side");
+                        assert!((first.y - END_PAD - slot_pad(g.icon) * 0.5).abs() <= 1.0, "{at}: half a gap from the top");
                         let last = g.icon_rect(g.tiles.last().unwrap().1, 0.0);
                         assert!(!g.anchored || (g.canvas.1 - last.bottom() - first.y).abs() <= 2.0 / g.scale(), "{at}: same at the bottom");
                         let more = compute_with_labels(&tiles(5, 2, 2), Screen { work, dpi, seam: false }, pos, size, 0, LABEL_STRIP_H, true);
@@ -619,8 +644,10 @@ mod tests {
                             let (i, s) = (g.icon_rect(*m, 0.0), g.slot_rect(*m));
                             assert!((i.x + i.w * 0.5 - g.body.x - g.body.w * 0.5).abs() <= 0.5, "{at}: centred icon");
                             assert!(s.x == g.body.x && (s.w - g.body.w).abs() < 0.01, "{at}: the slot reaches the screen edge");
-                            assert!((g.cross_of((i.x + i.w * 0.5, i.y)) - (MARGIN + OUTER_PAD + g.icon * 0.5)).abs() < 0.01, "{at}: drag rest");
-                            assert!(inside(g.indicator_rect(m + g.slot() * 0.5, IND_ACTIVE), g.canvas));
+                            assert!((g.cross_of((i.x + i.w * 0.5, i.y)) - (MARGIN + g.pad + g.icon * 0.5)).abs() < 0.01, "{at}: drag rest");
+                            // The ring keeps clear of both sides, also under the pointer.
+                            let ring = (g.icon + 2.0 * RING) * g.zoom_max();
+                            assert!(g.zoom_max() > 1.0 && ring <= g.body.w + 0.51, "{at}: ring {ring}");
                             let lab = g.label_rect(m + g.slot() * 0.5, LABEL_MAX_W);
                             assert!(inside(lab, g.canvas) && lab.intersect(&g.body).is_none_or(|o| o.w <= 0.01), "{at}: label beside the strip");
                         }
@@ -631,7 +658,29 @@ mod tests {
         // The bottom Dock ignores it.
         let flat = compute_with_labels(&t, screen(96), DockPosition::Bottom, 48.0, 0, 0.0, true);
         assert_eq!(flat, compute(&t, screen(96), DockPosition::Bottom, 48.0, 0));
-        assert_eq!(flat.reserve_px(), 76);
+        assert_eq!(flat.reserve_px(), 72);
+        // The strip is the icon, its ring and 1 DIP to spare on each side.
+        let thin = compute_with_labels(&t, screen(96), DockPosition::Left, 32.0, 0, 0.0, true);
+        assert_eq!((thin.thick, thin.reserve_px(), thin.slot()), (38.0, 38, 42.0));
+    }
+
+    #[test]
+    fn side_icons_lie_on_whole_pixels_at_every_scaling() {
+        let t = tiles(3, 2, 2);
+        for (dpi, wide) in [(96, 38), (120, 48), (144, 56), (168, 66), (192, 76)] {
+            for icon in [32.0, 40.0, 48.0] {
+                for pos in [DockPosition::Left, DockPosition::Right] {
+                    let g = compute_with_labels(&t, screen(dpi), pos, icon, 0, 0.0, true);
+                    assert!(icon > 32.0 || g.reserve_px() == wide, "{dpi} dpi: {} px wide", g.reserve_px());
+                    for (_, m) in &g.tiles {
+                        let r = g.icon_rect(*m, 0.0);
+                        for v in [r.x, r.y, r.w, r.h].map(|v| v * g.scale()) {
+                            assert!((v - v.round()).abs() < 0.02, "{dpi} dpi, {icon}, {pos:?}: {r:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -658,7 +707,7 @@ mod tests {
         assert_eq!(r.icon_rect(m, LIFT).x, r.icon_rect(m, 0.0).x - LIFT);
         // Main / cross mapping round-trips.
         let c = r.icon_rect(m, 0.0);
-        assert!((r.cross_of((c.right(), c.y)) - (MARGIN + OUTER_PAD)).abs() < 0.01);
+        assert!((r.cross_of((c.right(), c.y)) - (MARGIN + PAD)).abs() < 0.01);
         assert_eq!(r.main_of((1.0, 2.0)), 2.0);
         assert_eq!(b.main_of((1.0, 2.0)), 1.0);
         // Reveal slides towards the screen edge.

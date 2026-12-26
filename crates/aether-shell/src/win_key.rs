@@ -7,8 +7,11 @@
 //! - Unhooked while any configured game is active ([`hook_wanted`]): games keep every key.
 //! - Zero locks or heap allocations inside the low-level keyboard hook proc: the router state lives
 //!   in atomics and is only ever touched by the hook thread.
-//! - Zero `VK_TAB` or `VK_F24` routing or synthesis: every Tab event passes (Win+Tab, Alt+Tab,
-//!   Ctrl+Tab) under every option combination; the mask uses Probe A VKs (`0xE8`, `F20..F13`).
+//! - Tab passes under every option combination but one: with `desktop.alt_tab` on, Alt+Tab and
+//!   Alt+Shift+Tab go to the window switcher ([`crate::alt_tab`]). Win+Tab, Ctrl+Tab, Ctrl+Alt+Tab
+//!   and plain Tab always belong to Windows. Tab is taken only when the switcher has just answered;
+//!   otherwise that whole Alt hold is Windows'. Neither Tab nor `VK_F24` is ever synthesised; the
+//!   mask uses Probe A VKs (`0xE8`, `F20..F13`).
 //! - Win+L, Win+G, Win+Tab, Win+arrows, Win+Ctrl+... and anything not in the tables pass; Win+E,
 //!   Win+I and the Win+Alt tiling chords pass unless their own switch is on.
 //! - A swallowed Win chord injects the mask key while Win is still down, so its release never
@@ -29,6 +32,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use aether_types::{Config, ShellChord};
+
+use crate::alt_tab::{self, SwitchKey};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
@@ -191,16 +196,18 @@ pub struct KeyEv {
     pub mods: Mods,
     /// `KBDLLHOOKSTRUCT::time` (ms, wraps).
     pub time_ms: u32,
+    /// The window switcher answered during this Alt hold.
+    pub ready: bool,
 }
 
 #[cfg(test)]
 impl KeyEv {
     pub const fn down(vk: u16, mods: Mods, time_ms: u32) -> Self {
-        Self { vk, down: true, up: false, injected: false, mods, time_ms }
+        Self { vk, down: true, up: false, injected: false, mods, time_ms, ready: true }
     }
 
     pub const fn up(vk: u16, mods: Mods, time_ms: u32) -> Self {
-        Self { vk, down: false, up: true, injected: false, mods, time_ms }
+        Self { vk, down: false, up: true, injected: false, mods, time_ms, ready: true }
     }
 }
 
@@ -221,6 +228,8 @@ pub struct RouterOpts {
     pub settings_i: bool,
     /// v6.0: Win+Alt tiling chords (`wm.tiling_chords`).
     pub tiling: bool,
+    /// Alt+Tab opens the window switcher (`desktop.alt_tab`).
+    pub alt_tab: bool,
 }
 
 impl RouterOpts {
@@ -232,6 +241,7 @@ impl RouterOpts {
         pass_media_keys: false,
         settings_i: false,
         tiling: false,
+        alt_tab: false,
     };
 
     /// The routing `cfg` asks for; everything off while a game is active.
@@ -247,12 +257,13 @@ impl RouterOpts {
             pass_media_keys: cfg.desktop.pass_media_keys,
             settings_i: cfg.apps.settings_win_i,
             tiling: cfg.wm.tiling_chords,
+            alt_tab: cfg.desktop.alt_tab,
         }
     }
 
     /// Anything to route at all (the hook is installed only then).
     pub const fn any(self) -> bool {
-        self.uses_win() || self.replace_osd
+        self.uses_win() || self.replace_osd || self.alt_tab
     }
 
     /// Routes Win chords (needs the Start-menu mask hotkey and the self-heal watch).
@@ -268,6 +279,7 @@ impl RouterOpts {
             | (self.pass_media_keys as u8) << 4
             | (self.settings_i as u8) << 5
             | (self.tiling as u8) << 6
+            | (self.alt_tab as u8) << 7
     }
 
     const fn unpack(b: u8) -> Self {
@@ -279,6 +291,7 @@ impl RouterOpts {
             pass_media_keys: b & 16 != 0,
             settings_i: b & 32 != 0,
             tiling: b & 64 != 0,
+            alt_tab: b & 128 != 0,
         }
     }
 }
@@ -295,6 +308,43 @@ pub enum Route {
     Pass,
     Swallow,
     Fire(ShellChord),
+    /// Swallows the key and hands it to the window switcher.
+    Switch(SwitchKey),
+    /// Alt went up: the switcher switches, and every app still sees the release.
+    SwitchDone,
+}
+
+/// Who answers Tab during this Alt hold.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AltHold {
+    #[default]
+    Undecided,
+    /// The switcher is open.
+    Ours,
+    /// It did not answer in time: Windows' own switcher keeps the whole hold.
+    Windows,
+}
+
+const fn is_alt(vk: u16) -> bool {
+    matches!(vk, 0x12 | 0xA4 | 0xA5)
+}
+
+/// Shift, Ctrl, Alt, the Windows keys and the lock keys: never taken by the open switcher.
+const fn is_modifier(vk: u16) -> bool {
+    matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5)
+}
+
+fn switch_key(vk: u16) -> Option<SwitchKey> {
+    Some(match vk {
+        VK_ESC_CODE => SwitchKey::Cancel,
+        0x25 => SwitchKey::Left,
+        0x26 => SwitchKey::Up,
+        0x27 => SwitchKey::Right,
+        0x28 => SwitchKey::Down,
+        0x2E => SwitchKey::Close,
+        0x0D | 0x20 => SwitchKey::Commit,
+        _ => return None,
+    })
 }
 
 /// Synthetic input the hook sends with a verdict (tagged [`HOOK_TAG`]).
@@ -330,6 +380,7 @@ pub struct ChordRouter {
     /// The mask was injected during this Win hold.
     masked: bool,
     down_ms: u32,
+    alt: AltHold,
     /// Keys whose down was swallowed: repeats and the key up are swallowed too.
     swallowed: [u64; 4],
 }
@@ -343,8 +394,15 @@ impl ChordRouter {
 
     pub fn step(&mut self, ev: KeyEv, o: RouterOpts) -> Step {
         let vk = ev.vk;
-        // Every Tab event passes, whatever the options: Win+Tab, Alt+Tab and Ctrl+Tab are Windows'.
+        if let Some(step) = self.switcher(ev, o) {
+            return step;
+        }
+        // Every other Tab event passes: Win+Tab, Ctrl+Tab and plain Tab are Windows'.
         if vk == VK_TAB_CODE {
+            if ev.up && self.is_swallowed(vk) {
+                self.set_swallowed(vk, false);
+                return Step { route: Route::Swallow, inject: Inject::None };
+            }
             if ev.down {
                 self.armed = false;
                 self.chorded = true;
@@ -424,6 +482,64 @@ impl ChordRouter {
             return Step { route: Route::Fire(ShellChord::AppMenu), inject: Inject::None };
         }
         Step::PASS
+    }
+
+    /// Alt+Tab: `None` leaves the event to the rest of the router.
+    fn switcher(&mut self, ev: KeyEv, o: RouterOpts) -> Option<Step> {
+        let vk = ev.vk;
+        // Windows never sees our Tabs, and Alt+Shift alone changes the keyboard language. An input
+        // sent from the hook arrives before the event in hand, so the mask goes out with the
+        // release (or the cancel) and lands while both keys are still down.
+        let unshift = if ev.mods.shift { Inject::Mask } else { Inject::None };
+        if is_alt(vk) {
+            let done = ev.up && std::mem::take(&mut self.alt) == AltHold::Ours;
+            return done.then_some(Step { route: Route::SwitchDone, inject: unshift });
+        }
+        if ev.up && self.alt == AltHold::Ours && matches!(vk, 0x10 | 0xA0 | 0xA1) {
+            return Some(Step { route: Route::Pass, inject: Inject::Mask });
+        }
+        if !o.alt_tab || !ev.down {
+            return None;
+        }
+        let mut inject = Inject::None;
+        if vk == VK_TAB_CODE && self.alt == AltHold::Undecided {
+            // Ctrl+Alt+Tab (and AltGr+Tab) stays open without Alt: that one is Windows'.
+            if !ev.mods.alt || ev.mods.ctrl || self.win_vk != 0 {
+                return None;
+            }
+            if !ev.ready {
+                self.alt = AltHold::Windows;
+                return None;
+            }
+            self.alt = AltHold::Ours;
+            // The app in front saw Alt go down; without a key in between its release opens a menu bar.
+            inject = Inject::Mask;
+        }
+        if self.alt != AltHold::Ours || is_modifier(vk) || osd_chord(vk).is_some() {
+            return None;
+        }
+        let key = match vk {
+            VK_TAB_CODE if ev.mods.shift => Some(SwitchKey::Prev),
+            VK_TAB_CODE => Some(SwitchKey::Next),
+            _ => switch_key(vk),
+        };
+        self.set_swallowed(vk, true);
+        if matches!(key, Some(SwitchKey::Cancel | SwitchKey::Commit)) {
+            self.alt = AltHold::Undecided;
+            inject = unshift;
+        }
+        // Other keys do nothing here, and must not reach the app behind the cards.
+        Some(Step { route: key.map_or(Route::Swallow, Route::Switch), inject })
+    }
+
+    /// The window switcher owns the keyboard right now.
+    pub const fn switching(&self) -> bool {
+        matches!(self.alt, AltHold::Ours)
+    }
+
+    /// The switcher closed by itself, or Alt went up out of sight (lock screen, UAC prompt).
+    pub fn end_switch(&mut self) {
+        self.alt = AltHold::Undecided;
     }
 
     fn key_up(&mut self, ev: KeyEv, o: RouterOpts) -> Step {
@@ -537,6 +653,7 @@ impl ChordRouter {
             | (self.armed as u64) << 8
             | (self.masked as u64) << 9
             | (self.chorded as u64) << 10
+            | (self.alt as u64) << 11
             | (self.down_ms as u64) << 32;
         (hold, self.swallowed)
     }
@@ -547,6 +664,11 @@ impl ChordRouter {
             armed: hold & (1 << 8) != 0,
             masked: hold & (1 << 9) != 0,
             chorded: hold & (1 << 10) != 0,
+            alt: match hold >> 11 & 3 {
+                1 => AltHold::Ours,
+                2 => AltHold::Windows,
+                _ => AltHold::Undecided,
+            },
             down_ms: (hold >> 32) as u32,
             swallowed,
         }
@@ -776,6 +898,7 @@ impl WinKeyGuard {
     fn stop_thread(&mut self) {
         if self.tid != 0 {
             for _ in 0..10 {
+                // SAFETY: only posts; a thread that is gone makes it fail.
                 if unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
                     break;
                 }
@@ -959,7 +1082,8 @@ fn sync_hook(h: &mut Option<HHOOK>) {
 
 /// Foreground watch for the self-heal, only while a Win replacement is wanted.
 fn sync_heal(w: &mut Option<HWINEVENTHOOK>) {
-    match (opts_now().uses_win(), *w) {
+    let opts = opts_now();
+    match (opts.uses_win() || opts.alt_tab, *w) {
         (true, None) => {
             // SAFETY: out-of-context events are delivered to this thread's message loop.
             let ev = unsafe {
@@ -992,6 +1116,7 @@ fn hook_thread(tx: std::sync::mpsc::Sender<u32>) {
     unsafe {
         let _ = PeekMessageW(&mut dummy, None, 0, 0, PM_NOREMOVE);
     }
+    // SAFETY: plain current thread id query, no pointers.
     let tid = unsafe { GetCurrentThreadId() };
     // SAFETY: raises this dedicated hook thread only; the LL proc is lock-free and allocation-free,
     // so a time-critical thread keeps Windows' hook timeout far away.
@@ -1052,8 +1177,16 @@ fn process_image(hwnd: HWND) -> Option<String> {
 /// hook when Start or a shell flyout shows.
 extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
     let opts = opts_now();
+    if hwnd.0.is_null() {
+        return;
+    }
+    // Windows' own switcher in front although Alt+Tab is ours: the hook may have been dropped.
+    // Win+Tab looks the same; a spare reinstall costs nothing.
+    if opts.alt_tab && !hold_is_windows() && is_task_view(hwnd) {
+        return heal();
+    }
     let want = opts.uses_win();
-    if !want || hwnd.0.is_null() {
+    if !want {
         return;
     }
     let Some(exe) = process_image(hwnd) else { return };
@@ -1064,8 +1197,31 @@ extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _
             send_tagged_esc();
         }
     }
+    if should_heal(want, &exe, None) {
+        heal();
+    }
+}
+
+/// Alt is held and this hold was left to Windows on purpose.
+fn hold_is_windows() -> bool {
+    load_router().alt == AltHold::Windows
+}
+
+/// Windows' own Alt+Tab or Task View.
+fn is_task_view(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    // SAFETY: bounded buffer.
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) };
+    matches!(
+        String::from_utf16_lossy(&buf[..n.max(0) as usize]).as_str(),
+        "XamlExplorerHostIslandWindow" | "MultitaskingViewFrame" | "TaskSwitcherWnd"
+    )
+}
+
+/// Reinstalls the hook, at most once per [`HEAL_COOLDOWN`].
+fn heal() {
     let mut last = LAST_HEAL.lock().unwrap_or_else(|e| e.into_inner());
-    if !should_heal(want, &exe, last.map(|t| t.elapsed())) {
+    if last.is_some_and(|t| t.elapsed() < HEAL_COOLDOWN) {
         return;
     }
     *last = Some(Instant::now());
@@ -1109,7 +1265,12 @@ extern "system" fn ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         injected: kb.flags.0 & LLKHF_INJECTED.0 != 0,
         mods,
         time_ms: kb.time,
+        ready: alt_tab::answered(),
     };
+    if opts.alt_tab && is_alt(vk) && ev.down && !mods.alt {
+        // Asked at the first Alt down, so the answer is there before Tab.
+        alt_tab::ask();
+    }
 
     let mut router = load_router();
     let held = router.held_win();
@@ -1117,8 +1278,13 @@ extern "system" fn ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if held != 0 && !(ev.up && vk == held) && !key_down_async(held) {
         router.reset_hold();
     }
+    if router.switching() && !is_alt(vk) && (alt_tab::take_closed() || !mods.alt) {
+        router.end_switch();
+    }
     let step = router.step(ev, opts);
     store_router(&router);
+    #[cfg(test)]
+    alt_tab::trace_key(&ev, step.route);
     if opts.shell_chords {
         if let Some(on) = router.hint_change(&ev, HINTS.load(Ordering::Relaxed)) {
             HINTS.store(on, Ordering::Relaxed);
@@ -1132,11 +1298,21 @@ extern "system" fn ll_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         Inject::MaskThenWinUp(win_vk) => suppress_start_menu(win_vk),
     }
     match step.route {
+        // SAFETY: passes on the arguments this hook was called with.
         Route::Pass => unsafe { CallNextHookEx(None, code, wp, lp) },
         Route::Swallow => LRESULT(1),
         Route::Fire(chord) => {
             post_chord(chord);
             LRESULT(1)
+        }
+        Route::Switch(key) => {
+            alt_tab::post(key);
+            LRESULT(1)
+        }
+        Route::SwitchDone => {
+            alt_tab::post(SwitchKey::Commit);
+            // SAFETY: forward hook chain; the release belongs to every app.
+            unsafe { CallNextHookEx(None, code, wp, lp) }
         }
     }
 }
@@ -1197,7 +1373,7 @@ pub fn send_tagged_ctrl_esc() {
 
 /// Emits a tagged Probe A mask keystroke (`0xE8`, or bound `F20..F13`) so Windows treats a Win press as chorded
 /// and suppresses the Start Menu when physical `Win` releases.
-fn send_mask_key() {
+pub(crate) fn send_mask_key() {
     let mask = effective_mask_vk();
     let seq = [kb_input(mask, KEYBD_EVENT_FLAGS(0)), kb_input(mask, KEYEVENTF_KEYUP)];
     // SAFETY: fixed-size valid INPUT slice.
@@ -1522,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_event_passes_under_every_option_combination() {
+    fn every_tab_event_passes_unless_alt_tab_is_on() {
         let mod_sets = [Mods::NONE, Mods::SHIFT, Mods::CTRL, Mods::ALT, Mods { ctrl: true, shift: true, ..Mods::NONE }];
         for o in all_opts() {
             for mods in mod_sets {
@@ -1544,6 +1720,93 @@ mod tests {
                 assert_eq!(r.on_event(KeyEv::up(VK_TAB.0, mods, 1), o), Route::Pass);
             }
         }
+    }
+
+    const ALT: u16 = 0xA4;
+    const TAB: u16 = VK_TAB.0;
+    const SWITCH: RouterOpts = RouterOpts { alt_tab: true, ..RouterOpts::OFF };
+
+    fn alt(vk: u16) -> KeyEv {
+        KeyEv::down(vk, Mods::ALT, 0)
+    }
+
+    fn alt_up(vk: u16) -> KeyEv {
+        KeyEv::up(vk, Mods::ALT, 0)
+    }
+
+    #[test]
+    fn alt_tab_opens_steps_and_switches_when_alt_goes_up() {
+        for bits in 128..=255u8 {
+            let o = RouterOpts::unpack(bits);
+            let mut r = ChordRouter::default();
+            assert_eq!(r.step(d(ALT, 0), o), Step::PASS, "apps see Alt go down");
+            assert_eq!(r.step(alt(TAB), o), Step { route: Route::Switch(SwitchKey::Next), inject: Inject::Mask });
+            assert_eq!(r.on_event(alt_up(TAB), o), Route::Swallow);
+            let back = Mods { shift: true, ..Mods::ALT };
+            assert_eq!(r.step(alt(0xA0), o), Step::PASS);
+            assert_eq!(r.step(KeyEv::down(TAB, back, 0), o), Step { route: Route::Switch(SwitchKey::Prev), inject: Inject::None });
+            assert_eq!(r.on_event(KeyEv::up(TAB, back, 0), o), Route::Swallow);
+            // Windows must see a key between Alt+Shift going down and either of them going up.
+            let mut alt_first = r;
+            assert_eq!(alt_first.step(KeyEv::up(ALT, back, 0), o), Step { route: Route::SwitchDone, inject: Inject::Mask });
+            let mut cancel = r;
+            assert_eq!(cancel.step(KeyEv::down(0x1B, back, 0), o), Step { route: Route::Switch(SwitchKey::Cancel), inject: Inject::Mask });
+            assert_eq!(r.step(KeyEv::up(0xA0, back, 0), o), Step { route: Route::Pass, inject: Inject::Mask });
+            assert_eq!(r.on_event(alt(0x28), o), Route::Switch(SwitchKey::Down));
+            assert_eq!(r.on_event(alt(0x73), o), Route::Swallow, "Alt+F4 must not close the app behind the cards");
+            assert_eq!(ChordRouter::from_bits(r.to_bits().0, r.to_bits().1), r, "survives the atomics");
+            assert_eq!(r.on_event(alt_up(ALT), o), Route::SwitchDone);
+            assert_eq!(r.on_event(u(0x28, 0), o), Route::Swallow, "its down was ours");
+            assert_eq!(r.on_event(u(0x73, 0), o), Route::Swallow);
+            assert_eq!(r, ChordRouter::default());
+            // Alt+Tab released in the other order: Tab's release is still ours.
+            r.step(alt(TAB), o);
+            assert_eq!(r.on_event(alt_up(ALT), o), Route::SwitchDone);
+            assert_eq!(r.on_event(u(TAB, 0), o), Route::Swallow);
+            assert_eq!(r.on_event(d(TAB, 0), o), Route::Pass);
+        }
+    }
+
+    #[test]
+    fn other_tab_chords_stay_with_windows() {
+        let ctrl_alt = Mods { ctrl: true, ..Mods::ALT };
+        for m in [Mods::NONE, Mods::SHIFT, Mods::CTRL, ctrl_alt] {
+            let mut r = ChordRouter::default();
+            assert_eq!((r.on_event(KeyEv::down(TAB, m, 0), SWITCH), r.on_event(KeyEv::up(TAB, m, 0), SWITCH)), (Route::Pass, Route::Pass), "{m:?}");
+        }
+        let mut r = ChordRouter::default();
+        r.step(d(LWIN, 0), SWITCH);
+        assert_eq!(r.on_event(d(TAB, 1), SWITCH), Route::Pass, "Win+Tab");
+        assert_eq!(r.on_event(alt(TAB), SWITCH), Route::Pass);
+    }
+
+    #[test]
+    fn a_silent_switcher_leaves_the_whole_hold_to_windows() {
+        let mut r = ChordRouter::default();
+        assert_eq!(r.step(KeyEv { ready: false, ..alt(TAB) }, SWITCH), Step::PASS);
+        assert_eq!(r.step(alt_up(TAB), SWITCH), Step::PASS);
+        // It answers now, but Windows' switcher is already up.
+        assert_eq!(r.step(alt(TAB), SWITCH), Step::PASS);
+        assert_eq!(r.step(alt(0x27), SWITCH), Step::PASS);
+        assert_eq!(r.step(alt_up(ALT), SWITCH), Step::PASS);
+        assert_eq!(r.on_event(alt(TAB), SWITCH), Route::Switch(SwitchKey::Next), "the next hold is ours again");
+    }
+
+    #[test]
+    fn escape_and_a_closed_switcher_give_the_keyboard_back() {
+        let mut r = ChordRouter::default();
+        r.step(alt(TAB), SWITCH);
+        assert_eq!(r.on_event(alt(VK_ESC_CODE), SWITCH), Route::Switch(SwitchKey::Cancel));
+        assert_eq!(r.on_event(alt_up(VK_ESC_CODE), SWITCH), Route::Swallow);
+        assert_eq!(r.on_event(alt(b'A' as u16), SWITCH), Route::Pass);
+        assert_eq!(r.on_event(alt_up(ALT), SWITCH), Route::Pass, "nothing left to switch");
+        r.step(alt(TAB), SWITCH);
+        assert!(r.switching());
+        r.end_switch();
+        assert_eq!(r.on_event(alt(b'A' as u16), SWITCH), Route::Pass);
+        // Volume and shift keys never belong to the cards.
+        r.step(alt(TAB), SWITCH);
+        assert_eq!((r.on_event(alt(VK_VOLUME_UP_CODE), SWITCH), r.on_event(alt(0xA0), SWITCH)), (Route::Pass, Route::Pass));
     }
 
     #[test]

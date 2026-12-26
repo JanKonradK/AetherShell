@@ -146,6 +146,58 @@ fn with_wallpaper<R: Send + 'static>(
         .map_err(|_| "Wallpaper worker failed".to_string())?
 }
 
+/// Where a display shows which picture (physical virtual-screen pixels: left, top, right, bottom).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub rect: (i32, i32, i32, i32),
+    pub path: Option<PathBuf>,
+}
+
+/// The attached displays with their pictures, the shared position and the background `[r, g, b]`.
+pub fn placements() -> Result<(Vec<Placement>, WallpaperFit, [u8; 3]), String> {
+    with_wallpaper(|dw| {
+        // SAFETY: plain COM calls on a live interface; returned strings are freed by `take_pwstr`.
+        unsafe {
+            let count = dw.GetMonitorDevicePathCount().map_err(|e| e.message())?;
+            let mut out = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(id) = dw.GetMonitorDevicePathAt(i).map(take_pwstr) else { continue };
+                let hid = HSTRING::from(id.as_str());
+                let Ok(r) = dw.GetMonitorRECT(&hid) else { continue };
+                if id.is_empty() || r.right <= r.left || r.bottom <= r.top {
+                    continue;
+                }
+                let path = dw.GetWallpaper(&hid).ok().map(take_pwstr).and_then(|s| wallpaper_path(&s));
+                out.push(Placement { rect: (r.left, r.top, r.right, r.bottom), path });
+            }
+            let bg = dw.GetBackgroundColor().map(|c| c.0).unwrap_or(0);
+            let fit = dw.GetPosition().map(WallpaperFit::from_dwpos).unwrap_or_default();
+            Ok((out, fit, [bg as u8, (bg >> 8) as u8, (bg >> 16) as u8]))
+        }
+    })
+}
+
+/// Windows' own transcoded copy of the current picture. It is always a PNG or JPEG, so it stands in
+/// for formats this build does not decode, and its timestamp moves with every wallpaper change.
+pub fn transcoded_copy() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("APPDATA")?).join(r"Microsoft\Windows\Themes\TranscodedWallpaper");
+    p.is_file().then_some(p)
+}
+
+/// Largest picture decoded for the glass (a 16K panorama); anything bigger falls back to a fill.
+const MAX_DECODE_PX: u64 = 16_384 * 8_192;
+
+/// Decodes a picture by content, not extension, to `(width, height, rgb)`.
+pub fn decode(path: &Path) -> Option<(u32, u32, Vec<u8>)> {
+    let open = || image::ImageReader::open(path).ok()?.with_guessed_format().ok();
+    let (w, h) = open()?.into_dimensions().ok()?;
+    if u64::from(w) * u64::from(h) > MAX_DECODE_PX {
+        return None;
+    }
+    let rgb = open()?.decode().ok()?.into_rgb8();
+    Some((rgb.width(), rgb.height(), rgb.into_raw()))
+}
+
 /// Reads the per-monitor wallpaper, position and slideshow state.
 pub fn get() -> Result<WallpaperState, String> {
     with_wallpaper(|dw| {

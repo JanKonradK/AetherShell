@@ -326,6 +326,7 @@ impl HotCornerTracker {
             self.resynced_at = Some(now);
             self.configure(cfg, dock, &crate::appbar::enumerate_info());
         }
+        // SAFETY: reads key state, no pointers.
         let dragging = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16 & 0x8000 != 0;
         let band = if dragging { DOCK_EDGE_DRAG_PX } else { DOCK_EDGE_PX };
         let mons = std::mem::take(&mut self.monitors);

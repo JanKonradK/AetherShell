@@ -43,6 +43,8 @@ Opening our own menu is not a blur.
 ## Motion
 Reveal and glide only, interruptible, off when animations are off. Never animate layout size.
 Reveal = position + alpha only; never scale the root.
+Panels of the bar and a side Dock are the exception: they grow out of the frame at the pressed item (`overlay/unfold.rs`, `overlay/joint.rs`), stay attached to it with the same inside curve, and fold back.
+Only the outline moves; content is laid out once at its final size, then uncovered row by row. A track or page change glides the outline.
 
 ## Before done
 Keyboard path · right-click path · empty/long/error text · scale 0.85 and 1.35 · 100/150/200% DPI · 200% DPI dirty-path p99 <= 4.0 ms ·

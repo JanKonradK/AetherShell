@@ -14,6 +14,7 @@ path = "src/lib.rs"
 aether-config = { path = "../aether-config" }
 aether-connectivity = { path = "../aether-connectivity" }
 aether-types = { path = "../aether-types" }
+aether-ui = { path = "../aether-ui" }
 arboard = { workspace = true }
 chrono = { workspace = true }
 image = { workspace = true }

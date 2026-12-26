@@ -22,9 +22,11 @@ use aether_types::{
     SystemSnapshot, TaskbarMode, ThemePalette, VpnSnapshot,
 };
 use aether_ui::bar_layout::{self, BarContext, BarContextV51, ModuleMeasure, SolvedPill};
+use aether_ui::Side;
 use chrono::{Local, TimeZone};
 
 use crate::island::{IslandKind, IslandState};
+use crate::shelf::PillFiles;
 use crate::scene::{fmt_bytes, icon, left_color, load_color, mix, Align, Canvas, Cmd, Font, Rect};
 
 /// Id of the injected live-status module; not a name users can type by accident.
@@ -62,6 +64,8 @@ const BADGE: f32 = 16.0;
 const BADGE_R: f32 = 5.0;
 /// Content entrance travel on bar show / fullscreen exit, in DIPs.
 pub const ENTRANCE_DIP: f32 = 6.0;
+/// Album art in the live capsule.
+const ART: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HitAction {
@@ -73,6 +77,8 @@ pub enum HitAction {
     Lens,
     Hub(HubTab),
     IslandPrimary,
+    /// Files held in the centre pill.
+    Files,
     PauseResume,
     ResetTimer,
     /// Sound (`91%`) pill: opens the dedicated Sound & Media flyout.
@@ -185,6 +191,8 @@ pub struct BarData<'a> {
     pub pacing: &'a FramePacingStats,
     pub pomo: &'a PomodoroSnapshot,
     pub island: &'a IslandState,
+    /// Files held in the centre pill.
+    pub files: &'a PillFiles,
     /// Longest recent hitch in ms while it is still worth showing (5 s after it happened).
     pub hitch_ms: Option<f32>,
     pub shots: ShotsPill<'a>,
@@ -213,11 +221,13 @@ pub struct BarFx<'a> {
     pub entrance: f32,
     /// This slot draws the live island strip (the active monitor's slot).
     pub live_island: bool,
+    /// The side Dock this bar is one sheet with, and its width: Snow sits right over its icons.
+    pub dock: Option<(Side, f32)>,
 }
 
 impl Default for BarFx<'_> {
     fn default() -> Self {
-        Self { press: &no_press, backdrop: None, quick: None, entrance: 1.0, live_island: true }
+        Self { press: &no_press, backdrop: None, quick: None, entrance: 1.0, live_island: true, dock: None }
     }
 }
 
@@ -720,6 +730,7 @@ pub fn tooltip_for(d: &BarData<'_>, fx: &BarFx<'_>, action: HitAction) -> Option
         HitAction::Spotlight => return Some(format!("Spotlight · {}", d.cfg.launcher_hotkey)),
         HitAction::WindowPicker => return Some("Switch windows".into()),
         HitAction::QuickNote => return Some("New quick note".into()),
+        HitAction::Files => return Some(format!("{} · Drag out to use", crate::shelf::count_text(d.files.count))),
         HitAction::ShowDesktop => return Some("Show or restore the desktop".into()),
         CLOCK_ACTION => return Some("Calendar, focus and notes · Right-click for notifications".into()),
         HitAction::Hub(HubTab::AiUsage) => BarModuleId::AiUsage,
@@ -730,6 +741,42 @@ pub fn tooltip_for(d: &BarData<'_>, fx: &BarFx<'_>, action: HitAction) -> Option
     };
     let pal = d.cfg.theme_palette();
     content(d, &BarLive::default(), &pal, &id, false).and_then(|ct| ct.tip)
+}
+
+/// Elements of a frame for assistive tools: every pill says what it is, then what it shows.
+pub fn elements(d: &BarData<'_>, fx: &BarFx<'_>, frame: &BarFrame, scale: f32) -> aether_ui::uia::Tree {
+    use aether_ui::uia::Info;
+    let modules = &d.cfg.bar_layout.modules;
+    let module_at = |r: &Rect| {
+        let mid = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+        let key = frame.segments.iter().find(|s| s.bounds.contains(mid))?.key;
+        let m = modules.iter().find(|m| aether_ui::dirty::signature(&m.id) == key)?;
+        Some(crate::settings_ui::bar_composer::module_info(&m.id).0)
+    };
+    let hits: Vec<_> = frame.canvas.hits.iter().map(|(r, a)| (*r, (*a, module_at(r)))).collect();
+    crate::scene::uia_tree("Snow bar", &frame.canvas.cmds, &hits, ((0, 0), scale), |(a, module)| {
+        let full = |s: &str| Info { name: Some(s.into()), ..Info::default() };
+        let label = |s: &str| Info { label: Some(s.into()), ..Info::default() };
+        Some(match *a {
+            HitAction::Launcher => full("Apps"),
+            HitAction::Notifications => full("Notifications"),
+            HitAction::Settings => full("Settings"),
+            HitAction::TrayPeek => full("Background apps"),
+            HitAction::Lens => full("Screen Lens"),
+            HitAction::PauseResume => full("Pause or resume the timer"),
+            HitAction::ResetTimer => full("Reset the timer"),
+            HitAction::IslandPrimary => label("Activity"),
+            CLOCK_ACTION => label("Calendar"),
+            STATUS_ACTION => label("Control Center"),
+            HitAction::Sound => label("Sound"),
+            HitAction::KeyboardLayout => label("Keyboard layout"),
+            a => match (tooltip_for(d, fx, a), module) {
+                (Some(tip), _) => full(&tip),
+                (None, Some(m)) => label(m),
+                (None, None) => Info::default(),
+            },
+        })
+    })
 }
 
 /// Neutral until a load is worth noticing.
@@ -829,23 +876,36 @@ fn absorbing_module(kind: &IslandKind) -> Option<BarModuleId> {
     }
 }
 
-/// Configured layout plus, while something is live that no visible pill shows, the status strip
-/// at the `Island` anchor's zone and order (the center median only without an anchor).
-fn live_layout(d: &View<'_, '_>, live: &BarLive, w: f32) -> (BarLayoutConfig, Option<f32>) {
+/// Widths of the centre pill's two parts.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Strip {
+    /// Held files (every bar).
+    files: f32,
+    /// What is going on (the active display's bar).
+    live: f32,
+}
+
+/// Configured layout plus, while files are held or something is live that no visible pill shows,
+/// the centre pill at the `Island` anchor's zone and order (the center median only without an
+/// anchor).
+fn live_layout(d: &View<'_, '_>, live: &BarLive, w: f32) -> (BarLayoutConfig, Option<Strip>) {
     let mut layout = bar_context(d, live).apply(&d.cfg.bar_layout);
     let kind = &d.island.activity.kind;
-    if !d.fx.live_island || matches!(kind, IslandKind::Idle) || d.island.width < 30.0 {
-        return (layout, None);
-    }
+    let mut strip = Strip { files: if d.island.files_w >= FILES_MIN_W { d.island.files_w } else { 0.0 }, live: 0.0 };
     // The pill absorbs the strip; it stays only as a fallback when that pill is hidden.
-    if let Some(owner) = absorbing_module(kind) {
-        if layout.modules.iter().any(|m| m.visible && m.id == owner) {
+    let owner = absorbing_module(kind).filter(|o| layout.modules.iter().any(|m| m.visible && m.id == *o));
+    if d.fx.live_island && !matches!(kind, IslandKind::Idle) && d.island.width >= 30.0 {
+        if let Some(owner) = owner {
             // It carries live status now, so it survives overflow like the strip would.
             for m in layout.modules.iter_mut().filter(|m| m.id == owner) {
                 m.priority = m.priority.min(1);
             }
-            return (layout, None);
+        } else if strip.files == 0.0 || w >= FILES_ALONE_W {
+            strip.live = d.island.width.min((w * 0.42).max(ISLAND_MIN_W)).min(420.0);
         }
+    }
+    if strip == Strip::default() {
+        return (layout, None);
     }
     let (zone, order) = island_slot(&layout);
     layout.modules.push(BarModuleConfig {
@@ -856,8 +916,7 @@ fn live_layout(d: &View<'_, '_>, live: &BarLive, w: f32) -> (BarLayoutConfig, Op
         priority: 1,
         ..Default::default()
     });
-    let width = d.island.width.min((w * 0.42).max(ISLAND_MIN_W)).min(420.0);
-    (layout, Some(width))
+    (layout, Some(strip))
 }
 
 /// Where the live strip goes: right after a visible `Island` anchor (ties sort by list position,
@@ -874,6 +933,23 @@ fn island_slot(layout: &BarLayoutConfig) -> (BarZone, u16) {
         n => orders[(n / 2).saturating_sub(1)],
     };
     (BarZone::Center, order)
+}
+
+/// Snow in the corner of the frame, as wide as the icons of the Dock below it.
+fn corner_snow(side: Side, thick: f32, w: f32, h: f32) -> SolvedPill {
+    let edge = 3.0;
+    let right = side == Side::Right;
+    SolvedPill {
+        id: BarModuleId::Launcher,
+        zone: if right { BarZone::Right } else { BarZone::Left },
+        mode: BarDisplayMode::IconOnly,
+        x: if right { w - thick + edge } else { edge },
+        y: 0.0,
+        w: thick - 2.0 * edge,
+        h,
+        text: String::new(),
+        icon: None,
+    }
 }
 
 fn is_island(id: &BarModuleId) -> bool {
@@ -930,8 +1006,14 @@ pub fn build_frame(
     c.pal = tokens.palette;
     let pal = c.pal;
 
-    // Flat matte bar surface (negative space) continuous with the side Dock.
-    c.fill(Rect::new(0.0, 0.0, w, h), 0.0, pal.bar_bg | 0xFF);
+    // One sheet for the whole bar, continuous with the side Dock: glass samples the wallpaper by
+    // screen position, so the two windows meet without a seam.
+    let sheet = Rect::new(0.0, 0.0, w, h);
+    if aether_ui::frost::wanted(tokens) {
+        c.push(Cmd::Frost { rect: sheet, radius: 0.0, fallback: pal.bar_bg | 0xFF });
+    } else {
+        c.fill(sheet, 0.0, pal.bar_bg | 0xFF);
+    }
     let background = 0..c.cmds.len();
     let mut live_cmds = Vec::new();
 
@@ -943,6 +1025,41 @@ pub fn build_frame(
         aether_types::ClockDate::Never => false,
     };
 
+    let strip;
+    let solved = {
+        let (mut layout, parts) = live_layout(d, live, w);
+        strip = parts.unwrap_or_default();
+        let snow = d.fx.dock.filter(|_| layout.modules.iter().any(|m| m.visible && m.id == BarModuleId::Launcher));
+        if snow.is_some() {
+            layout.modules.retain(|m| m.id != BarModuleId::Launcher);
+        }
+        // Modules without a measurement (unknown custom ones) are skipped by the solver.
+        let measures: Vec<ModuleMeasure> = layout
+            .modules
+            .iter()
+            .filter(|m| m.visible)
+            .filter_map(|m| match content(d, live, &pal, &m.id, with_date) {
+                Some(ct) => Some(measure_module(d, tokens, m, &ct)),
+                None if is_island(&m.id) => parts.map(|p| ModuleMeasure {
+                    config: m.clone(),
+                    full_width: p.files + p.live,
+                    icon_width: 0.0,
+                    label: d.island.activity.compact_label.clone(),
+                }),
+                None => None,
+            })
+            .collect();
+        let mut pad = (tokens.bar_padding_h, tokens.bar_padding_h);
+        match snow {
+            Some((Side::Right, thick)) => pad.1 = thick + tokens.bar_gap,
+            Some((_, thick)) => pad.0 = thick + tokens.bar_gap,
+            None => {}
+        }
+        let mut solved = bar_layout::solve_between(&layout, &measures, w, h, pad, tokens.bar_gap);
+        solved.pills.extend(snow.map(|(side, thick)| corner_snow(side, thick, w, h)));
+        solved
+    };
+    let mut segments = Vec::with_capacity(solved.pills.len() + 3);
     // One gliding hover backdrop under every pill (replaces per-pill glows).
     let backdrop = d.fx.backdrop.filter(|b| b.alpha > 0.004 && b.rect.w > 0.5).map(|b| {
         let start = c.cmds.len();
@@ -955,29 +1072,8 @@ pub fn build_frame(
         (r, start..c.cmds.len())
     });
 
-    let solved = {
-        let (layout, island_w) = live_layout(d, live, w);
-        // Modules without a measurement (unknown custom ones) are skipped by the solver.
-        let measures: Vec<ModuleMeasure> = layout
-            .modules
-            .iter()
-            .filter(|m| m.visible)
-            .filter_map(|m| match content(d, live, &pal, &m.id, with_date) {
-                Some(ct) => Some(measure_module(d, tokens, m, &ct)),
-                None if is_island(&m.id) => island_w.map(|full_width| ModuleMeasure {
-                    config: m.clone(),
-                    full_width,
-                    icon_width: 0.0,
-                    label: d.island.activity.compact_label.clone(),
-                }),
-                None => None,
-            })
-            .collect();
-        bar_layout::solve(&layout, &measures, w, h, tokens.bar_padding_h, tokens.bar_gap)
-    };
     let entrance = d.fx.entrance.clamp(0.0, 1.0);
     let slide = (1.0 - entrance) * ENTRANCE_DIP * if d.cfg.edge == aether_types::BarEdge::Bottom { 1.0 } else { -1.0 };
-    let mut segments = Vec::with_capacity(solved.pills.len());
     let mut clock = None;
     c.with_transform(Rect::new(0.0, 0.0, w, h), 1.0, (0.0, slide), |c| {
         for pill in &solved.pills {
@@ -989,7 +1085,18 @@ pub fn build_frame(
                     c.with_transform(r, scale, (0.0, 0.0), |c| draw_module(c, d, tokens, pill, &ct, r));
                 }
                 None if is_island(&pill.id) => {
-                    live_cmds.extend(build_active_strip(c, d, r, &pal));
+                    let files = Rect::new(r.x, r.y, strip.files.min(r.w), r.h);
+                    if strip.files > 0.0 {
+                        if d.island.live {
+                            live_cmds.push(c.cmds.len());
+                        }
+                        c.fill(r, 8.0, pal.pill_bg);
+                        draw_files(c, d, files);
+                    }
+                    if strip.live > 0.0 {
+                        let rest = Rect::new(files.right(), r.y, r.w - files.w, r.h);
+                        live_cmds.extend(build_active_strip(c, d, rest, &pal));
+                    }
                 }
                 None => {}
             }
@@ -1067,6 +1174,14 @@ pub fn cmds_signature(cmds: &[Cmd]) -> u64 {
                 radius.to_bits().hash(&mut h);
                 path.hash(&mut h);
             }
+            Cmd::Image { rect, radius, key, .. } => {
+                r(&mut h, rect);
+                (radius.to_bits(), *key).hash(&mut h);
+            }
+            Cmd::Frost { rect, radius, fallback } => {
+                r(&mut h, rect);
+                (radius.to_bits(), *fallback, aether_ui::frost::generation()).hash(&mut h);
+            }
             Cmd::PushClip(rect) => r(&mut h, rect),
             Cmd::PushTransform { cx, cy, scale, dx, dy } => {
                 [cx, cy, scale, dx, dy].iter().for_each(|v| v.to_bits().hash(&mut h));
@@ -1123,7 +1238,7 @@ fn draw_module(c: &mut C, d: &View<'_, '_>, tokens: &DesignTokens, pill: &Solved
     }
     let g = active.max(hover).max(press);
     let winter = tokens.theme == aether_types::ThemeName::Hearth;
-    let paper = winter && pill.id == BarModuleId::Clock;
+    let paper = winter && pill.id == BarModuleId::Clock && !aether_ui::frost::wanted(tokens);
     let ink = if paper {
         let p = aether_types::HEARTH_PAPER;
         c.fill(r, tokens.pill_radius, mix(p.panel_bg, p.pill_hover, g));
@@ -1268,6 +1383,71 @@ fn micro_bars(c: &mut C, d: &View<'_, '_>, x: f32, r: Rect) {
     }
 }
 
+/// Picture of a held file in the pill, and how far the next one is shifted.
+const FILE: f32 = 20.0;
+const FILE_STEP: f32 = 12.0;
+/// Below this the files' part is still opening: nothing to draw yet.
+const FILES_MIN_W: f32 = 12.0;
+/// On narrower bars held files take the place of what is playing.
+const FILES_ALONE_W: f32 = 900.0;
+
+/// Width of the held files in the pill (`0` without any).
+pub fn files_width(count: usize, measure: &dyn Fn(&str, Font) -> f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let shown = count.min(crate::shelf::FAN);
+    4.0 + FILE + FILE_STEP * (shown - 1) as f32 + 6.0 + measure(&count.to_string(), Font::UiBold).ceil() + 10.0
+}
+
+/// The held files: the newest ones fanned out, then how many there are.
+fn draw_files(c: &mut C, d: &View<'_, '_>, r: Rect) {
+    let pal = c.pal;
+    let g = d.hover_alpha(HitAction::Files).max((d.glow)(HitAction::Files)).max((d.fx.press)(HitAction::Files));
+    if g > 0.0 {
+        c.fill(r, 8.0, mix(pal.pill_bg, pal.pill_hover, g));
+    }
+    let y = r.y + ((r.h - FILE) * 0.5).round();
+    for (i, t) in d.files.tiles.iter().enumerate() {
+        let at = Rect::new(r.x + 4.0 + FILE_STEP * i as f32, y, FILE, FILE);
+        if at.right() > r.right() {
+            break;
+        }
+        // The rim keeps overlapping pictures apart.
+        c.fill(at.inset(-1.5, -1.5), 6.0, pal.pill_bg | 0xFF);
+        c.fill(at, 5.0, mix(pal.pill_bg, pal.text, 0.18) | 0xFF);
+        if let Some(t) = t {
+            let inner = if t.icon { at.inset(2.0, 2.0) } else { at };
+            c.push(Cmd::Image { rect: inner, radius: if t.icon { 0.0 } else { 5.0 }, key: t.key, px: t.px, bgra: t.bgra.clone() });
+        }
+    }
+    let x = r.x + 4.0 + FILE + FILE_STEP * d.files.tiles.len().saturating_sub(1) as f32 + 6.0;
+    if d.files.count > 0 && r.right() - x > 8.0 {
+        c.text(Rect::new(x, r.y, r.right() - x, r.h), d.files.count.to_string(), Font::UiBold, pal.text, Align::Left);
+    }
+    c.hit(r, HitAction::Files);
+}
+
+/// What is playing: cover, title, then the artist while there is room.
+fn draw_media_strip(c: &mut C, d: &View<'_, '_>, r: Rect, (title, artist): (&str, &str), art: Option<&Arc<[u8]>>, gen: u64, playing: bool) {
+    let pal = c.pal;
+    let cover = Rect::new(r.x + 4.0, r.y + ((r.h - ART) * 0.5).round(), ART, ART);
+    let px = aether_audio::smtc::ART_PX;
+    match art.filter(|a| a.len() >= (px * px * 4) as usize) {
+        Some(bgra) => c.push(Cmd::Image { rect: cover, radius: 5.0, key: gen ^ 0xBA2, px, bgra: bgra.clone() }),
+        None => c.text(cover, "\u{E8D6}", Font::Icon, pal.accent, Align::Center),
+    }
+    let ink = if playing { pal.text } else { pal.muted };
+    let x = cover.right() + 8.0;
+    let end = r.right() - PAD;
+    let tw = (d.measure)(title, Font::UiBold).ceil().min((end - x).max(0.0));
+    c.text(Rect::new(x, r.y, tw + 1.0, r.h), title, Font::UiBold, ink, Align::Left);
+    let ax = x + tw + 6.0;
+    if !artist.is_empty() && end - ax >= 40.0 {
+        c.text(Rect::new(ax, r.y, end - ax, r.h), artist, Font::Small, pal.muted, Align::Left);
+    }
+}
+
 /// Borderless live capsule: `pill_bg` (one step up on hover), a 3 DIP state bar and the label.
 /// Actions are never inline: a click opens the island popover. Content swaps cross-fade
 /// (`ContentSwap` alphas on [`IslandState`]); while the width morphs the capsule uses live
@@ -1282,6 +1462,11 @@ fn build_active_strip(c: &mut C, d: &View<'_, '_>, r: Rect, pal: &ThemePalette) 
         .max((d.fx.press)(HitAction::IslandPrimary));
     let capsule = c.cmds.len();
     c.fill(r, 8.0, mix(pal.pill_bg, pal.pill_hover, g));
+    if let IslandKind::Media { title, artist, art, gen, playing } = &act.kind {
+        draw_media_strip(c, d, r, (title, artist), art.as_ref(), *gen, *playing);
+        c.hit(r, HitAction::IslandPrimary);
+        return d.island.live.then_some(capsule);
+    }
     let text_r = Rect::new(r.x + 16.0, r.y, (r.w - 22.0).max(20.0), r.h);
     if let Some(old) = d.island.swap_old.as_ref() {
         // Outgoing content fades through in place; the incoming content rises in below.
@@ -1366,7 +1551,7 @@ const fn clock_reserve(show_seconds: bool, with_date: bool, twelve_hour: bool) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aether_types::{AiAccountUsage, AiWindowLimit, GpuTelemetry};
 
@@ -1385,6 +1570,7 @@ mod tests {
         pacing: FramePacingStats,
         pomo: PomodoroSnapshot,
         island: IslandState,
+        files: PillFiles,
         hitch_ms: Option<f32>,
         latest: Option<String>,
         unseen: u32,
@@ -1435,6 +1621,7 @@ mod tests {
                 pacing: FramePacingStats::default(),
                 pomo: PomodoroSnapshot::default(),
                 island: IslandState::default(),
+                files: PillFiles::default(),
                 hitch_ms: None,
                 latest: None,
                 unseen: 0,
@@ -1481,6 +1668,7 @@ mod tests {
                 pacing: &self.pacing,
                 pomo: &self.pomo,
                 island: &self.island,
+                files: &self.files,
                 hitch_ms: self.hitch_ms,
                 shots: ShotsPill { latest: self.latest.as_deref(), unseen: self.unseen, scale: self.shots_scale },
                 win_key_active: true,
@@ -1768,6 +1956,28 @@ mod tests {
     }
 
     #[test]
+    fn held_files_share_the_centre_pill_on_every_bar() {
+        let mut f = Fix::new().live(media_kind(true), "Winter Lights", 214.0, 0.0);
+        f.files = crate::shelf::tests::sample_pill();
+        f.island.files_w = files_width(3, &measure);
+        let c = f.build(2560.0);
+        let (files, song) = (hit(&c, HitAction::Files), hit(&c, HitAction::IslandPrimary));
+        assert!((files.right() - song.x).abs() < 0.5, "one pill: {files:?} {song:?}");
+        assert_eq!(c.cmds.iter().filter(|k| matches!(k, Cmd::Image { .. })).count(), 4, "three files and the cover");
+        assert!(texts(&c).iter().any(|t| t == "3"));
+        assert_circle_free(&c, "files");
+        // Other displays show the files without the song; a narrow bar gives them the song's place.
+        let other = f.build_fx(2560.0, &BarFx { live_island: false, ..BarFx::default() });
+        assert!(has(&other, HitAction::Files) && !has(&other, HitAction::IslandPrimary));
+        let narrow = f.build(FILES_ALONE_W - 1.0);
+        assert!(has(&narrow, HitAction::Files) && !has(&narrow, HitAction::IslandPrimary));
+        // Nothing held, nothing shown.
+        assert_eq!(files_width(0, &measure), 0.0);
+        f.island.files_w = 0.0;
+        assert!(!has(&f.build(2560.0), HitAction::Files));
+    }
+
+    #[test]
     fn focus_absorbs_its_island_kind() {
         let pomo = IslandKind::Pomodoro { label: "Focus".into(), remaining_secs: 60, progress: 0.5, is_break: false, paused: false };
         let mut f = Fix::new().live(pomo.clone(), "Focus 01:00", 260.0, 1.0);
@@ -1911,6 +2121,23 @@ mod tests {
         assert!(t.iter().any(|x| x == "VPN off"), "{t:?}");
         for caps in ["MUTE", "NO VPN", "ARMED", "FOCUS"] {
             assert!(!t.iter().any(|x| x.contains(caps)), "{caps}: {t:?}");
+        }
+    }
+
+    #[test]
+    fn every_pill_has_a_name_for_a_screen_reader() {
+        let v4 = Fix::new();
+        for (what, layout) in [("v4", v4.cfg.bar_layout.clone()), ("default", BarLayoutConfig::default()), ("workspace", BarLayoutConfig::workspace())] {
+            let mut f = Fix::new();
+            f.cfg.bar_layout = layout;
+            let fx = BarFx { quick: Some(QuickActionKind::Captures), ..BarFx::default() };
+            let data = f.data();
+            let frame = build_frame(&data, &fx, &BarLive::default(), &DesignTokens::from_config(&f.cfg), 1920.0, 32.0, None);
+            let tree = elements(&data, &fx, &frame, 1.0);
+            let names: Vec<_> = tree.nodes.iter().filter(|n| n.at.is_some()).map(|n| n.name()).collect();
+            println!("{what}: {}", names.join(" | "));
+            let guessed: Vec<_> = tree.nodes.iter().filter(|n| n.guessed).map(|n| n.name()).collect();
+            assert!(!names.is_empty() && guessed.is_empty(), "{what}: {guessed:?}");
         }
     }
 
@@ -2104,6 +2331,189 @@ mod tests {
             assert_eq!(r.h, 24.0, "{act:?}: 24 DIP pills in a 32 DIP bar");
             assert_eq!(r.y, 4.0, "{act:?}");
         }
+    }
+
+    fn media_kind(playing: bool) -> IslandKind {
+        let px = aether_audio::smtc::ART_PX;
+        // A warm diagonal sweep stands in for a cover.
+        let art: Vec<u8> = (0..px * px).flat_map(|i| {
+            let t = ((i % px + i / px) * 255 / (2 * px)) as u8;
+            [90 - t / 3, 60 + t / 3, 150 + t / 3, 255]
+        }).collect();
+        IslandKind::Media { title: "Winter Lights".into(), artist: "Aurora Field".into(), art: Some(art.into()), gen: 7, playing }
+    }
+
+    #[test]
+    fn glass_and_solid_bars_are_one_sheet() {
+        let mut f = Fix::new().live(media_kind(true), "Winter Lights", 210.0, 0.0);
+        f.cfg.bar_layout = BarLayoutConfig::workspace();
+        for w in [720.0, 1280.0, 2560.0] {
+            let whole = Rect::new(0.0, 0.0, w, 32.0);
+            f.cfg.appearance.surface_style = aether_types::SurfaceStyle::Glass;
+            let c = f.build(w);
+            assert_circle_free(&c, "glass");
+            let glass: Vec<Rect> = c.cmds.iter().filter_map(|k| if let Cmd::Frost { rect, .. } = k { Some(*rect) } else { None }).collect();
+            assert_eq!(glass, [whole], "{w}");
+            f.cfg.appearance.surface_style = aether_types::SurfaceStyle::Oled;
+            let c = f.build(w);
+            assert!(matches!(&c.cmds[0], Cmd::Fill { rect, radius, .. } if *rect == whole && *radius == 0.0));
+            assert!(!c.cmds.iter().any(|k| matches!(k, Cmd::Frost { .. })));
+        }
+    }
+
+    #[test]
+    fn playing_media_shows_its_cover_and_title_and_opens_the_panel() {
+        let mut f = Fix::new().live(media_kind(true), "Winter Lights", 230.0, 0.0);
+        f.cfg.bar_layout = BarLayoutConfig::workspace();
+        let c = f.build(1600.0);
+        assert!(texts(&c).iter().any(|t| t == "Winter Lights") && texts(&c).iter().any(|t| t == "Aurora Field"));
+        assert!(c.cmds.iter().any(|k| matches!(k, Cmd::Image { .. })));
+        assert!(has(&c, HitAction::IslandPrimary));
+        // Tight space keeps the title and drops the artist.
+        f.island.width = 120.0;
+        assert!(!texts(&f.build(1600.0)).iter().any(|t| t == "Aurora Field"));
+    }
+
+    /// A dusk landscape drawn in code: warm sky, cool ridges.
+    pub(crate) fn landscape(w: u32, h: u32) -> Vec<u8> {
+        let mix = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] { std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t.clamp(0.0, 1.0)) };
+        let ridges = [
+            (0.46, 0.050, 3.1, [196.0, 98.0, 120.0]),
+            (0.58, 0.070, 5.3, [120.0, 72.0, 140.0]),
+            (0.72, 0.060, 7.9, [52.0, 60.0, 122.0]),
+            (0.86, 0.050, 11.0, [18.0, 40.0, 78.0]),
+        ];
+        (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+                let mut c = mix([44.0, 62.0, 150.0], [250.0, 160.0, 110.0], y * 1.9);
+                c = mix(c, [40.0, 170.0, 190.0], (0.75 - ((x - 0.12).hypot(y * 0.6)) * 2.2).max(0.0));
+                for (base, amp, freq, ink) in ridges {
+                    let top: f32 = base + amp * ((x * freq).sin() + 0.5 * (x * freq * 2.3 + base * 9.0).sin());
+                    if y > top {
+                        c = mix(ink, [250.0, 160.0, 110.0], 0.25 * (1.0 - (y - top) * 6.0).max(0.0));
+                    }
+                }
+                c.map(|v| v as u8)
+            })
+            .collect()
+    }
+
+    /// The whole frame, with this PC's own Dock, over a drawn landscape: stills of both styles, and
+    /// every 60 Hz frame of two panels opening and folding.
+    #[test]
+    #[ignore = "draws this PC's own Dock (settings, open windows, icons) into AETHER_DISPLAY_PROOFS"]
+    fn native_frame_proof() {
+        use aether_types::{SurfaceStyle, ThemeName};
+        use aether_ui::frost::{build, Fit, Picture};
+        use aether_ui::overlay::popover::PanelPreview;
+        use aether_ui::scene::{BitmapData, Cmd as Ui, Rect as UiRect};
+        use windows::Win32::Foundation::RECT;
+        let gfx = aether_ui::gfx::Gfx::new().unwrap();
+        let (w, h) = (1600u32, 900u32);
+        let rgb = landscape(w, h);
+        let screen = aether_ui::present::RectPx::new(0, 0, w as i32, h as i32);
+        let sources = vec![build(&Picture { width: w, height: h, rgb: &rgb }, Fit::Fill, screen, screen, [0; 3]).unwrap()];
+        let bgra: Vec<u8> = rgb.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let desktop = BitmapData { key: 1, width: w, height: h, bgra: bgra.into() };
+        let work = RECT { left: 0, top: 32, right: w as i32, bottom: h as i32 };
+        for (theme, style, name) in [
+            (ThemeName::Hearth, SurfaceStyle::Oled, "oled"),
+            (ThemeName::Hearth, SurfaceStyle::Glass, "glass"),
+            (ThemeName::Snow, SurfaceStyle::Glass, "glass-light"),
+        ] {
+            let mut f = Fix::new().live(media_kind(true), "Winter Lights", 214.0, 0.0);
+            f.files = crate::shelf::tests::sample_pill();
+            f.cfg.theme = theme;
+            f.cfg.bar_layout = BarLayoutConfig::workspace();
+            f.cfg.appearance.surface_style = style;
+            let tokens = DesignTokens::from_config(&f.cfg);
+            if style == SurfaceStyle::Glass {
+                aether_ui::frost::publish(sources.clone(), &tokens);
+            } else {
+                aether_ui::frost::clear();
+            }
+            let measure = |s: &str, font| gfx.measure(&tokens, s, crate::d2d::map_font(font)).ceil();
+            f.island.files_w = files_width(3, &measure);
+            let mut data = f.data();
+            data.glow = &|_| 0.;
+            data.win_key_active = false;
+            data.measure = &measure;
+            let live = BarLive {
+                foreground: Some(Arc::new(ForegroundApp {
+                    pid: 1, create_time: 0, exe: "explorer.exe".into(), display_name: "File Explorer".into(), aumid: None, is_game: false,
+                })),
+                ..BarLive::default()
+            };
+            let (dock, thick, tray) = crate::dock::tests::own_strip(&tokens, work, 96, Some(f.cfg.edge));
+            let fx = BarFx { quick: Some(QuickActionKind::Lens), dock: Some((Side::Left, thick)), ..BarFx::default() };
+            let bar = build_frame(&data, &fx, &live, &tokens, w as f32, 32., None);
+            let mut base = vec![Ui::BitmapCover { rect: UiRect::new(0., 0., w as f32, h as f32), radius: 0., bitmap: desktop.clone() }];
+            base.extend(crate::d2d::to_ui_cmds(&bar.canvas.cmds, &[]));
+            base.push(Ui::PushTransform { cx: 0., cy: 0., scale: 1., dx: work.left as f32, dy: work.top as f32 });
+            base.extend(dock);
+            base.push(Ui::PopTransform);
+            let base = aether_ui::frost::resolve(&base, (0, 0), 96).unwrap_or(base);
+            let inner = RECT { left: work.left + thick as i32, ..work };
+            let joint = |a: HitAction| {
+                let r = hit(&bar.canvas, a);
+                aether_ui::Joint {
+                    from: RECT { left: r.x as i32, top: work.top, right: r.right() as i32, bottom: work.top },
+                    side: Side::Top,
+                    beside: Some(Side::Left),
+                }
+            };
+            let secs = std::time::Duration::from_secs;
+            let time = aether_audio::smtc::Timeline::new(secs(74), secs(228), false);
+            let (media, mh) = crate::island::build_popover(&f.island.activity, None, Some(&time), &tokens, None);
+            let (today, th) = crate::today::tests::sample(&tokens);
+            let shot = |p: Option<&PanelPreview>, file: String| {
+                let mut cmds = base.clone();
+                cmds.extend(p.map(PanelPreview::cmds).unwrap_or_default());
+                crate::d2d::review_scene(&gfx, &tokens, &cmds, (w as f32, h as f32), 96, &file);
+            };
+            let mut n = 0;
+            let mut film = |p: Option<&PanelPreview>, frames: usize| {
+                shot(p, format!("motion-{name}-{n:04}"));
+                let dir = std::path::PathBuf::from(std::env::var_os("AETHER_DISPLAY_PROOFS").unwrap());
+                for i in 1..frames {
+                    std::fs::copy(dir.join(format!("motion-{name}-{n:04}.png")), dir.join(format!("motion-{name}-{:04}.png", n + i))).unwrap();
+                }
+                n += frames;
+            };
+            let (recent, rh) = crate::recent::tests::sample(&tokens);
+            let (files, fh) = crate::shelf::tests::sample(&tokens);
+            let tray = tray.unwrap_or(UiRect::new(3., 800., 32., 32.));
+            let edge = work.left + thick as i32;
+            let (top, end) = (work.top + tray.y as i32, work.top + tray.bottom() as i32);
+            let beside_dock = aether_ui::Joint { from: RECT { left: edge, top, right: edge, bottom: end }, side: Side::Left, beside: Some(Side::Top) };
+            for (tag, joint, size, content) in [
+                ("media", joint(HitAction::IslandPrimary), (crate::island::MEDIA_W, mh), media.cmds),
+                ("today", joint(CLOCK_ACTION), (crate::today::WIDTH, th), today),
+                ("files", joint(HitAction::Files), (crate::shelf::WIDTH, fh), files),
+                ("aim", joint(HitAction::Files), crate::shelf::AIM, crate::shelf::tests::aim_sample(&tokens)),
+                ("recent", beside_dock, (crate::recent::WIDTH, rh), recent),
+            ] {
+                let mut p = PanelPreview::new(joint, (size.0 as i32, size.1 as i32), inner, tokens.clone(), content);
+                if std::env::var_os("AETHER_FILM").is_none() {
+                    while p.step(1. / 60.) {}
+                    shot(Some(&p), format!("frame-{name}-{tag}"));
+                    continue;
+                }
+                film(None, 24);
+                film(Some(&p), 1);
+                while p.step(1. / 60.) {
+                    film(Some(&p), 1);
+                }
+                film(Some(&p), 55);
+                p.fold();
+                while p.step(1. / 60.) {
+                    film(Some(&p), 1);
+                }
+            }
+            shot(None, format!("frame-{name}-rest"));
+        }
+        aether_ui::frost::clear();
     }
 
     /// Native software-D2D renders of the bar (`AETHER_BAR_RENDER_DIR=<dir>` writes PNGs).

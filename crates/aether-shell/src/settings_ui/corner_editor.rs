@@ -207,6 +207,33 @@ fn label(v: &View, a: CornerAction) -> &'static str {
     }
 }
 
+/// Accessible metadata for each interactive target in the hot corner editor.
+pub fn describe(ed: &Editor, v: &View, hit: &Hit) -> Option<aether_ui::uia::Info> {
+    use aether_ui::uia::{Info, Role};
+    match *hit {
+        Hit::Backdrop => None,
+        Hit::Corner(slot) => Some(Info {
+            name: Some(format!("{}, {}", SLOTS[slot], label(v, v.actions[slot]))),
+            role: Role::Button,
+            focused: ed.open.is_none() && ed.focus == slot,
+            ..Default::default()
+        }),
+        Hit::Choice(k) => {
+            let (values, _) = schema::corner_choices();
+            let &a = values.get(k)?;
+            let name = if a == CornerAction::None { "Off" } else { label(v, a) };
+            Some(Info {
+                name: Some(name.to_string()),
+                role: Role::MenuItem,
+                selected: a == v.actions[ed.focus],
+                focused: ed.open == Some(k),
+                ..Default::default()
+            })
+        }
+        Hit::Done | Hit::Shared | Hit::EnableDock | Hit::Off => Some(Info { role: Role::Button, ..Default::default() }),
+    }
+}
+
 pub fn build(t: &DesignTokens, ed: &Editor, v: &View, mouse: Option<(f32, f32)>, measure: &dyn Fn(&str, FontRole) -> f32) -> Canvas<Hit> {
     let mut c: Canvas<Hit> = Canvas::new(t.clone(), mouse);
     let p = c.pal;
@@ -436,5 +463,25 @@ mod tests {
         v.actions[1] = CornerAction::Dock;
         assert!(has(&v, Hit::EnableDock));
         assert_eq!(ed.clone().key(0x44, &v, &t), Outcome::EnableDock);
+    }
+
+    #[test]
+    fn every_corner_editor_target_has_a_name_for_a_screen_reader() {
+        let t = tokens(1.0);
+        let measure = |s: &str, _: FontRole| s.len() as f32 * 7.0;
+        let mut v = view();
+        v.actions[0] = CornerAction::Launcher;
+        v.shared = true;
+        let mut ed = Editor::new((1920.0, 1080.0));
+        let c = build(&t, &ed, &v, None, &measure);
+        let tree = aether_ui::uia::canvas_tree("Hot corners", &c, ((0, 0), 1.0), |h| describe(&ed, &v, h));
+        assert!(tree.nodes.iter().all(|n| !n.guessed && !n.name().is_empty()), "{:?}", tree.nodes);
+        assert!(tree.nodes.iter().any(|n| n.name().starts_with("Top left") && n.info.focused));
+        assert!(tree.nodes.iter().any(|n| n.name() == "Done"));
+        ed.open = Some(0);
+        let c_open = build(&t, &ed, &v, None, &measure);
+        let tree_open = aether_ui::uia::canvas_tree("Hot corners", &c_open, ((0, 0), 1.0), |h| describe(&ed, &v, h));
+        assert!(tree_open.nodes.iter().all(|n| !n.guessed && !n.name().is_empty()), "{:?}", tree_open.nodes);
+        assert!(tree_open.nodes.iter().any(|n| n.info.role == aether_ui::uia::Role::MenuItem && n.info.focused));
     }
 }

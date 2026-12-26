@@ -4,7 +4,6 @@
 
 use std::cell::RefCell;
 
-use aether_types::DesignTokens;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -14,9 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     GetForegroundWindow, GetMessageW, IsWindow, KillTimer, LoadCursorW, PostQuitMessage,
     RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, IDC_CROSS, MSG,
-    SW_HIDE, SW_SHOW, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SW_HIDE, SW_SHOW, WM_ACTIVATEAPP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETOBJECT,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::{self, CapturedScreen};
@@ -76,6 +75,18 @@ impl PickerState {
         capture::sample_rgb(self.screen.bgra_bytes(), self.screen.width, self.screen.height, x, y)
     }
 
+    fn uia_tree(&self) -> aether_ui::uia::Tree {
+        let (r, g, b) = self.sample(self.cur_x, self.cur_y);
+        let hex = capture::encode_hex(r, g, b);
+        let rgb = capture::encode_rgb(r, g, b);
+        let card = self.card();
+        let rect = aether_ui::scene::Rect::new(card.x as f32, card.y as f32, card.w as f32, card.h as f32);
+        let label = format!("Colour picker, {hex}, {rgb}. Click to copy, Shift+click for RGB, Escape to cancel.");
+        let texts = [(rect, label.as_str())];
+        let hits: [(aether_ui::scene::Rect, &'static str); 0] = [];
+        aether_ui::uia::tree("Colour picker", texts.into_iter(), &hits, ((0, 0), 1.0), |_| None)
+    }
+
     fn paint(&mut self, clip: SelRect) {
         self.fb.set_clip(clip);
         // Un-dimmed screen so sampled colours stay faithful.
@@ -118,7 +129,7 @@ impl PickerState {
 
 pub fn run() -> Result<(), String> {
     let cfg = aether_config::load_readonly().config;
-    let tokens = DesignTokens::from_config(&cfg);
+    let tokens = aether_ui::high_contrast::tokens_from_config(&cfg);
     let rgb = |rgba: u32| rgba >> 8;
     // SAFETY: plain user32 query, before our window shows.
     let prev_fg = unsafe { GetForegroundWindow() };
@@ -220,9 +231,22 @@ fn close(hwnd: HWND) {
 unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETOBJECT => {
+            if let Some(r) = aether_ui::uia::get_object(hwnd, wp, lp, || {
+                // SAFETY: our own window.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }) {
+                return r;
+            }
+            // SAFETY: passes on the message this window procedure was called with.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_PAINT => {
             let rects = gfx2d::update_rects(hwnd);
             let mut ps = PAINTSTRUCT::default();
+            // SAFETY: WM_PAINT of our own window; `ps` is a valid out-pointer and EndPaint follows.
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let rects = if rects.is_empty() { vec![gfx2d::rect_to_sel(&ps.rcPaint)] } else { rects };
             with_state(|st| {
@@ -230,7 +254,9 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     st.paint(r);
                     st.fb.present_rect(hdc, r);
                 }
+                aether_ui::uia::publish(hwnd, || st.uia_tree());
             });
+            // SAFETY: ends the BeginPaint above with the same `ps`.
             let _ = unsafe { EndPaint(hwnd, &ps) };
             LRESULT(0)
         }
@@ -254,6 +280,7 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            // SAFETY: reads key state, no pointers.
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
             with_state(|st| {
                 let (r, g, b) = st.sample(st.cur_x, st.cur_y);
@@ -287,9 +314,11 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let _ = KillTimer(Some(hwnd), TIMER_ESC_POLL);
             }
             drop(with_state(|st| st.hook.take()));
+            // SAFETY: posts WM_QUIT to this window's own thread message queue.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
+        // SAFETY: passes on the message this window procedure was called with.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }

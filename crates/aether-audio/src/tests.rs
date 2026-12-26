@@ -36,6 +36,7 @@ fn check_snapshot() {
 #[test]
 fn com_smoke_on_fresh_sta_and_mta_threads() {
     for mode in [None, Some(COINIT_APARTMENTTHREADED), Some(COINIT_MULTITHREADED)] {
+        // SAFETY: dedicated test thread initializes and balances COM apartment cleanup.
         std::thread::spawn(move || unsafe {
             if let Some(mode) = mode {
                 CoInitializeEx(None, mode).unwrap();
@@ -88,9 +89,11 @@ fn live_policy_reapply() {
     win::with_enumerator(|en| {
         for flow in [eRender, eCapture] {
             for role in policy::ROLES {
+                // SAFETY: COM enumerator is live on this thread.
                 if let Ok(dev) = unsafe { en.GetDefaultAudioEndpoint(flow, role) } {
                     let id = device_id(&dev).unwrap();
                     policy::set_default_roles(&id, &[role])?;
+                    // SAFETY: COM enumerator is live on this thread.
                     let after = unsafe { en.GetDefaultAudioEndpoint(flow, role) }.unwrap();
                     assert_eq!(device_id(&after).unwrap(), id);
                 }

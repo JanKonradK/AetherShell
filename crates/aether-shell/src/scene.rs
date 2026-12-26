@@ -88,6 +88,10 @@ pub enum Cmd {
     Bitmap { rect: Rect, path: String },
     /// Thumbnail clipped into a continuous G2 squircle without `PushLayer`.
     BitmapRounded { rect: Rect, radius: f32, path: String },
+    /// Premultiplied BGRA pixels (`px` square) stretched over `rect` with rounded corners.
+    Image { rect: Rect, radius: f32, key: u64, px: u32, bgra: Arc<[u8]> },
+    /// Wallpaper glass (see [`aether_ui::frost`]).
+    Frost { rect: Rect, radius: f32, fallback: u32 },
     PushClip(Rect),
     PopClip,
     /// Scale about `(cx, cy)`, then translate by `(dx, dy)`, until the matching `PopTransform`
@@ -105,7 +109,9 @@ impl Cmd {
             | Cmd::Text { rect, .. }
             | Cmd::VuMeter { rect, .. }
             | Cmd::Bitmap { rect, .. }
-            | Cmd::BitmapRounded { rect, .. } => Some(*rect),
+            | Cmd::BitmapRounded { rect, .. }
+            | Cmd::Image { rect, .. }
+            | Cmd::Frost { rect, .. } => Some(*rect),
             Cmd::Line { a, b, width, .. } => {
                 let (x, y) = (a.0.min(b.0) - width, a.1.min(b.1) - width);
                 Some(Rect::new(x, y, (a.0 - b.0).abs() + 2.0 * width, (a.1 - b.1).abs() + 2.0 * width))
@@ -345,6 +351,23 @@ pub fn hit_test<A: Clone>(hits: &[(Rect, A)], p: (f32, f32)) -> Option<A> {
 /// Topmost hit region under `p`.
 pub fn hit_region<A>(hits: &[(Rect, A)], p: (f32, f32)) -> Option<&(Rect, A)> {
     hits.iter().rev().find(|(r, _)| r.contains(p))
+}
+
+/// Elements of a frame for assistive tools (see [`aether_ui::uia::tree`]).
+pub fn uia_tree<A: std::fmt::Debug>(
+    name: &str,
+    cmds: &[Cmd],
+    hits: &[(Rect, A)],
+    place: ((i32, i32), f32),
+    describe: impl Fn(&A) -> Option<aether_ui::uia::Info>,
+) -> aether_ui::uia::Tree {
+    let ui = |r: &Rect| aether_ui::scene::Rect::new(r.x, r.y, r.w, r.h);
+    let texts = cmds.iter().filter_map(|c| match c {
+        Cmd::Text { rect, text, .. } => Some((ui(rect), &**text)),
+        _ => None,
+    });
+    let hits: Vec<_> = hits.iter().map(|(r, a)| (ui(r), a)).collect();
+    aether_ui::uia::tree(name, texts, &hits, place, |a| describe(a))
 }
 
 /// Slider position of `x` inside `r` as `0..=100`.

@@ -133,8 +133,8 @@ impl DragState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dock::layout::{compute, Screen, MARGIN, OUTER_PAD};
-    use crate::dock::state::{StackKind, Tile};
+    use crate::dock::layout::{compute, Screen, MARGIN};
+    use crate::dock::state::Tile;
     use aether_types::DockPosition;
     use windows::Win32::Foundation::RECT;
 
@@ -147,7 +147,7 @@ mod tests {
             app(1, Section::Pinned, true),
             app(2, Section::Pinned, true),
             app(3, Section::Pinned, true),
-            other(TileKey::Stack(StackKind::Downloads), Section::Utility),
+            other(TileKey::Folder(1), Section::Utility),
             other(TileKey::Trash, Section::Utility),
         ];
         compute(&tiles, Screen { work: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, dpi: 96, seam: false }, pos, 48.0, 0)
@@ -155,7 +155,7 @@ mod tests {
 
     /// Canvas point at main `m`, `inward` DIP inside the resting icon centre.
     fn point(g: &DockGeom, m: f32, inward: f32) -> (f32, f32) {
-        let c = MARGIN + OUTER_PAD + g.icon * 0.5 + inward;
+        let c = MARGIN + g.pad + g.icon * 0.5 + inward;
         let r = g.place(c, m, 0.0, 0.0);
         (r.x, r.y)
     }
@@ -165,7 +165,7 @@ mod tests {
         let pins: Vec<String> = ["a.exe", "b.exe", "c.exe"].map(String::from).to_vec();
         for pos in [DockPosition::Bottom, DockPosition::Left, DockPosition::Right] {
             let g = geom(pos);
-            let rest_c = MARGIN + OUTER_PAD + g.icon * 0.5;
+            let rest_c = MARGIN + g.pad + g.icon * 0.5;
             let slot = g.slot();
             let start = |k: TileKey| g.tile(k).unwrap().1;
             // Drag pinned "c" (App 3) before "a" (App 1).

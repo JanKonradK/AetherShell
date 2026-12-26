@@ -8,8 +8,9 @@
 //! - Everything runs on the wm's own thread with WinEvent hooks (SHOW, DESTROY, FOREGROUND). It
 //!   pauses completely (hooks removed) while a game owns the foreground; the UI thread only posts
 //!   requests, so the 4.0 ms UI budget is untouched.
-//! - Every touched window is remembered and restored by [`WmHandle::stop_and_restore`] (and best
-//!   effort by [`restore_all_best_effort`] for `--restore-windows`).
+//! - Every touched window is remembered, in memory and on disk, and restored by
+//!   [`WmHandle::stop_and_restore`]; [`restore_recorded`] does it after a crash. A value the window
+//!   got from someone else in the meantime stays.
 //! - [`eligible`] never accepts our own windows, games, cloaked, elevated, tool or child windows.
 //! - Default-off: nothing here runs unless the shell starts it for `wm.enabled` or
 //!   `wm.tiling_chords`. Zero `VK_TAB` handling: chords are routed by the shell.
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use aether_types::{TileCmd, WmConfig};
 
 mod facts;
+mod journal;
 mod styler;
 pub mod tiling;
 
@@ -106,11 +108,10 @@ impl Drop for WmHandle {
     }
 }
 
-/// Restores DWM attributes on every eligible top-level window to the system default
-/// (`--restore-windows`, after a crash left colours behind). Dark mode is left alone: its original
-/// value is unknown.
-pub fn restore_all_best_effort() {
-    styler::restore_all_best_effort();
+/// Gives back the windows a styler that never got to stop left changed (`--restore-windows`, the
+/// guard, the next start). Only windows on record are touched. Returns how many.
+pub fn restore_recorded() -> usize {
+    journal::default_path().map_or(0, |p| journal::replay(&p))
 }
 
 /// Screen rectangle in physical pixels.

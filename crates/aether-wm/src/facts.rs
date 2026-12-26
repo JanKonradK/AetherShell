@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -83,6 +83,20 @@ fn query_process(pid: u32) -> (String, bool) {
 /// Lower-case file name of a full image path.
 pub(crate) fn exe_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// When `pid` started: with the pid it names one process for good. `None` when it cannot be asked.
+pub(crate) fn created(pid: u32) -> Option<u64> {
+    let mut t = [FILETIME::default(); 4];
+    let [start, end, kernel, user] = &mut t;
+    // SAFETY: limited-information handle, closed right after; out-pointers to locals.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let got = GetProcessTimes(h, start, end, kernel, user);
+        let _ = CloseHandle(h);
+        got.ok()?;
+    }
+    Some(u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
 }
 
 pub(crate) fn window_pid(hwnd: HWND) -> u32 {

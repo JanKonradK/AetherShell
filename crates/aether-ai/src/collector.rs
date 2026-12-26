@@ -134,9 +134,9 @@ impl AiUsageCollector {
 
         // Auto-discover local Claude Code and Codex CLI credentials so live OAuth polling works
         // out of the box without manual `ai_accounts.toml` edits (skipped if explicitly listed,
-        // even with `enabled = false`, so the user can always opt out).
+        // even with `enabled = false`). Turning discovery off leaves every unlisted login alone.
         let mut auto_cli: Vec<AiAccountConfig> = Vec::new();
-        if let Some(home) = home_dir {
+        if let Some(home) = home_dir.filter(|_| cfg.auto_discover_t3_caches) {
             let candidates = [
                 (
                     AiSourceKind::ClaudeOAuth,
@@ -643,6 +643,19 @@ mod tests {
         // Rotated refresh token persisted back to credentials file.
         let disk = std::fs::read_to_string(&creds_path).unwrap();
         assert!(disk.contains("FRESH-ACCESS") && disk.contains("NEW-REF"));
+
+        // Discovery off: the login is neither read nor used.
+        fn no_get(_: &str, _: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+            panic!("request while discovery is off")
+        }
+        fn no_post(_: &str, _: &[(&str, &str)], _: &[u8]) -> Result<Vec<u8>, String> {
+            panic!("token refresh while discovery is off")
+        }
+        let mut off = config(vec![]);
+        off.auto_discover_t3_caches = false;
+        let mut c = AiUsageCollector { get: no_get, post: no_post, ..AiUsageCollector::new() };
+        let s = c.collect_from_with_home(&off, Some(dir.path()), Some(home.path()), &dir.path().join("none.toml"), now);
+        assert!(s.accounts.is_empty());
     }
 
     fn codex_get(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>, String> {

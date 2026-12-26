@@ -547,7 +547,7 @@ fn shell_launch(a: &AppPlacement) -> Result<Option<u32>, String> {
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-        lpVerb: w!("open"),
+        lpVerb: if aether_types::opens_without_verb(&target) { PCWSTR::null() } else { w!("open") },
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: params.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
         nShow: SW_SHOWNORMAL.0,
@@ -603,6 +603,7 @@ fn launch_and_place(a: &AppPlacement, claimed: &Mutex<HashSet<isize>>) -> Result
         }
         // A main-sized window that survived SETTLE ends the watch.
         let settled = placed.iter().any(|(h, t, main)| {
+            // SAFETY: takes any handle value; a stale one only answers no.
             *main && t.elapsed() >= SETTLE && unsafe { IsWindow(Some(HWND(*h as *mut _))).as_bool() }
         });
         if settled {
