@@ -207,7 +207,7 @@ Run the live check on the installed candidate in the isolated account.
 - [ ] **Q2.** Make the tag workflow require all checks for the exact release commit.
   Build once. Test the extracted archive and the installed binaries. Compare hashes before publication.
   Reconcile the Cargo version, product name, executable metadata, archive, tag, and release notes.
-- [ ] **Q3.** Upgrade from the previous stable release with existing profiles.
+- [x] **Q3.** Upgrade from the previous stable release with existing profiles.
   Restore the previous binary and profile. Verify both directions before distribution.
   Include instructions for setup, recovery without the UI, data removal, and known limitations.
 - [ ] **Q4.** Use an internal candidate first. Then offer an opt-in preview for seven days.

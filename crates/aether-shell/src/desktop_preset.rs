@@ -177,6 +177,14 @@ pub fn apply(id: PresetId) -> Result<(), String> {
 pub fn restore_windows() -> Result<(), RestoreError> {
     confirm::discard();
     let plan = PresetPlan { phase: PlanPhase::Kept, ..plan(PresetId::Companion) };
+    if plan.is_noop()
+        && OsSurfaceState::from_config(&app::config()).windows_untouched()
+        && aether_config::read_pending().is_none()
+    {
+        crate::shell_guard::resume_now();
+        let errors = verify_restored();
+        return if errors.is_empty() { Ok(()) } else { Err(RestoreError::Partial(errors.join("; "))) };
+    }
     let mut errors = Vec::new();
     app::shared().set_plan_settled(false);
     // On record before the first change: a crash from here on still ends with Windows restored.

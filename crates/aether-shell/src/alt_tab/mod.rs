@@ -165,6 +165,9 @@ fn run(ready: std::sync::mpsc::Sender<bool>) {
     let watch = unsafe {
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT)
     };
+    // Windows 11 can omit EVENT_SYSTEM_FOREGROUND on the first activation of a window that opened
+    // behind another; HSHELL_WINDOWACTIVATED still reports it reliably.
+    SHELL_HOOK.set(aether_system::shell_hook::register(hwnd.0 as isize).unwrap_or(0));
     on_foreground(watch, 0, HWND::default(), 0, 0, 0, 0);
     ANSWERED.store(ASKED.load(Ordering::Acquire), Ordering::Release);
     SWITCHER.store(hwnd.0 as isize, Ordering::Release);
@@ -179,6 +182,8 @@ fn run(ready: std::sync::mpsc::Sender<bool>) {
         }
         let _ = UnhookWinEvent(watch);
     }
+    aether_system::shell_hook::deregister(hwnd.0 as isize);
+    SHELL_HOOK.set(0);
     STATE.with(|s| s.borrow_mut().take());
     aether_ui::overlay::clear_thread_gfx();
 }
@@ -208,10 +213,20 @@ fn create_window() -> Option<HWND> {
 /// Keeps the order of use. Every event counts, also one that arrives after the next window came
 /// up; the window in front right now always ends up first.
 extern "system" fn on_foreground(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _at: u32) {
+    record_foreground(window, Some(_at));
+}
+
+fn record_foreground(window: HWND, _at: Option<u32>) {
     let (window, front) = (app_window(window), foreground());
     #[cfg(test)]
-    // SAFETY: plain query.
-    tests::trace(|| format!("event {window:x} (made {} ms ago), front {front:x}", unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(_at)));
+    tests::trace(|| match _at {
+        // SAFETY: plain query.
+        Some(at) => format!(
+            "event {window:x} (made {} ms ago), front {front:x}",
+            unsafe { windows::Win32::System::SystemInformation::GetTickCount() }.wrapping_sub(at)
+        ),
+        None => format!("shell activate {window:x}, front {front:x}"),
+    });
     #[cfg(test)]
     tests::seen_in_front(window);
     with(|s| {
@@ -324,6 +339,7 @@ struct Switcher {
 
 thread_local! {
     static STATE: RefCell<Option<Switcher>> = const { RefCell::new(None) };
+    static SHELL_HOOK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Switcher) -> R) -> Option<R> {
@@ -979,6 +995,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = DestroyWindow(hwnd);
         }
         WM_DESTROY => PostQuitMessage(0),
+        m if m != 0 && m == SHELL_HOOK.get() => {
+            if let Some(aether_system::shell_hook::ShellEvent::Activated(h)) = aether_system::shell_hook::decode(wp.0, lp.0) {
+                record_foreground(HWND(h as *mut _), None);
+            }
+        }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)

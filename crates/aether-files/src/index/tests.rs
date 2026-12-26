@@ -104,7 +104,7 @@ fn mmap_roundtrip_keeps_bfs_lookups() {
         assert!(l.base.lookup(r"c:\users\demo\missing.txt").is_none());
     }
     let ro = FileIndexHandle::start_readonly_at(Some(path.clone()));
-    assert_eq!(ro.query_in_dir(Path::new(r"D:\Projects"), "report", 5).expect("covered")[0].name, "report_draft.txt");
+    assert_eq!(ro.query_in_dir(Path::new(r"C:\Users\Demo\Documents"), "report", 5).expect("covered")[0].name, "Quarterly Report 2026.pdf");
     drop(ro);
     let _ = stdfs::remove_dir_all(&dir);
 }

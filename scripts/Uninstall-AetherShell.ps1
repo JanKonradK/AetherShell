@@ -97,7 +97,7 @@ function Send-ShellClose([int[]]$Ids) {
     if (-not ('AetherShellSetup.Native' -as [type])) {
         Add-Type -Namespace AetherShellSetup -Name Native -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-public static extern System.IntPtr FindWindowEx(System.IntPtr parent, System.IntPtr after, string cls, string title);
+public static extern System.IntPtr FindWindowEx(System.IntPtr parent, System.IntPtr after, string cls, System.IntPtr title);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
 public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint pid);
 [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -106,7 +106,7 @@ public static extern bool PostMessage(System.IntPtr hwnd, uint msg, System.IntPt
     }
     $h = [IntPtr]::Zero
     while ($true) {
-        $h = [AetherShellSetup.Native]::FindWindowEx([IntPtr]::Zero, $h, 'AetherShellBar', $null)
+        $h = [AetherShellSetup.Native]::FindWindowEx([IntPtr]::Zero, $h, 'AetherShellBar', [IntPtr]::Zero)
         if ($h -eq [IntPtr]::Zero) { break }
         $owner = [uint32]0
         $null = [AetherShellSetup.Native]::GetWindowThreadProcessId($h, [ref]$owner)

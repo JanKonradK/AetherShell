@@ -120,10 +120,14 @@ pub fn load_readonly() -> LoadReport {
 }
 
 pub fn load_readonly_from(v3: &Path, legacy: &Path) -> LoadReport {
-    if v3.exists() {
+    let exists_or_inaccessible = |p: &Path| match fs::metadata(p) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if exists_or_inaccessible(v3) {
         return read_one(v3, false);
     }
-    if legacy.exists() {
+    if exists_or_inaccessible(legacy) {
         return read_one(legacy, true);
     }
     LoadReport {
